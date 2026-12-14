@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -26,6 +28,26 @@ function findChrome() {
     } catch { /* Try the next executable. */ }
   }
   throw new Error('Install Google Chrome or Chromium and put it on PATH, or set CHROME_PATH to its executable.');
+}
+
+function seedNativeSessions(home) {
+  const sessions = join(home, '.codex/sessions/2026/01/01');
+  const conversations = join(home, '.gemini/antigravity-cli/conversations');
+  mkdirSync(sessions, { recursive: true });
+  mkdirSync(conversations, { recursive: true });
+  writeFileSync(join(conversations, 'metadata.db'), '');
+  for (const [id, project, message] of [
+    ['alpha-design', 'alpha', 'Design the alpha pipeline'],
+    ['alpha-test', 'alpha', 'Verify the alpha pipeline'],
+    ['beta-review', 'beta', 'Review beta'],
+    ['fixture-simulation', 'risk', 'Previously imported simulation'],
+  ]) {
+    writeFileSync(join(sessions, `rollout-2026-01-01T00-00-00-${id}.jsonl`), [
+      { type: 'session_meta', payload: { id, cwd: '/workspace/' + project } },
+      { type: 'event_msg', payload: { type: 'user_message', message } },
+      { type: 'event_msg', payload: { type: 'agent_message', message: 'Completed ' + id } },
+    ].map(row => JSON.stringify(row)).join('\n'));
+  }
 }
 
 function seed({ store, eventBus }) {
@@ -146,6 +168,8 @@ async function connect(browser, profile, report) {
       report('console.error: ' + params.args.map(arg => arg.value ?? arg.description).join(' '));
     } else if (method === 'Network.responseReceived' && params.response.status >= 400) {
       report(`HTTP ${params.response.status} ${params.response.url}`);
+    } else if (method === 'Network.loadingFailed' && !params.canceled) {
+      report(`Network: ${params.type} ${params.errorText}`);
     } else if (method === 'Log.entryAdded' && params.entry.level === 'error') {
       report('Chrome: ' + params.entry.text);
     }
@@ -234,25 +258,31 @@ async function inspectPage(fixture, width, height) {
     states.push(name);
     const page = document.documentElement.scrollWidth;
     check(page <= innerWidth + 1, `html scrollWidth=${page}, innerWidth=${innerWidth}`);
-    for (const el of all('.tf-btn:not(.tf-node-card)')) {
+    for (const el of all('.tf-btn:not(.tf-node-card), .tf-import button')) {
       if (!visible(el)) continue;
       const height = el.getBoundingClientRect().height;
-      if (height > 36 || el.scrollWidth > el.clientWidth + 2) {
-        check(false, `${describe(el)} height=${height}, scrollWidth=${el.scrollWidth}, clientWidth=${el.clientWidth}`);
+      if (height > 36 || getComputedStyle(el).whiteSpace !== 'nowrap' ||
+          el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1) {
+        check(false, `${describe(el)} height=${height}, scroll=${el.scrollWidth}x${el.scrollHeight}, client=${el.clientWidth}x${el.clientHeight}`);
       }
     }
-    for (const box of all('.tf-drawer, .tf-sidebar')) {
+    for (const el of all('.tf-import, .tf-import *:not(input, option, .tf-clamp-1)')) {
+      if (el.clientWidth && el.scrollWidth > el.clientWidth + 1) {
+        check(false, `${describe(el)} horizontal overflow=${el.scrollWidth - el.clientWidth}px`);
+      }
+    }
+    for (const box of all('.tf-drawer, .tf-sidebar, .tf-import')) {
       if (!visible(box)) continue;
-      const right = box.getBoundingClientRect().right;
+      const { left, right } = box.getBoundingClientRect();
       for (const el of box.querySelectorAll('button, input, textarea, select, a, summary, [role="button"]')) {
         if (!visible(el) || el.closest('.tf-md-table-wrap, .tf-md-pre, .katex-display')) continue;
-        const edge = el.getBoundingClientRect().right;
-        if (edge > right) {
-          check(false, `.${box.className} ${describe(el)} right=${edge}, containerRight=${right}, overflow=${edge - right}px`);
+        const rect = el.getBoundingClientRect();
+        if (rect.left < left - 1 || rect.right > right) {
+          check(false, `.${box.className} ${describe(el)} bounds=${rect.left}..${rect.right}, container=${left}..${right}`);
         }
       }
     }
-    for (const alert of all('.tf-toast[data-tone="error"], .tf-drawer [role="alert"]')) {
+    for (const alert of all('.tf-toast[data-tone="error"], .tf-drawer [role="alert"], .tf-import [role="alert"]')) {
       if (visible(alert)) check(false, `${describe(alert)}: ${alert.innerText}`);
     }
   }
@@ -366,9 +396,16 @@ async function inspectPage(fixture, width, height) {
     await audit('create point', () => !!$(modal + '[aria-label="新建探索点"] .tf-modal'));
     await click('[aria-label="关闭窗口"]');
     await openSidebar();
-    await click('.tf-sidebar button', '导入原生 Session');
+    await click('.tf-sidebar button', '导入本地会话');
     await closeSidebar();
-    await audit('import session', () => !!find(modal, '未发现可导入的本地原生会话'));
+    await click('.tf-import-header button[role="tab"]', '导入到当前目标');
+    await audit('import session', () => !!$('#import-target-task') && !!find('.tf-import-row', 'Design the alpha pipeline'));
+    check(all('.tf-import-row button:enabled').length === 3, 'expected three unimported single-session actions by default');
+    check(!find('.tf-import-row', 'Previously imported simulation'), 'single import should hide already-imported sessions by default');
+    check(!find('.tf-import-row', '仅元数据'), 'metadata-only records should not clutter selectable session rows');
+    await click('.tf-import-filters input[type="checkbox"]');
+    await audit('single show previous imports', () => all('.tf-import-row button:enabled').length === 4 &&
+      !!find('.tf-import-row', 'Previously imported simulation'));
     await click('[aria-label="关闭窗口"]');
   });
 
@@ -540,6 +577,57 @@ async function inspectPage(fixture, width, height) {
     await click('.tf-point-panel button', '确认移动');
     await audit('moved', () => !$('.tf-drawer') && cards() === fixture.count - 1);
   });
+  await scenario('organize native sessions', async () => {
+    await openSidebar();
+    await audit('import launcher');
+    await click(nav + ' button', '导入本地会话');
+    await closeSidebar();
+    const rows = '.tf-import-row';
+    const hidden = '.tf-import-filters input[type="checkbox"]';
+    const imported = () => find(rows, 'Previously imported simulation');
+    await audit('native groups', () => !!find('.tf-import-scroll', '已自动忽略 1 条仅含元数据的本地记录'));
+    check($(hidden)?.checked && !imported(), 'previously imported session should be hidden by default');
+    check(all(rows).length === 0, 'directory groups should start collapsed by default');
+    await click('.tf-import-filters button', '全部展开');
+    await audit('expanded groups', () => all(rows).length === 3);
+    check(!find(rows, '仅元数据'), 'metadata-only session should not render as a selectable row');
+    for (const [name, count] of [['alpha', 2], ['beta', 1]]) {
+      const group = find('.tf-import-group', '/workspace/' + name);
+      check(group?.querySelectorAll(rows).length === count, `expected ${count} rows in ${name}`);
+    }
+    await click(hidden);
+    await audit('show previous imports', () => !!imported()?.querySelector('.tf-import-pill'));
+    await click(hidden);
+    await audit('hide previous imports', () => !imported());
+    await click('.tf-import-filters button', '全部折叠');
+    await audit('collapsed groups', () => all(rows).length === 0);
+    for (const [name, count] of [['alpha', 2], ['beta', 3]]) {
+      await click(`.tf-import-group input[aria-label="全选 ${name}"]`);
+      await audit('select ' + name, () => !!find('.tf-import-footer', `已选 ${count} 条会话`));
+    }
+    await click('.tf-import-footer button', '按目录组织（0 Token）');
+    const titles = () => all('.tf-import-card input[aria-label="目标标题"]');
+    await audit('directory preview', () => titles().length === 2);
+    const alpha = titles().find(input => input.value === 'alpha');
+    check(titles().some(input => input.value === 'beta'), 'missing beta preview');
+    check(alpha && !alpha.disabled && !alpha.readOnly, 'missing editable alpha preview');
+    const renamed = 'Alpha history';
+    // Use the native setter so React sees the change as input from the browser.
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(alpha, renamed);
+    alpha.dispatchEvent(new Event('input', { bubbles: true }));
+    await audit('renamed preview', () => titles().some(input => input.value === renamed));
+    const first = titles()[0].value;
+    const expected = first === renamed ? ['Design the alpha pipeline', 'Verify the alpha pipeline'] : ['Review beta'];
+    await click('.tf-import-footer button', '确认创建 2 个 Goal（共 3 个点）');
+    await audit('imported canvas', () => !$(modal) && cards() === expected.length &&
+      expected.every(title => find('.tf-node-card[data-status="done"]', title)));
+    await openSidebar();
+    await audit('imported goals', () => $(nav + ' button[aria-current="true"]')?.title === first);
+    for (const title of [renamed, 'beta']) {
+      check(visible($(`${nav} button[title="${title}"]`)), `missing imported Goal: ${title}`);
+    }
+    await closeSidebar();
+  });
   return { problems, states };
 }
 
@@ -570,6 +658,14 @@ async function verifyViewport({ send, navigate }, home, width, height, report) {
     if (moved?.goalId !== fixture.target.id || moved.taskId !== fixture.destination.id) {
       report('Cross-goal move was not persisted in the selected task');
     }
+    for (const [title, ids] of [['Alpha history', ['alpha-design', 'alpha-test']], ['beta', ['beta-review']]]) {
+      const goals = store.listGoals().filter(goal => goal.title === title);
+      const points = goals.flatMap(goal => store.listPoints(goal.id));
+      if (goals.length !== 1 || points.length !== ids.length ||
+          !ids.every(id => points.some(p => p.nativeSessionId === id && p.conclusion?.summary === 'Completed ' + id))) {
+        report(`Unexpected native import for ${title}`);
+      }
+    }
     console.log(`${width}x${height}: audited ${states.length} states`);
     await navigate('about:blank');
   } finally {
@@ -592,6 +688,11 @@ async function main() {
   const failures = new Set();
   const report = message => failures.add(`[${viewport}] ${message}`);
   try {
+    seedNativeSessions(home);
+    // Fail closed if the zero-token path ever attempts to launch a planner.
+    const stub = join(home, 'unexpected-planner');
+    writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
+    process.env.TRIFOLD_CODEX_BIN = process.env.TRIFOLD_AGY_BIN = stub;
     browser = spawn(chrome, [
       '--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0',
       '--no-first-run', '--no-default-browser-check', '--disable-background-networking',

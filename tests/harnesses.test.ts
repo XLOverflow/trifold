@@ -1,17 +1,26 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, {
+  existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
+import { zstdCompressSync } from 'node:zlib';
+import type {
+  CommitOrganizedGoalsResult, HarnessKind, NativeSessionSummary, OrganizeSessionItem, OrganizeSessionsPlan,
+} from '../shared/types.ts';
 import { createRequestHandler } from '../server/src/api/router.ts';
 import { planPointContext } from '../server/src/core/context-compiler.ts';
 import { getReadyPoints } from '../server/src/core/graph.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
+import { extractNativeSessionDigest } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { detectHarnesses, parseAgyModelsOutput, pickDefaultModelForEffort } from '../server/src/harnesses/detect.ts';
@@ -494,6 +503,116 @@ finish();
   }
 }
 
+for (const source of ['stream_extract', 'agent_commit'] as const) {
+  for (const scope of ['goal', 'task'] as const) {
+    test(`${source} marks A stale and blocks autoAdvance when ${scope} description changes mid-run`, { timeout: 10000 }, async t => {
+      const { goalId, taskId, store, bin, runner, completed, create, apiUrl } = await httpFixture(t);
+      store.updateGoal(goalId, { description: 'SELECT_TEN', autoAdvance: true });
+      store.updateTask(taskId, { description: 'TASK_TEN' });
+      const a = create('Select'), b = create('Consume', a);
+      writeFileSync(bin, `#!/usr/bin/env node
+const send = row => console.log(JSON.stringify(row));
+send({type:'thread.started',thread_id:'mid-run-session'});
+async function finish() {
+  await new Promise(r => setTimeout(r, 80));
+  if (${source === 'agent_commit'}) {
+    const url = process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit';
+    const res = await fetch(url, {
+      method: 'POST',
+      body: JSON.stringify({ summary: 'SELECTED_TEN', runId: process.env.TRIFOLD_RUN_ID }),
+    });
+    if (!res.ok || (await res.json()).point.status !== 'stale') process.exit(1);
+  }
+  send({type:'item.completed',item:{type:'agent_message',text:'SELECTED_TEN'}});
+}
+finish();
+`, { mode: 0o755 });
+      const { run } = await runner.startPointRun({ pointId: a });
+      const patchUrl = scope === 'goal' ? `${apiUrl}/api/goals/${goalId}` : `${apiUrl}/api/tasks/${taskId}`;
+      const patchBody = scope === 'goal' ? { description: 'LIMIT_FIVE' } : { description: 'TASK_FIVE' };
+      const patchRes = await fetch(patchUrl, { method: 'PATCH', body: JSON.stringify(patchBody) });
+      assert.equal(patchRes.status, 200);
+      await completed;
+      // Allow any erroneous async autoAdvance tick to settle if a regression existed.
+      await new Promise(r => setTimeout(r, 40));
+
+      const finalA = store.getPoint(a)!;
+      assert.equal(finalA.status, 'stale');
+      assert.equal(finalA.conclusion?.summary, 'SELECTED_TEN');
+      assert.equal(finalA.conclusion?.source, source);
+      assert.equal(finalA.sessionVersion, run.pointVersion);
+      assert.match(finalA.staleReason ?? '', scope === 'goal' ? /目标描述已变更/ : /任务描述已变更/);
+      assert.equal(store.getPoint(b)?.status, 'pending');
+      assert.deepEqual(store.listRunsForPoint(b), []);
+      assert.ok(!getReadyPoints(store.listPoints(goalId), store.listEdges(goalId), true).some(p => p.id === b));
+
+      const resumed = planPointContext({
+        goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: finalA,
+        allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+        previousRuns: store.listRunsForPoint(a), apiUrl, cliPath: 'trifold', mode: 'resume',
+      });
+      assert.ok(resumed.compiledPrompt.includes(scope === 'goal' ? 'LIMIT_FIVE' : 'TASK_FIVE'));
+    });
+  }
+}
+
+test('delayed commits and ask-human from stopped, ended, or superseded runs return 409 without triggering autoAdvance', { timeout: 10000 }, async t => {
+  const { goalId, store, bin, runner, create, apiUrl } = await httpFixture(t);
+  store.updateGoal(goalId, { autoAdvance: true });
+  const a = create('Producer'), b = create('Consumer', a);
+  writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
+
+  // 1. Stopped run sends a delayed commit (both with and without runId) -> must return 409 and never start B.
+  const { run: r1 } = await runner.startPointRun({ pointId: a });
+  await runner.stopPointRun(a);
+  assert.equal(store.getPoint(a)?.activeRunId, null);
+  for (const payload of [{ summary: 'STALE_FROM_R1' }, { summary: 'STALE_FROM_R1', runId: r1.id }]) {
+    const res = await fetch(`${apiUrl}/api/points/${a}/agent/commit`, { method: 'POST', body: JSON.stringify(payload) });
+    assert.equal(res.status, 409);
+  }
+  assert.equal(store.getPoint(a)?.status, 'pending');
+  assert.equal(store.getPoint(a)?.conclusion, null);
+  assert.deepEqual(store.listRunsForPoint(b), []);
+
+  // 2. New run r2 is active; delayed commit and ask-human carrying old runId r1 (and CLI TRIFOLD_RUN_ID) -> 409.
+  const { run: r2 } = await runner.startPointRun({ pointId: a });
+  const staleCommit = await fetch(`${apiUrl}/api/points/${a}/agent/commit`, {
+    method: 'POST', body: JSON.stringify({ summary: 'STALE_FROM_R1', runId: r1.id }),
+  });
+  assert.equal(staleCommit.status, 409);
+  const staleAsk = await fetch(`${apiUrl}/api/points/${a}/agent/ask-human`, {
+    method: 'POST', body: JSON.stringify({ question: 'Old question?', runId: r1.id }),
+  });
+  assert.equal(staleAsk.status, 409);
+
+  // CLI automatically forwards TRIFOLD_RUN_ID so an old worker process calling `trifold commit` is rejected.
+  const execFileAsync = promisify(execFile);
+  await assert.rejects(
+    execFileAsync(process.execPath, [
+      join(process.cwd(), 'bin/trifold.mjs'), 'commit', '--summary', 'OLD_CLI_COMMIT',
+    ], {
+      env: { ...process.env, TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: a, TRIFOLD_RUN_ID: r1.id },
+      encoding: 'utf8',
+    }),
+    (err: { stderr?: string }) => /Active run is missing or no longer matches commit/.test(err.stderr ?? ''),
+  );
+  assert.equal(store.getPoint(a)?.status, 'running');
+  assert.equal(store.getPoint(a)?.activeRunId, r2.id);
+  assert.deepEqual(store.listRunsForPoint(b), []);
+
+  // 3. Valid commit from r2 succeeds once, and a duplicate second commit from r2 returns 409.
+  const validCommit = await fetch(`${apiUrl}/api/points/${a}/agent/commit`, {
+    method: 'POST', body: JSON.stringify({ summary: 'FRESH_FROM_R2', runId: r2.id }),
+  });
+  assert.equal(validCommit.status, 200);
+  const dupCommit = await fetch(`${apiUrl}/api/points/${a}/agent/commit`, {
+    method: 'POST', body: JSON.stringify({ summary: 'DUPLICATE_R2', runId: r2.id }),
+  });
+  assert.equal(dupCommit.status, 409);
+  await runner.stopPointRun(a);
+  assert.equal(store.getPoint(a)?.conclusion?.summary, 'FRESH_FROM_R2');
+});
+
 test('late session binding after a stale agent_commit keeps sessionVersion at run.pointVersion', async t => {
   const { goalId, taskId, store, bus, bin, runner, completed } = fixture(t);
   const server = createServer(createRequestHandler({ store, eventBus: bus, runner, staticDir: store.dataDir }));
@@ -636,11 +755,16 @@ test('ready runs honor slots and stopping restores stale state', async t => {
   assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
-test('planner uses read-only sandbox and rejects unsupported graph patch fields', async t => {
+test('planner uses read-only ephemeral sandbox, retries without --ephemeral on older Codex, and rejects unsupported ops', async t => {
   const { goalId, bin, runner } = fixture(t);
   writeFileSync(bin, `#!/usr/bin/env node
 if (!process.argv.includes('read-only') || process.env.TRIFOLD_POINT_ID) process.exit(1);
 const input = require('node:fs').readFileSync(0, 'utf8');
+if (input.includes('older codex') && process.argv.includes('--ephemeral')) {
+  console.error("error: unexpected argument '--ephemeral' found");
+  process.exit(2);
+}
+if (!input.includes('older codex') && !process.argv.includes('--ephemeral')) process.exit(3);
 let op = {op:'add_edge',fromPointId:'a',toPointId:'b'};
 if (!input.includes('lockedByHuman')) process.exit(2);
 if (input.includes('legacy edge')) op.kind = 'informs';
@@ -651,6 +775,8 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 `, { mode: 0o755 });
   const plan = await runner.planGraph({ goalId, instruction: 'link a to b' });
   assert.deepEqual(plan.ops, [{ op: 'add_edge', fromPointId: 'a', toPointId: 'b' }]);
+  const older = await runner.planGraph({ goalId, instruction: 'older codex link a to b' });
+  assert.deepEqual(older.ops, [{ op: 'add_edge', fromPointId: 'a', toPointId: 'b' }]);
   await assert.rejects(runner.planGraph({ goalId, instruction: 'legacy edge' }), /Invalid graph patch/);
   await assert.rejects(runner.planGraph({ goalId, instruction: 'legacy edit' }), /Invalid graph patch/);
   await assert.rejects(runner.planGraph({ goalId, instruction: 'invalid patch' }), /Invalid graph patch/);
@@ -684,6 +810,475 @@ test('native discovery and import expose a card and full events without acceptin
   assert.equal(view.card.conclusion?.source, 'native_import');
   assert.equal(view.card.conclusion?.summary, 'Native answer');
   assert.equal(bus.readSessionEvents(run.eventsPath).at(-1)?.text, 'Native answer');
+});
+
+function writeNative(home: string, sessionId: string, cwd: string, harness: HarnessKind = 'codex'): OrganizeSessionItem {
+  const path = harness === 'codex'
+    ? join(home, '.codex/sessions/2026/12/14', 'rollout-2026-12-14T00-00-00-' + sessionId + '.jsonl')
+    : join(home, '.gemini/antigravity/brain', sessionId, 'transcript.jsonl');
+  mkdirSync(dirname(path), { recursive: true });
+  const question = '<USER_REQUEST>  Review   ' + sessionId + ' 🧪 </USER_REQUEST>';
+  const output = 'PRIVATE_TOOL_OUTPUT' + '🧪'.repeat(60_000);
+  const answer = '  Completed   ' + sessionId + ' ✓  ';
+  const rows = harness === 'codex' ? [
+    { type: 'session_meta', timestamp: now, payload: { id: sessionId, cwd } },
+    { type: 'event_msg', payload: { type: 'user_message', message: '# AGENTS.md instructions' } },
+    { type: 'event_msg', payload: { type: 'user_message', message: question } },
+    { type: 'response_item', payload: { type: 'function_call_output', output } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ text: answer }] } },
+    { type: 'event_msg', payload: { type: 'agent_message', message: ' ' } },
+  ] : [
+    { type: 'USER_INPUT', created_at: now, content: question + '\n<ADDITIONAL_METADATA>\nActive Workspaces:\n- ' + cwd + ' -> main\n</ADDITIONAL_METADATA>' },
+    { type: 'GENERIC', content: output },
+    { type: 'PLANNER_RESPONSE', content: answer },
+    { type: 'PLANNER_RESPONSE', content: ' ' },
+  ];
+  let data = Buffer.from(rows.map(row => JSON.stringify(row)).join('\n') + '\n{"torn":');
+  // Start the 64 KiB tail on a continuation byte inside the long tool record.
+  if ((data.at(-65536)! & 0xc0) !== 0x80) data = Buffer.concat([data, Buffer.from(' ')]);
+  assert.equal(data.at(-65536)! & 0xc0, 0x80);
+  writeFileSync(path, data);
+  return { harness, sessionId, path };
+}
+
+for (const harness of ['codex', 'agy'] as const) {
+  test(harness + ' digest reads only bounded windows across torn UTF-8 records', t => {
+    const home = mkdtempSync(join(tmpdir(), 'trifold-digest-'));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const item = writeNative(home, 'large', '/workspace/test project', harness);
+    const size = fs.statSync(item.path).size;
+    assert.ok(size > 200 * 1024);
+    const reads = t.mock.method(fs, 'readSync');
+    const fullReads = t.mock.method(fs, 'readFileSync');
+    syncBuiltinESMExports();
+    try {
+      const digest = extractNativeSessionDigest({
+        ...item, title: 'large', updatedAt: '2026-12-15T00:00:00Z', sizeBytes: size,
+      });
+      assert.equal(digest.startedAt, now);
+      assert.equal(digest.cwd, '/workspace/test project');
+      assert.equal(digest.firstPrompt, 'Review large 🧪');
+      assert.equal(digest.lastSummary, 'Completed large ✓');
+      assert.equal(fullReads.mock.callCount(), 0);
+      let head = 0, tail = 0;
+      for (const call of reads.mock.calls) {
+        const offset = Number(call.arguments.at(4));
+        const bytes = Number(call.result);
+        if (offset + bytes <= 32 * 1024) head += bytes;
+        else {
+          assert.ok(offset >= size - 64 * 1024, 'read outside digest windows');
+          tail += bytes;
+        }
+      }
+      assert.ok(head > 0 && head <= 32 * 1024 && tail > 0 && tail <= 64 * 1024);
+    } finally {
+      reads.mock.restore();
+      fullReads.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
+
+async function nativeApi(t: TestContext) {
+  const setup = await httpFixture(t);
+  const { apiUrl, store } = setup;
+  isolateHome(t, store.dataDir);
+  const a = writeNative(store.dataDir, 'alpha-start', '/workspace/alpha');
+  const b = writeNative(store.dataDir, 'alpha-end', '/workspace/alpha');
+  const c = writeNative(store.dataDir, 'beta', '/workspace/beta', 'agy');
+  const path = join(store.dataDir, '.gemini/antigravity-cli/conversations/metadata.db');
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, '');
+  const db = { harness: 'agy', sessionId: 'metadata', path };
+  const sessions = [a, b, c];
+  async function request<T>(endpoint: string, body?: object, status = 200): Promise<T> {
+    const response = await fetch(apiUrl + '/api/native-sessions' + endpoint,
+      body && { method: 'POST', body: JSON.stringify(body) });
+    const result = await response.json();
+    assert.equal(response.status, status, JSON.stringify(result).slice(0, 300));
+    return result as T;
+  }
+  return { ...setup, sessions, db, request };
+}
+
+type SessionPreview = { plan: OrganizeSessionsPlan; digests: NativeSessionSummary[] };
+
+test('native API annotates Point and historical Run bindings without double counting, and flags metadata', async t => {
+  const { goalId, taskId, runner, store, create, request, sessions: [a, b, c] } = await nativeApi(t);
+  const { point } = await runner.importNativeSession({ ...a, goalId, taskId });
+  store.updatePointRuntime(point.id, { nativeSessionId: null });
+  store.updatePointRuntime(create('Current'), { nativeSessionId: b.sessionId });
+  const other = store.createGoal({ title: 'Other' });
+  const task = store.createTask({ goalId: other.id, title: 'History' });
+  await runner.importNativeSession({ ...a, goalId: other.id, taskId: task.id });
+
+  const { sessions } = await request<{ sessions: NativeSessionSummary[] }>('');
+  assert.equal(sessions.length, 4);
+  const byId = new Map(sessions.map(s => [s.sessionId, s]));
+  const prior = byId.get(a.sessionId)!;
+  assert.equal(prior.alreadyImported, true);
+  assert.equal(prior.importable, true);
+  assert.equal(prior.importedGoalIds?.length, 2);
+  assert.deepEqual(new Map(prior.importedGoalIds?.map((id, i) => [id, prior.importedGoalTitles?.[i]])),
+    new Map([[goalId, 'Goal'], [other.id, other.title]]));
+  assert.deepEqual(byId.get(b.sessionId)?.importedGoalIds, [goalId]);
+  assert.equal(byId.get(c.sessionId)?.alreadyImported, false);
+  assert.deepEqual(byId.get(c.sessionId)?.importedGoalTitles, []);
+  assert.equal(byId.get('metadata')?.importable, false);
+});
+
+test('AGY AGENT_RESPONSE matches digest and imported conclusion; untrusted tool output never sets cwd', async t => {
+  const { store, request } = await nativeApi(t);
+  const untrustedPath = join(store.dataDir, '.gemini/antigravity/brain/agy-agent-response/transcript.jsonl');
+  mkdirSync(dirname(untrustedPath), { recursive: true });
+  writeFileSync(untrustedPath, [
+    { type: 'USER_INPUT', created_at: now, content: '<USER_REQUEST>Check project with cwd: /workspace/fake-user</USER_REQUEST>' },
+    {
+      type: 'GENERIC',
+      cwd: '/workspace/fake-field',
+      content: 'cwd: /workspace/other\n<ADDITIONAL_METADATA>\nActive Workspaces:\n- /workspace/fake-tool\n</ADDITIONAL_METADATA>',
+    },
+    { type: 'AGENT_RESPONSE', content: 'Checks passed' },
+  ].map(row => JSON.stringify(row)).join('\n'));
+
+  const systemPath = join(store.dataDir, '.gemini/antigravity/brain/agy-system-meta/transcript.jsonl');
+  mkdirSync(dirname(systemPath), { recursive: true });
+  writeFileSync(systemPath, [
+    {
+      type: 'SYSTEM_MESSAGE',
+      created_at: now,
+      content: 'Policy mentions cwd: /workspace/policy\n<user_information>\nCommand Working Directory: /workspace/real-meta\n</user_information>',
+    },
+    { type: 'USER_INPUT', content: '<USER_REQUEST>Inspect repo</USER_REQUEST>' },
+    { type: 'AGENT_RESPONSE', content: 'Repo ready' },
+  ].map(row => JSON.stringify(row)).join('\n'));
+
+  const { sessions } = await request<{ sessions: NativeSessionSummary[] }>('');
+  const untrusted = sessions.find(s => s.sessionId === 'agy-agent-response')!;
+  const systemMeta = sessions.find(s => s.sessionId === 'agy-system-meta')!;
+  assert.equal(untrusted.cwd, undefined);
+  assert.equal(systemMeta.cwd, '/workspace/real-meta');
+
+  const digest = extractNativeSessionDigest(untrusted);
+  assert.equal(digest.cwd, undefined);
+  assert.equal(digest.lastSummary, 'Checks passed');
+
+  // Codex rollouts with ~150 KiB of tools/world_state before the first user turn still extract title & lastSummary.
+  const largeHeaderPath = join(store.dataDir, '.codex/sessions/2026/12/14/rollout-2026-12-14T00-00-00-codex-large-header.jsonl');
+  mkdirSync(dirname(largeHeaderPath), { recursive: true });
+  writeFileSync(largeHeaderPath, [
+    { type: 'session_meta', timestamp: now, payload: { id: 'codex-large-header', cwd: '/workspace/large-header' } },
+    { type: 'world_state', payload: { blob: 'W'.repeat(150_000) } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ text: 'Inspect pricing latency' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ text: 'Latency cut from 40ms to 8ms' }] } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+
+  // AGY subagent transcripts without USER_INPUT fall back to lastSummary instead of a bare UUID title.
+  const subagentPath = join(store.dataDir, '.gemini/antigravity/brain/agy-subagent-only/transcript.jsonl');
+  mkdirSync(dirname(subagentPath), { recursive: true });
+  writeFileSync(subagentPath, [
+    { type: 'SYSTEM_MESSAGE', created_at: now, content: '<SYSTEM_MESSAGE>Run audit</SYSTEM_MESSAGE>' },
+    { type: 'PLANNER_RESPONSE', content: 'Audit completed with 0 regressions' },
+  ].map(row => JSON.stringify(row)).join('\n'));
+
+  const refreshed = await request<{ sessions: NativeSessionSummary[] }>('');
+  const largeHeader = refreshed.sessions.find(s => s.sessionId === 'codex-large-header')!;
+  const subagent = refreshed.sessions.find(s => s.sessionId === 'agy-subagent-only')!;
+  assert.equal(largeHeader.title, 'Inspect pricing latency');
+  assert.equal(largeHeader.firstPrompt, 'Inspect pricing latency');
+  assert.equal(largeHeader.lastSummary, 'Latency cut from 40ms to 8ms');
+  assert.equal(largeHeader.cwd, '/workspace/large-header');
+  assert.equal(subagent.title, 'Audit completed with 0 regressions');
+  assert.equal(subagent.lastSummary, 'Audit completed with 0 regressions');
+
+  // Antigravity conversation_summaries.db supplies official workspace_uris for listing and organize,
+  // hides AGY internal subagents, and listing hides Trifold internal planner Codex rollouts.
+  const agyDbSessionPath = join(store.dataDir, '.gemini/antigravity/brain/agy-db-workspace/transcript.jsonl');
+  mkdirSync(dirname(agyDbSessionPath), { recursive: true });
+  writeFileSync(agyDbSessionPath, [
+    { type: 'USER_INPUT', created_at: now, content: '<USER_REQUEST>Build metrics pipeline</USER_REQUEST>' },
+    { type: 'PLANNER_RESPONSE', content: 'Pipeline shipped' },
+  ].map(row => JSON.stringify(row)).join('\n'));
+
+  const agyChildPath = join(store.dataDir, '.gemini/antigravity/brain/agy-child-subagent/transcript.jsonl');
+  mkdirSync(dirname(agyChildPath), { recursive: true });
+  writeFileSync(agyChildPath, [
+    { type: 'SYSTEM_MESSAGE', created_at: now, content: 'Subagent task' },
+    { type: 'PLANNER_RESPONSE', content: 'Subagent finished' },
+  ].map(row => JSON.stringify(row)).join('\n'));
+
+  const plannerRolloutPath = join(store.dataDir, '.codex/sessions/2026/12/14/rollout-2026-12-14T00-00-00-codex-internal-planner.jsonl');
+  writeFileSync(plannerRolloutPath, [
+    { type: 'session_meta', timestamp: now, payload: { id: 'codex-internal-planner', cwd: '/workspace/alpha' } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ text: 'Propose a minimal graph patch only. Do not run tools, modify files or execute tasks.\nInstruction: Add a step' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ text: '{"summary":"ok","ops":[]}' }] } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+
+  // Even without state_5.sqlite, Codex session_meta.payload.source.subagent rollouts are filtered from listing.
+  const inlineSubagentPath = join(store.dataDir, '.codex/sessions/2026/12/14/rollout-2026-12-14T00-00-00-codex-inline-subagent.jsonl');
+  writeFileSync(inlineSubagentPath, [
+    { type: 'session_meta', timestamp: now, payload: { id: 'codex-inline-subagent', cwd: '/workspace/alpha', source: { subagent: { other: 'guardian' } } } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ text: 'Assess action safety' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ text: '{"outcome":"allow"}' }] } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+
+  const summariesDb = new DatabaseSync(join(store.dataDir, '.gemini/antigravity/conversation_summaries.db'));
+  try {
+    summariesDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        workspace_uris TEXT,
+        nesting_depth INTEGER,
+        parent_conversation_id TEXT
+      );
+    `);
+    summariesDb.prepare(
+      'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)',
+    ).run('agy-db-workspace', '', 'Metrics Pipeline', '["file:///workspace/agy-db-repo"]', 0, '');
+    summariesDb.prepare(
+      'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)',
+    ).run('agy-child-subagent', '', 'Internal worker', '["file:///workspace/agy-db-repo"]', 1, 'agy-db-workspace');
+  } finally {
+    summariesDb.close();
+  }
+
+  const withDb = await request<{ sessions: NativeSessionSummary[] }>('');
+  const agyWithDb = withDb.sessions.find(s => s.sessionId === 'agy-db-workspace')!;
+  assert.equal(agyWithDb.cwd, '/workspace/agy-db-repo');
+  assert.equal(withDb.sessions.some(s => s.sessionId === 'agy-child-subagent'), false);
+  assert.equal(withDb.sessions.some(s => s.sessionId === 'codex-internal-planner'), false);
+  assert.equal(withDb.sessions.some(s => s.sessionId === 'codex-inline-subagent'), false);
+
+  const organizedAgy = await request<SessionPreview>('/organize', {
+    sessions: [{ harness: 'agy', sessionId: agyWithDb.sessionId, path: agyWithDb.path }],
+  });
+  assert.equal(organizedAgy.digests[0].cwd, '/workspace/agy-db-repo');
+  assert.equal(organizedAgy.plan.goals[0].title, 'agy-db-repo');
+  assert.equal(organizedAgy.plan.goals[0].cwd, '/workspace/agy-db-repo');
+
+  // Compressed historical Codex .jsonl.zst rollouts use state_5.sqlite metadata at listing time,
+  // filter Codex subagent/guardian threads, and decompress cleanly during organize & commit-goals.
+  const zstDir = join(store.dataDir, '.codex/sessions/2025/11/25');
+  mkdirSync(zstDir, { recursive: true });
+  const zstPath = join(zstDir, 'rollout-2025-11-25T10-00-00-codex-archived-zst.jsonl.zst');
+  const zstRaw = [
+    { type: 'session_meta', timestamp: '2025-11-25T10:00:00Z', payload: { id: 'codex-archived-zst', cwd: '/workspace/legacy-repo' } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ text: 'Backfill historical prices' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ text: 'Backfilled 365 days cleanly' }] } },
+  ].map(row => JSON.stringify(row)).join('\n');
+  writeFileSync(zstPath, zstdCompressSync(Buffer.from(zstRaw)));
+
+  const subZstPath = join(zstDir, 'rollout-2025-11-25T10-05-00-codex-guardian-zst.jsonl.zst');
+  writeFileSync(subZstPath, zstdCompressSync(Buffer.from(zstRaw)));
+
+  const stateDb = new DatabaseSync(join(store.dataDir, '.codex/state_5.sqlite'));
+  try {
+    stateDb.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        cwd TEXT,
+        title TEXT,
+        first_user_message TEXT,
+        source TEXT,
+        created_at INTEGER,
+        updated_at INTEGER
+      );
+    `);
+    stateDb.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'codex-archived-zst', '/workspace/legacy-repo', 'Backfill historical prices',
+      'Backfill historical prices', 'vscode', 1764064800, 1764065400,
+    );
+    stateDb.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'codex-guardian-zst', '/workspace/legacy-repo', 'Guardian check',
+      'Guardian check', '{"subagent":{"other":"guardian"}}', 1764065100, 1764065200,
+    );
+  } finally {
+    stateDb.close();
+  }
+
+  const withZst = await request<{ sessions: NativeSessionSummary[] }>('');
+  const archived = withZst.sessions.find(s => s.sessionId === 'codex-archived-zst')!;
+  assert.equal(archived.cwd, '/workspace/legacy-repo');
+  assert.equal(archived.title, 'Backfill historical prices');
+  assert.equal(archived.importable, true);
+  assert.equal(withZst.sessions.some(s => s.sessionId === 'codex-guardian-zst'), false);
+
+  const zstPreview = await request<SessionPreview>('/organize', {
+    sessions: [{ harness: 'codex', sessionId: archived.sessionId, path: archived.path }],
+  });
+  assert.equal(zstPreview.digests[0].firstPrompt, 'Backfill historical prices');
+  assert.equal(zstPreview.digests[0].lastSummary, 'Backfilled 365 days cleanly');
+  assert.equal(zstPreview.plan.goals[0].cwd, '/workspace/legacy-repo');
+
+  const zstCommitted = await request<CommitOrganizedGoalsResult>('/commit-goals', {
+    goals: zstPreview.plan.goals,
+    sessions: [{ harness: 'codex', sessionId: archived.sessionId, path: archived.path }],
+  }, 201);
+  const [zstPoint] = store.listPoints(zstCommitted.goals[0].goal.id);
+  assert.equal(zstPoint.status, 'done');
+  assert.equal(zstPoint.conclusion?.summary, 'Backfilled 365 days cleanly');
+
+  const preview = await request<SessionPreview>('/organize', {
+    sessions: [{ harness: 'agy', sessionId: untrusted.sessionId, path: untrusted.path }],
+  });
+  assert.equal(preview.digests[0].cwd, undefined);
+  assert.equal(preview.plan.goals[0].title, '未分组历史会话');
+  assert.notEqual(preview.plan.goals[0].cwd, '/workspace/other');
+
+  const committed = await request<CommitOrganizedGoalsResult>('/commit-goals', {
+    goals: preview.plan.goals,
+    sessions: [{ harness: 'agy', sessionId: untrusted.sessionId, path: untrusted.path }],
+  }, 201);
+  const [importedPoint] = store.listPoints(committed.goals[0].goal.id);
+  assert.equal(importedPoint.status, 'done');
+  assert.equal(importedPoint.conclusion?.summary, digest.lastSummary);
+});
+
+test('native organizer never invokes the planner by default and sends only compact digests in AI mode', async t => {
+  const { store, bin, request, sessions, goalId } = await nativeApi(t);
+  const [a, b, c] = sessions;
+  const raw = { goals: [{ title: 'Draft', description: 'HIDDEN GOAL PROMPT', cwd: '/invented', targetGoalId: goalId, tasks: [{
+    description: 'HIDDEN TASK PROMPT',
+    sessionIds: [a.sessionId, 'fiction', a.sessionId, b.sessionId],
+    edges: [{ from: a.sessionId, to: b.sessionId }, { from: b.sessionId, to: a.sessionId }],
+  }] }] };
+  writeFileSync(bin, '#!/usr/bin/env node\n' + [
+    "const fs = require('node:fs');",
+    "fs.writeFileSync(__filename + '.prompt', fs.readFileSync(0));",
+    "if (!process.argv.includes('read-only')) process.exit(1);",
+    `const text = JSON.stringify(${JSON.stringify(raw)});`,
+    "console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));",
+  ].join('\n'), { mode: 0o755 });
+
+  const preview = await request<SessionPreview>('/organize', { sessions });
+  assert.equal(preview.plan.mode, 'deterministic');
+  assert.equal(preview.digests.length, 3);
+  assert.deepEqual(preview.plan.goals.map(g => g.title), ['alpha', 'beta']);
+  assert.ok(!existsSync(bin + '.prompt'));
+  const { plan } = await request<SessionPreview>('/organize', { sessions, mode: 'ai' });
+  const prompt = readFileSync(bin + '.prompt', 'utf8');
+  assert.ok(prompt.length < 4096);
+  assert.ok(!prompt.includes('PRIVATE_TOOL_OUTPUT') && !prompt.includes(store.dataDir));
+  assert.ok(!prompt.includes('"description"'));
+  for (const item of sessions) {
+    assert.ok(prompt.includes('Review ' + item.sessionId + ' 🧪'));
+    assert.ok(prompt.includes('Completed ' + item.sessionId + ' ✓'));
+  }
+  assert.equal(plan.mode, 'ai');
+  assert.equal(plan.goals[0].targetGoalId, undefined);
+  assert.equal(plan.goals[0].description, undefined);
+  assert.equal(plan.goals[0].tasks[0].description, undefined);
+  assert.equal(plan.goals[0].cwd, '/workspace/alpha');
+  assert.deepEqual(plan.goals.flatMap(g => g.tasks.flatMap(task => task.sessionIds)), [a.sessionId, b.sessionId, c.sessionId]);
+  assert.deepEqual(plan.goals[0].tasks[0].edges, [{ from: a.sessionId, to: b.sessionId }]);
+  assert.ok(plan.warnings.length > 0);
+  stubSuccessfulWorker(bin); // Valid stream frame, but not a JSON plan.
+  await request('/organize', { sessions, mode: 'ai' }, 502);
+  assert.equal(store.listGoals().length, 1);
+  assert.deepEqual(readdirSync(store.runsDir), []);
+});
+
+test('native preview and commit reject invalid batches, path mismatches, symlinks, ID aliases and metadata', async t => {
+  const { request, sessions: [a, b], db, store } = await nativeApi(t);
+  const outside = join(store.dataDir, 'rollout-2026-12-14T00-00-00-alpha-start.jsonl');
+  writeFileSync(outside, readFileSync(a.path));
+  const link = a.path.replace('alpha-start.jsonl', 'link.jsonl');
+  symlinkSync(a.path, link);
+  const goals = [{ title: 'Invalid', tasks: [{ sessionIds: [a.sessionId] }] }];
+  for (const sessions of [[], Array(51).fill(a), [null], [a, db], [a, { ...b, path: a.path }],
+    [{ ...a, path: outside }], [{ ...a, sessionId: 'start' }], [{ ...a, sessionId: 'link', path: link }]]) {
+    await request('/organize', { sessions }, 400);
+    await request('/commit-goals', { goals, sessions }, 400);
+  }
+  assert.equal(store.listGoals().length, 1);
+  assert.deepEqual(readdirSync(store.runsDir), []);
+});
+
+test('native commit imports multiple goals with cross-task edges and unlocked follow-ups; retries skip bound IDs', async t => {
+  const { store, request, sessions, bus } = await nativeApi(t);
+  const [a, b, c] = sessions;
+  const goals = [
+    { title: 'Alpha', cwd: '/forged', tasks: [
+      { title: 'First', sessionIds: [a.sessionId, 'fiction'], edges: [{ from: a.sessionId, to: b.sessionId }] },
+      { title: 'Second', sessionIds: [b.sessionId, a.sessionId], edges: [{ from: b.sessionId, to: a.sessionId }],
+        followUps: [{ title: 'Review', prompt: 'Check results', dependsOn: [b.sessionId, c.sessionId] }] },
+    ] },
+    { title: 'Beta', tasks: [{ title: 'Other', sessionIds: [c.sessionId] }] },
+  ];
+  const publish = t.mock.method(bus, 'publish');
+  const result = await request<CommitOrganizedGoalsResult>('/commit-goals', { goals, sessions: [...sessions, a] }, 201);
+  assert.equal(result.totalImportedPoints, 3);
+  assert.equal(result.totalFollowUpPoints, 1);
+  const [alpha, beta] = result.goals;
+  assert.deepEqual(result.goals.map(g => [g.goal.title, g.created, g.createdEdgeCount]), [['Alpha', true, 2], ['Beta', true, 0]]);
+  assert.deepEqual(publish.mock.calls.map(call => call.arguments[0]), [
+    { type: 'graph.changed', goalId: alpha.goal.id }, { type: 'graph.changed', goalId: beta.goal.id },
+  ]);
+  assert.equal(alpha.goal.cwd, '/workspace/alpha');
+  assert.deepEqual(store.listTasks(alpha.goal.id).map(task => task.title), ['First', 'Second']);
+  const [first, second, follow] = store.listPoints(alpha.goal.id);
+  const [third] = store.listPoints(beta.goal.id);
+  assert.deepEqual([first.taskId, second.taskId], alpha.createdTaskIds);
+  assert.deepEqual(alpha.createdPointIds, [first.id, second.id, follow.id]);
+  assert.deepEqual([first.nativeSessionId, second.nativeSessionId, third.nativeSessionId], sessions.map(s => s.sessionId));
+  for (const point of [first, second, third]) {
+    assert.equal(point.status, 'done');
+    assert.equal(point.version, 1);
+    assert.equal(point.sessionVersion, 0);
+    assert.equal(point.conclusion?.source, 'native_import');
+    const run = store.getRun(point.lastRunId!)!;
+    assert.equal(run.status, 'done');
+    assert.equal(run.sessionStrategy, null);
+    assert.equal(run.nativeSessionId, point.nativeSessionId);
+    assert.ok(bus.readSessionEvents(run.eventsPath).some(e => e.text.includes('PRIVATE_TOOL_OUTPUT')));
+  }
+  assert.equal(follow.status, 'pending');
+  assert.equal(follow.lockedByHuman, false);
+  assert.equal(follow.taskId, second.taskId);
+  assert.equal(follow.prompt, 'Check results');
+  assert.deepEqual(store.listEdges(alpha.goal.id).map(e => [e.fromPointId, e.toPointId]),
+    [[first.id, second.id], [second.id, follow.id]]);
+
+  const files = readdirSync(store.runsDir).sort();
+  assert.equal(files.length, 3);
+  store.updatePointRuntime(first.id, { nativeSessionId: null });
+  const retry = await request<CommitOrganizedGoalsResult>('/commit-goals', {
+    goals: [{ targetGoalId: alpha.goal.id, tasks: [{ sessionIds: [a.sessionId, b.sessionId] }] }], sessions: [a, b],
+  }, 201);
+  assert.equal(retry.totalImportedPoints, 0);
+  assert.equal(retry.goals[0].created, false);
+  assert.deepEqual(retry.goals[0].skippedSessionIds, [a.sessionId, b.sessionId]);
+  assert.equal(store.listPoints(alpha.goal.id).length, 3);
+  assert.deepEqual(readdirSync(store.runsDir).sort(), files);
+
+  // This edge is acyclic in the draft but conflicts with the target's existing graph.
+  const before = store.listTasks(alpha.goal.id);
+  const task = { sessionIds: [a.sessionId, b.sessionId], edges: [{ from: b.sessionId, to: a.sessionId }] };
+  await request('/commit-goals', {
+    goals: [{ targetGoalId: alpha.goal.id, tasks: [task] }], sessions: [a, b],
+  }, 409);
+  assert.deepEqual(store.listTasks(alpha.goal.id), before);
+  assert.deepEqual(readdirSync(store.runsDir).sort(), files);
+});
+
+test('native batch failure rolls back earlier goals, staged logs and notifications', async t => {
+  const { store, request, sessions, bus, goalId } = await nativeApi(t);
+  const [a, b, c] = sessions;
+  store.updateGoal(goalId, { archived: true });
+  const before = store.listGoals();
+  const publish = t.mock.method(bus, 'publish');
+  for (const [targetGoalId, status] of [['missing', 404], [goalId, 400]] as const) {
+    const goals = [
+      { title: 'First', tasks: [{ sessionIds: [a.sessionId, b.sessionId] }] },
+      { targetGoalId, tasks: [{ sessionIds: [c.sessionId] }] },
+    ];
+    await request('/commit-goals', { goals, sessions }, status);
+    assert.deepEqual(store.listGoals(), before);
+    assert.deepEqual(readdirSync(store.runsDir), []);
+    assert.equal(publish.mock.callCount(), 0);
+  }
 });
 
 test('effort selection defaults to high and honors user settings and overrides', async t => {

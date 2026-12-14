@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { Worker } from 'node:worker_threads';
-import type { Point, PointConclusion, Run, SessionEvent } from '../shared/types.ts';
+import type { NativeSessionSummary, Point, PointConclusion, Run, SessionEvent } from '../shared/types.ts';
 import { createRequestHandler, PickerUnavailableError, type PickDirectoryResult } from '../server/src/api/router.ts';
 import { ensureStarterGoal } from '../server/src/api/seed.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
@@ -20,6 +20,7 @@ import {
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
+import { buildDeterministicOrganizePlan, validateOrganizePlan } from '../server/src/core/session-organizer.ts';
 
 const conclusion: PointConclusion = {
   summary: 'Validated the data', artifacts: ['report.csv'], highlights: ['OK'],
@@ -45,6 +46,73 @@ function fixture(t: TestContext) {
   });
   return { store, goal, goalId, task, point, run };
 }
+
+function nativeSummary(sessionId: string, cwd?: string): NativeSessionSummary {
+  return { harness: 'codex', sessionId, cwd, path: sessionId + '.jsonl', title: sessionId, updatedAt: '2026-01-02T00:00:00Z' };
+}
+
+test('deterministic organization groups normalized directories, not chronology-based dependencies', () => {
+  const { mode, goals } = buildDeterministicOrganizePlan([
+    nativeSummary('later', '/workspace/alpha/'),
+    { ...nativeSummary('earlier', '/workspace/./alpha'), harness: 'agy', startedAt: '2026-01-01T00:00:00Z' },
+    nativeSummary('other', '/workspace/beta'),
+    nativeSummary('unknown'),
+    { ...nativeSummary('metadata'), importable: false },
+  ], '/workspace/alpha');
+  assert.equal(mode, 'deterministic');
+  // A real workspace equal to the fallback path must not absorb unknown sessions.
+  assert.deepEqual(goals.map(g => [g.title, g.cwd, g.tasks.map(t => t.sessionIds)]), [
+    ['alpha', '/workspace/alpha', [['earlier', 'later']]],
+    ['beta', '/workspace/beta', [['other']]],
+    ['未分组历史会话', '/workspace/alpha', [['unknown']]],
+  ]);
+  for (const task of goals.flatMap(g => g.tasks)) assert.deepEqual(task.edges, []);
+});
+
+test('organization repairs omissions, accepts only selected IDs once and validates links across tasks', () => {
+  const sessions = [
+    ...['first', 'second', 'third', 'omitted'].map(id => nativeSummary(id, '/workspace/alpha')),
+    nativeSummary('outside', '/workspace/beta'), nativeSummary('unplaced'),
+  ];
+  const raw = { goals: [
+    { title: 'Work', description: 'Hidden AI goal instructions', cwd: '/invented', targetGoalId: 'unauthorized', tasks: [
+      { title: 'Start', description: 'Hidden AI task instructions', sessionIds: ['first', 'fiction', 'second'], edges: [
+        { from: 'first', to: 'second' }, { from: 'second', to: 'third' },
+        { from: 'first', to: 'first' }, { from: 'first', to: 'outside' }, { from: 'fiction', to: 'first' },
+      ] },
+      { title: 'End', sessionIds: ['third', 'first'], edges: [
+        { from: 'third', to: 'first' }, { from: 'first', to: 'second' },
+      ], followUps: [
+        { title: ' ', prompt: 'Discard' }, { title: 'Discard', prompt: ' ' },
+        { title: ' Check ', prompt: ' Run tests ', dependsOn: ['third', 'outside', 'omitted', 'third', 'fiction'] },
+        { title: 'Review', prompt: 'Review changes' }, { title: 'Excess', prompt: 'Beyond the AI limit' },
+      ] },
+    ] },
+    { cwd: 123, tasks: [{ sessionIds: ['outside', 'second'] }] },
+    { tasks: [{ sessionIds: ['fiction'] }] },
+  ] };
+  const { goals, warnings } = validateOrganizePlan(raw, sessions, 'ai', '/fallback');
+  assert.deepEqual(goals.map(g => g.cwd), ['/workspace/alpha', '/workspace/beta', '/fallback']);
+  assert.equal(goals[0].targetGoalId, undefined);
+  assert.equal(goals[0].description, undefined);
+  assert.equal(goals[0].tasks[0].description, undefined);
+  const explicit = validateOrganizePlan(raw, sessions, 'deterministic', '/fallback');
+  assert.equal(explicit.goals[0].description, 'Hidden AI goal instructions');
+  assert.equal(explicit.goals[0].tasks[0].description, 'Hidden AI task instructions');
+  assert.deepEqual(goals[0].tasks.map(t => t.sessionIds), [['first', 'second'], ['third'], ['omitted']]);
+  const tasks = goals.flatMap(g => g.tasks);
+  assert.deepEqual(tasks.flatMap(t => t.sessionIds).sort(), sessions.map(s => s.sessionId).sort());
+  assert.deepEqual(tasks.flatMap(t => t.edges ?? []), [
+    { from: 'first', to: 'second' }, { from: 'second', to: 'third' },
+  ]);
+  assert.deepEqual(tasks.flatMap(t => t.followUps ?? []), [
+    { title: 'Check', prompt: 'Run tests', dependsOn: ['third', 'omitted'] },
+    { title: 'Review', prompt: 'Review changes', dependsOn: [] },
+  ]);
+  for (const id of ['fiction', 'omitted', 'unplaced']) assert.ok(warnings.some(w => w.includes(id)));
+  assert.ok(warnings.some(w => w.includes('重复会话')));
+  assert.ok(warnings.some(w => w.includes('循环依赖')));
+});
 
 test('CRUD round-trips structured data, hydrates snapshots and cascades deletions', t => {
   const { store, goalId, task, point, run } = fixture(t);
@@ -920,7 +988,11 @@ test('cross-goal move keeps Point identity and Run history, removes incident lin
   const first = store.createTask({ goalId: targetGoalId, title: 'First' });
   store.createTask({ goalId: targetGoalId, title: 'Second' });
   const result = await request('POST', path, { targetGoalId });
-  const expected = { ...moving, goalId: targetGoalId, taskId: first.id, updatedAt: result.point.updatedAt };
+  const expected = {
+    ...moving, goalId: targetGoalId, taskId: first.id,
+    nativeSessionId: null, nativeSessionPath: null, sessionVersion: null,
+    updatedAt: result.point.updatedAt,
+  };
   assert.deepEqual(result, {
     point: expected, sourceGoalId: goalId, targetGoalId, removedEdgeCount: 2, staledPointIds: [output.id, end.id],
   });
@@ -947,6 +1019,53 @@ test('cross-goal move keeps Point identity and Run history, removes incident lin
   } finally {
     db.close();
   }
+});
+
+test('cross-goal move forces fresh target context in auto mode while keeping read-session access', async t => {
+  const { store, request, moving, path } = moveFixture(t);
+  const targetGoal = store.createGoal({ title: 'Target Project', description: 'NEW_GOAL_RULES', cwd: '/workspace/beta' });
+  const targetTask = store.createTask({ goalId: targetGoal.id, title: 'Beta Delivery', description: 'NEW_TASK_RULES' });
+  const moveRes = await request('POST', path, { targetGoalId: targetGoal.id, targetTaskId: targetTask.id });
+  assert.equal(moveRes.point.nativeSessionId, null);
+  assert.equal(moveRes.point.sessionVersion, null);
+  assert.equal(moveRes.point.lastRunId, moving.lastRunId);
+
+  const downstream = store.createPoint({
+    goalId: targetGoal.id, taskId: targetTask.id, title: 'Follow-up', prompt: 'Execute in beta',
+    harness: moving.harness, dependsOn: [moving.id],
+  }).point;
+  const autoPlan = await request('GET', `points/${downstream.id}/context?mode=auto`);
+  assert.equal(autoPlan.sessionStrategy, 'fresh');
+  assert.equal(autoPlan.inheritFromPointId, null);
+  assert.equal(autoPlan.inheritNativeSessionId, null);
+  assert.equal(autoPlan.upstreams[0].delivery, 'card_and_read');
+  assert.ok(autoPlan.compiledPrompt.includes('NEW_GOAL_RULES'));
+  assert.ok(autoPlan.compiledPrompt.includes('NEW_TASK_RULES'));
+  assert.ok(autoPlan.compiledPrompt.includes('Workspace cwd: /workspace/beta'));
+  assert.ok(autoPlan.compiledPrompt.includes(`upstream | ${moving.id} | ${moving.title}`));
+});
+
+test('PATCH task description and goal cwd invalidate completed work and refresh resumed context', async t => {
+  const { store, goalId, task, point, run, request } = apiFixture(t);
+  const otherTask = store.createTask({ goalId, title: 'Downstream Task' });
+  const a = point('InTask');
+  const b = store.createPoint({ goalId, taskId: otherTask.id, title: 'CrossTaskChild', prompt: 'Use A', dependsOn: [a.id] }).point;
+  store.updatePointRuntime(a.id, { status: 'done', conclusion, nativeSessionId: 'self-a', sessionVersion: a.version });
+  store.updateRun(run(a).id, { status: 'done', nativeSessionId: 'self-a' });
+  store.updatePointRuntime(b.id, { status: 'done', conclusion });
+
+  const taskPatch = await request('PATCH', 'tasks/' + task.id, { description: 'TASK_LIMIT_FIVE' });
+  assert.deepEqual(taskPatch.staledPointIds, [a.id, b.id]);
+  assert.equal(store.getPoint(a.id)?.staleReason, '任务描述已变更');
+  const resumedTask = await request('GET', `points/${a.id}/context?mode=resume`);
+  assert.ok(resumedTask.compiledPrompt.includes('TASK_LIMIT_FIVE'));
+  assert.ok(!resumedTask.compiledPrompt.includes('Workspace cwd:'));
+
+  const goalCwdPatch = await request('PATCH', 'goals/' + goalId, { cwd: '/workspace/new-root' });
+  assert.deepEqual(goalCwdPatch.staledPointIds, []);
+  const resumedCwd = await request('GET', `points/${a.id}/context?mode=resume`);
+  assert.ok(resumedCwd.compiledPrompt.includes('TASK_LIMIT_FIVE'));
+  assert.ok(resumedCwd.compiledPrompt.includes('Workspace cwd: /workspace/new-root'));
 });
 
 test('cross-goal move rolls back both graphs if updating Run history fails', t => {
