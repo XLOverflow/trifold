@@ -202,14 +202,60 @@ export interface HarnessStatus {
   detail?: string;
 }
 
-export interface NativeSessionSummary {
+export interface OrganizeSessionItem {
   harness: HarnessKind;
   sessionId: string;
-  title: string;
-  cwd?: string;
-  updatedAt: string;
   path: string;
+  title?: string;
+  cwd?: string;
+}
+
+export interface NativeSessionSummary extends OrganizeSessionItem {
+  title: string;
+  updatedAt: string;
   sizeBytes?: number;
+  startedAt?: string;
+  importable?: boolean;
+  firstPrompt?: string;
+  lastSummary?: string;
+  alreadyImported?: boolean;
+  importedGoalIds?: string[];
+  importedGoalTitles?: string[];
+}
+
+export interface OrganizedTaskDraft {
+  title: string;
+  description?: string;
+  sessionIds: string[];
+  edges?: Array<{ from: string; to: string }>;
+  followUps?: Array<{ title: string; prompt: string; dependsOn?: string[] }>;
+}
+
+export interface OrganizedGoalDraft {
+  title: string;
+  description?: string;
+  cwd: string;
+  targetGoalId?: string;
+  tasks: OrganizedTaskDraft[];
+}
+
+export interface OrganizeSessionsPlan {
+  mode: 'deterministic' | 'ai';
+  goals: OrganizedGoalDraft[];
+  warnings: string[];
+}
+
+export interface CommitOrganizedGoalsResult {
+  goals: Array<{
+    goal: Goal;
+    created: boolean;
+    createdTaskIds: string[];
+    createdPointIds: string[];
+    skippedSessionIds: string[];
+    createdEdgeCount: number;
+  }>;
+  totalImportedPoints: number;
+  totalFollowUpPoints: number;
 }
 
 export interface GoalGraphSnapshot {

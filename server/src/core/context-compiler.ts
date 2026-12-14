@@ -13,6 +13,14 @@ import type {
   Task,
   UpstreamContextItem,
 } from '../../../shared/types.ts';
+import { GOAL_CWD_CHANGED, GOAL_DESCRIPTION_CHANGED, TASK_DESCRIPTION_CHANGED } from './graph.ts';
+
+function hasContextReason(reason: string | null | undefined, token: string): boolean {
+  return Boolean(reason?.split('；').some((part) => {
+    const normalized = part.replace(/^运行期间/, '');
+    return normalized === token || normalized.startsWith(token + ' ');
+  }));
+}
 
 export function isTrifoldSkillInstalled(cwd = process.cwd(), homeDir = homedir()): boolean {
   return [join(homeDir, '.agents'), join(cwd, '.agents'), cwd].some((root) => {
@@ -234,6 +242,7 @@ export function planPointContext(args: {
   const upstreams: UpstreamContextItem[] = upstreamPoints.map((u) => {
     const sameTask = u.taskId === point.taskId;
     const hasNativeSession = Boolean(u.nativeSessionId);
+    const hasReadableSession = hasNativeSession || Boolean(u.lastRunId);
     if (inheritBase && u.id === inheritBase.id) {
       return {
         pointId: u.id,
@@ -251,7 +260,7 @@ export function planPointContext(args: {
         summaryPreview: summarizePoint(u),
       };
     }
-    if (!hasNativeSession) {
+    if (!hasReadableSession) {
       return {
         pointId: u.id,
         title: u.title,
@@ -277,11 +286,13 @@ export function planPointContext(args: {
       hasNativeSession,
       delivery: 'card_and_read',
       reason:
-        u.harness !== harness
-          ? `跨执行器 (${u.harness.toUpperCase()} → ${harness.toUpperCase()})，注入摘要 + 按需 read-session`
-          : requestedMode === 'fresh'
-            ? '已选洁净新建，注入摘要 + 按需 read-session'
-            : `${fallbackReason ?? '未继承该会话'}，注入摘要 + 按需 read-session`,
+        !hasNativeSession
+          ? '无当前目标可继承会话，注入摘要 + 按需 read-session'
+          : u.harness !== harness
+            ? `跨执行器 (${u.harness.toUpperCase()} → ${harness.toUpperCase()})，注入摘要 + 按需 read-session`
+            : requestedMode === 'fresh'
+              ? '已选洁净新建，注入摘要 + 按需 read-session'
+              : `${fallbackReason ?? '未继承该会话'}，注入摘要 + 按需 read-session`,
       summaryPreview: summarizePoint(u),
     };
   });
@@ -306,14 +317,22 @@ export function planPointContext(args: {
 
   const includeGoal =
     needsTrifoldContext ||
-    point.staleReason === '目标描述已变更' ||
-    inheritBase?.staleReason === '目标描述已变更';
-  const includeTask = needsTrifoldContext || (inheritBase && inheritBase.taskId !== point.taskId);
+    hasContextReason(point.staleReason, GOAL_DESCRIPTION_CHANGED) ||
+    hasContextReason(inheritBase?.staleReason, GOAL_DESCRIPTION_CHANGED);
+  const includeCwd =
+    needsTrifoldContext ||
+    hasContextReason(point.staleReason, GOAL_CWD_CHANGED) ||
+    hasContextReason(inheritBase?.staleReason, GOAL_CWD_CHANGED);
+  const includeTask =
+    needsTrifoldContext ||
+    Boolean(inheritBase && inheritBase.taskId !== point.taskId) ||
+    hasContextReason(point.staleReason, TASK_DESCRIPTION_CHANGED) ||
+    hasContextReason(inheritBase?.staleReason, TASK_DESCRIPTION_CHANGED);
   const lock = point.lockedByHuman ? ' [Human-locked]' : '';
   const compiledPrompt = [
     includeGoal && `Goal: ${goal.title} (${goal.id})`,
     includeGoal && (goal.description || '(no description)'),
-    needsTrifoldContext && `Workspace cwd: ${goal.cwd}`,
+    includeCwd && `Workspace cwd: ${goal.cwd}`,
     inheritBase && `Continuing from upstream session "${inheritBase.title}" (${inheritBase.id}).`,
     isResumeSelf && `Resume point ${point.id}.${lock}`,
     syncDeltaBlock,

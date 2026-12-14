@@ -103,9 +103,12 @@ export async function callTool(name, args = {}) {
       return request(`points/${id(pointId)}/session?${params}`);
     }
     case 'trifold_commit':
-    case 'trifold_ask_human':
+    case 'trifold_ask_human': {
       if (!caller) throw new Error('TRIFOLD_POINT_ID is required');
-      return request(`points/${id(caller)}/agent/${name === 'trifold_commit' ? 'commit' : 'ask-human'}`, args);
+      const runId = process.env.TRIFOLD_RUN_ID;
+      const payload = runId ? { ...args, runId } : args;
+      return request(`points/${id(caller)}/agent/${name === 'trifold_commit' ? 'commit' : 'ask-human'}`, payload);
+    }
     default: {
       const goal = id(await resolveGoal(args, caller));
       if (name === 'trifold_graph') return request(`goals/${goal}/graph`);

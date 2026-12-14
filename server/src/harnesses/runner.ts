@@ -1,16 +1,22 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { closeSync, mkdirSync, openSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import type { HarnessKind, Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings } from '../../../shared/types.ts';
+import type {
+  CommitOrganizedGoalsResult, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
+  Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
+} from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
 import {
   getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
+import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
+import { TargetGoalNotFoundError } from '../core/store.ts';
 import { detectHarnesses, resolveAgyBin, resolveCodexBin } from './detect.ts';
-import { findAgySessionFile, findCodexSessionFile, listNativeSessions } from './native-sessions.ts';
+import { extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, listNativeSessions } from './native-sessions.ts';
 import {
   extractJsonFromText, parseAgyNativeTranscript, parseAgyStreamLine, parseCodexNativeRollout, parseCodexStreamLine,
   readCodexCumulativeUsage,
@@ -24,12 +30,15 @@ type RunnerOptions = {
   cliPath: string;
 };
 type Args<K extends keyof HarnessRunnerLike> = Parameters<HarnessRunnerLike[K]>[0];
+type PreparedSession = OrganizeSessionItem & {
+  eventsPath: string; prompt: string; summary: string; saved: boolean;
+};
 type Active = { child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void> };
 type Result = { message: string; usage?: RunUsage; error?: string };
 type Invocation = {
   harness: HarnessKind; model: string; effort: ReasoningEffort; explicitEffort?: boolean;
   cwd: string; prompt: string; resumeId?: string; forkId?: string;
-  env?: NodeJS.ProcessEnv; planning?: boolean;
+  env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number };
   onSpawn?: (child: ChildProcess) => void;
   onSession?: (id: string) => void;
   onEvent?: (event: Event) => void;
@@ -41,7 +50,75 @@ function nativeFile(harness: HarnessKind, id: string) {
   return harness === 'codex' ? findCodexSessionFile(id) : findAgySessionFile(id);
 }
 
-function command(args: Invocation, plain: boolean) {
+function truncateSummary(text: string, limit = 6000): string {
+  const clean = text.trim();
+  if (clean.length <= limit) return clean;
+  const slice = clean.slice(0, limit);
+  const lastBreak = slice.lastIndexOf('\n');
+  const cut = lastBreak > limit * 0.6 ? slice.slice(0, lastBreak).trimEnd() : slice.trimEnd();
+  return cut + '\n…';
+}
+
+export class InvalidNativeSessionError extends Error {}
+export class SessionPlannerError extends Error {}
+
+export function nativeSessionPoints(store: TransactionalStore, goalId: string): Map<string, string> {
+  const points = new Map<string, string>();
+  for (const point of store.listPoints(goalId)) {
+    if (point.nativeSessionId) points.set(point.nativeSessionId, point.id);
+  }
+  // A later fresh run can replace the Point's native binding. Runs are newest first.
+  for (const run of store.listRunsForGoal(goalId)) {
+    if (run.nativeSessionId && !points.has(run.nativeSessionId)) points.set(run.nativeSessionId, run.pointId);
+  }
+  return points;
+}
+
+function verifyNativeSession(item: OrganizeSessionItem) {
+  if (!item || (item.harness !== 'codex' && item.harness !== 'agy') ||
+      typeof item.sessionId !== 'string' || !item.sessionId || typeof item.path !== 'string' ||
+      (item.title !== undefined && typeof item.title !== 'string') ||
+      (item.cwd !== undefined && typeof item.cwd !== 'string')) {
+    throw new InvalidNativeSessionError('Invalid native session');
+  }
+  if (nativeFile(item.harness, item.sessionId) !== item.path) {
+    throw new InvalidNativeSessionError('Invalid native session ID or path');
+  }
+  if (item.path.endsWith('.db')) {
+    throw new InvalidNativeSessionError('AGY CLI database has metadata only; a JSONL transcript is required');
+  }
+  // The native finder matches suffixes; a suffix of a valid ID is not a second session.
+  if (item.harness === 'codex') {
+    const id = /^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)\.jsonl(?:\.zst)?$/.exec(basename(item.path))?.[1];
+    if (id && id !== item.sessionId) throw new InvalidNativeSessionError('Native session ID mismatch');
+  }
+}
+
+function sessionDigests(sessions: OrganizeSessionItem[]): NativeSessionSummary[] {
+  if (!Array.isArray(sessions) || !sessions.length || sessions.length > 50) {
+    throw new InvalidNativeSessionError('Select between 1 and 50 native sessions');
+  }
+  const digests = new Map<string, NativeSessionSummary>();
+  for (const item of sessions) {
+    verifyNativeSession(item);
+    const { sessionId, harness, path } = item;
+    const previous = digests.get(sessionId);
+    if (previous) {
+      if (previous.path !== path) throw new InvalidNativeSessionError('Ambiguous native session ID');
+      continue;
+    }
+    // Only the file is authoritative for workspace, timestamps and message content.
+    const digest = extractNativeSessionDigest({
+      harness, sessionId, path, title: item.title?.trim() || sessionId, updatedAt: statSync(path).mtime.toISOString(),
+    });
+    if (digest.sessionId !== sessionId) throw new InvalidNativeSessionError('Native session ID mismatch');
+    if (!item.title?.trim() && digest.firstPrompt) digest.title = digest.firstPrompt.slice(0, 120);
+    digests.set(sessionId, digest);
+  }
+  return [...digests.values()];
+}
+
+function command(args: Invocation, plain: boolean, noEphemeral = false) {
   const { harness, model, effort, explicitEffort, prompt, resumeId, forkId, cwd, planning } = args;
   const useModel = Boolean(model && model !== 'default');
   if (harness === 'agy') {
@@ -61,6 +138,7 @@ function command(args: Invocation, plain: boolean) {
   if (forkId) return ['exec', 'fork', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), forkId, '-'];
   if (resumeId) return ['exec', 'resume', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), resumeId, '-'];
   return ['exec', ...modelArgs, ...approval, '--sandbox', planning ? 'read-only' : 'workspace-write',
+    ...(planning && !noEphemeral ? ['--ephemeral'] : []),
     '--skip-git-repo-check', '--json', '-C', cwd, '-'];
 }
 
@@ -129,9 +207,13 @@ function terminate(child: ChildProcess, signal: NodeJS.Signals) {
   } else child.kill(signal);
 }
 
-async function execute(args: Invocation, retryStart?: number): Promise<Result> {
+async function execute(
+  args: Invocation,
+  retry: { start?: number; plain?: boolean; noEphemeral?: boolean } = {},
+): Promise<Result> {
   const { harness, cwd, prompt, planning } = args;
-  const plain = retryStart !== undefined;
+  const plain = Boolean(retry.plain);
+  const noEphemeral = Boolean(retry.noEphemeral);
   const bin = harness === 'codex' ? resolveCodexBin() : resolveAgyBin();
   if (!bin) throw new Error(`${harness} executable not found`);
   const env: NodeJS.ProcessEnv = { ...process.env, ...args.env,
@@ -139,11 +221,14 @@ async function execute(args: Invocation, retryStart?: number): Promise<Result> {
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
   }
-  const start = retryStart ?? performance.now();
-  const child = spawn(bin, command(args, plain), { cwd, env, detached: processGroups });
-  const timeout = planning ? setTimeout(() => terminate(child, 'SIGKILL'), 180_000) : undefined;
-  child.once('close', () => clearTimeout(timeout));
+  const start = retry.start ?? performance.now();
+  const child = spawn(bin, command(args, plain, noEphemeral), { cwd, env, detached: processGroups });
   let stderr = '', output = '', failure = '';
+  const timeout = planning ? setTimeout(() => {
+    failure = 'Planner timed out';
+    terminate(child, 'SIGKILL');
+  }, planning.timeoutMs) : undefined;
+  child.once('close', () => clearTimeout(timeout));
   let ttftMs: number | undefined;
   const markFirstEvent = () => { ttftMs ??= Math.round(performance.now() - start); };
   const parser = stream(args, markFirstEvent);
@@ -177,7 +262,11 @@ async function execute(args: Invocation, retryStart?: number): Promise<Result> {
   // Never replay a turn after a model/transport failure: only retry an argument parser rejection.
   if (code && harness === 'codex' && args.resumeId && !plain && !failure && !seen &&
       /(?:unexpected|unknown|unrecognized|unsupported)[^\n]*--json\b|--json\b[^\n]*not supported/i.test(stderr)) {
-    return execute(args, start);
+    return execute(args, { start, plain: true, noEphemeral });
+  }
+  if (code && harness === 'codex' && args.planning && !noEphemeral && !failure && !seen &&
+      /(?:unexpected|unknown|unrecognized|unsupported)[^\n]*--ephemeral\b|--ephemeral\b[^\n]*not supported/i.test(stderr)) {
+    return execute(args, { start, plain, noEphemeral: true });
   }
   if (plain && output.trim()) {
     result.message = output.trim();
@@ -443,17 +532,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       'Graph: ' + JSON.stringify({ goal, tasks, points, edges, liveRunIds }),
       'Instruction: ' + instruction,
     ].join('\n');
-    const settings = this.options.store.getSettings();
-    const result = await execute({
-      harness,
-      model: settings.defaultModels[harness] || 'default',
-      effort: settings.defaultEffort,
-      prompt,
-      cwd: goal.cwd,
-      planning: true,
-    });
-    if (result.error) throw new Error(result.error);
-    const plan = extractJsonFromText(result.message);
+    const plan = await this.planJson(harness, prompt, goal.cwd, 180_000);
     if (!plan || typeof plan !== 'object' || !('summary' in plan) || typeof plan.summary !== 'string' ||
         !('ops' in plan) || !Array.isArray(plan.ops) || !plan.ops.every(isGraphPatchOp)) {
       throw new Error('Invalid graph patch from planner');
@@ -461,31 +540,164 @@ export class HarnessRunner implements HarnessRunnerLike {
     return { summary: plan.summary, ops: plan.ops, plannerHarness: harness };
   }
 
-  async importNativeSession({ goalId, taskId, harness, sessionId, path, title }: Args<'importNativeSession'>) {
+  private async planJson(harness: HarnessKind, prompt: string, cwd: string, timeoutMs: number, model?: string) {
+    const settings = this.options.store.getSettings();
+    const result = await execute({
+      harness, prompt, cwd, planning: { timeoutMs },
+      model: model || settings.defaultModels[harness] || 'default',
+      effort: settings.defaultEffort,
+    });
+    if (result.error) throw new Error(result.error);
+    return extractJsonFromText(result.message);
+  }
+
+  async organizeNativeSessions({
+    sessions, mode = 'deterministic', harness = 'codex', model,
+  }: Args<'organizeNativeSessions'> & { model?: string }) {
+    if (mode !== 'deterministic' && mode !== 'ai') throw new InvalidNativeSessionError('Invalid organization mode');
+    if (harness !== 'codex' && harness !== 'agy') throw new InvalidNativeSessionError('Invalid planner harness');
+    if (model !== undefined && (typeof model !== 'string' || !model.trim() || /^-|[\0\r\n]/.test(model.trim()))) {
+      throw new InvalidNativeSessionError('Invalid planner model');
+    }
+    const digests = sessionDigests(sessions);
+    const cwd = process.cwd();
+    if (mode !== 'ai') return { ...buildDeterministicOrganizePlan(digests, cwd), digests };
+
+    let raw;
+    try {
+      raw = await this.planJson(harness, buildOrganizePrompt(digests), cwd, 90_000, model?.trim());
+      if (!raw || typeof raw !== 'object' || !('goals' in raw) || !Array.isArray(raw.goals)) {
+        throw new Error('Invalid planner response');
+      }
+    } catch (cause) {
+      throw new SessionPlannerError('AI 整理失败，请重试或改用按目录整理（0 Token）。', { cause });
+    }
+    return { ...validateOrganizePlan(raw, digests, 'ai', cwd), digests };
+  }
+
+  private withNativeImports<T>(
+    sessions: OrganizeSessionItem[], work: (prepared: Map<string, PreparedSession>) => T,
+  ): T {
+    const prepared = new Map<string, PreparedSession>();
+    let committed = false;
+    try {
+      for (const item of sessions) {
+        const { harness, path, sessionId } = item;
+        const events = harness === 'codex' ? parseCodexNativeRollout(path) : parseAgyNativeTranscript(path);
+        if (!events.length) throw new InvalidNativeSessionError('Empty native session');
+        const prompt = events.find(e => e.kind === 'user')?.text || item.title || sessionId;
+        const summary = events.findLast(e => e.kind === 'message' && e.text.trim())?.text || prompt;
+        const eventsPath = this.eventsPath();
+        mkdirSync(dirname(eventsPath));
+        prepared.set(sessionId, { ...item, prompt, summary: truncateSummary(summary), eventsPath, saved: false });
+        // Parsers already assign contiguous indices. No other writer can see this new file before commit.
+        const fd = openSync(eventsPath, 'wx');
+        try {
+          for (const event of events) writeFileSync(fd, JSON.stringify(event) + '\n');
+        } finally { closeSync(fd); }
+      }
+      const result = this.options.store.transaction(() => work(prepared));
+      committed = true;
+      return result;
+    } finally {
+      for (const session of prepared.values()) {
+        if (committed && session.saved) continue;
+        try { rmSync(dirname(session.eventsPath), { recursive: true, force: true }); }
+        catch (error) { console.error('Failed to clean up staged native session', error); }
+      }
+    }
+  }
+
+  private saveNativeSession(goalId: string, taskId: string, session: PreparedSession) {
+    const { store } = this.options;
+    const { harness, sessionId, path, title, prompt, summary, eventsPath } = session;
+    const { point } = store.createPoint({ goalId, taskId, harness, title: title?.trim() || prompt.slice(0, 100), prompt });
+    const native = { nativeSessionId: sessionId, nativeSessionPath: path };
+    const run = store.createRun({ goalId, pointId: point.id, harness, model: 'native', mode: 'fresh',
+      eventsPath, compiledPrompt: prompt, ...native });
+    const endedAt = now();
+    const imported = this.runtime(point.id, {
+      ...native, lastRunId: run.id, status: 'done', sessionVersion: 0,
+      conclusion: { summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'native_import' },
+    });
+    session.saved = true;
+    return { point: imported, run: store.updateRun(run.id, { status: 'done', endedAt })! };
+  }
+
+  async importNativeSession(item: Args<'importNativeSession'>) {
+    verifyNativeSession(item);
+    const result = this.withNativeImports([item], prepared =>
+      this.saveNativeSession(item.goalId, item.taskId, prepared.get(item.sessionId)!));
+    this.options.eventBus.publish({ type: 'graph.changed', goalId: item.goalId, pointId: result.point.id });
+    return result;
+  }
+
+  async commitOrganizedGoals({ sessions, plan }: Args<'commitOrganizedGoals'>) {
+    if (!Array.isArray(plan?.goals) || !plan.goals.length || plan.goals.some(goal =>
+      !Array.isArray(goal?.tasks) || (goal.targetGoalId !== undefined &&
+        (typeof goal.targetGoalId !== 'string' || !goal.targetGoalId.trim())))) {
+      throw new InvalidNativeSessionError('Invalid goal drafts');
+    }
+    const digests = sessionDigests(sessions);
+    // Only a human-edited preview may specify a target Goal, never the planner.
+    const { goals } = validateOrganizePlan(plan, digests, 'deterministic', process.cwd());
     const { store, eventBus } = this.options;
-    if (harness !== 'codex' && harness !== 'agy') throw new Error('Invalid harness');
-    if (nativeFile(harness, sessionId) !== path) throw new Error('Invalid native session ID or path');
-    if (path.endsWith('.db')) throw new Error('AGY CLI database has metadata only; a JSONL transcript is required');
-    const events = harness === 'codex' ? parseCodexNativeRollout(path) : parseAgyNativeTranscript(path);
-    if (!events.length) throw new Error('Empty native session');
-    const prompt = events.find(e => e.kind === 'user')?.text || title || sessionId;
-    const summary = events.findLast(e => e.kind === 'message' && e.text.trim())?.text || prompt;
-    const eventsPath = this.eventsPath();
-    for (const { index, ...event } of events) eventBus.appendSessionEvent(eventsPath, event);
-    const save = () => {
-      const { point } = store.createPoint({ goalId, taskId, harness, title: title?.trim() || prompt.slice(0, 100), prompt });
-      const native = { nativeSessionId: sessionId, nativeSessionPath: path };
-      const run = store.createRun({ goalId, pointId: point.id, harness, model: 'native', mode: 'fresh',
-        eventsPath, compiledPrompt: prompt, ...native });
-      const endedAt = now();
-      const imported = this.runtime(point.id, {
-        ...native, lastRunId: run.id, status: 'done', sessionVersion: 0,
-        conclusion: { summary: summary.slice(0, 2000), artifacts: [], highlights: [], updatedAt: endedAt, source: 'native_import' },
-      });
-      return { point: imported, run: store.updateRun(run.id, { status: 'done', endedAt })! };
-    };
-    const result = store.transaction(save);
-    eventBus.publish({ type: 'graph.changed', goalId, pointId: result.point.id });
+    const result = this.withNativeImports(digests, prepared => {
+      const batch: CommitOrganizedGoalsResult = { goals: [], totalImportedPoints: 0, totalFollowUpPoints: 0 };
+      for (const draft of goals) {
+        const { targetGoalId, title, description, cwd } = draft;
+        const goal = targetGoalId ? store.getGoal(targetGoalId) : store.createGoal({ title, description, cwd });
+        if (!goal) throw new TargetGoalNotFoundError('Target goal not found');
+        if (goal.archived) throw new InvalidNativeSessionError('Cannot import into an archived goal');
+        const goalId = goal.id;
+        const ids = targetGoalId ? nativeSessionPoints(store, goalId) : new Map<string, string>();
+        const entry: CommitOrganizedGoalsResult['goals'][number] = {
+          goal, created: !targetGoalId, createdTaskIds: [], createdPointIds: [], skippedSessionIds: [], createdEdgeCount: 0,
+        };
+        for (const task of draft.tasks) {
+          const { id: taskId } = store.createTask({ goalId, title: task.title, description: task.description });
+          entry.createdTaskIds.push(taskId);
+          for (const sessionId of task.sessionIds) {
+            if (ids.has(sessionId)) {
+              entry.skippedSessionIds.push(sessionId);
+              continue;
+            }
+            const { point } = this.saveNativeSession(goalId, taskId, prepared.get(sessionId)!);
+            ids.set(sessionId, point.id);
+            entry.createdPointIds.push(point.id);
+            batch.totalImportedPoints++;
+          }
+        }
+
+        // Cross-task dependencies can reference sessions imported later, or already present.
+        const edges = new Set(store.listEdges(goalId).map(e => e.fromPointId + ':' + e.toPointId));
+        for (const [index, task] of draft.tasks.entries()) {
+          for (const edge of task.edges ?? []) {
+            const fromPointId = ids.get(edge.from)!;
+            const toPointId = ids.get(edge.to)!;
+            const key = fromPointId + ':' + toPointId;
+            if (fromPointId === toPointId || edges.has(key)) continue;
+            store.createEdge({ goalId, fromPointId, toPointId });
+            edges.add(key);
+            entry.createdEdgeCount++;
+          }
+          for (const followUp of task.followUps ?? []) {
+            const { point, edges } = store.createPoint({
+              goalId, taskId: entry.createdTaskIds[index], title: followUp.title, prompt: followUp.prompt,
+              lockedByHuman: false, dependsOn: followUp.dependsOn?.map(id => ids.get(id)!),
+            });
+            entry.createdPointIds.push(point.id);
+            entry.createdEdgeCount += edges.length;
+            batch.totalFollowUpPoints++;
+          }
+        }
+        batch.goals.push(entry);
+      }
+      return batch;
+    });
+    for (const goalId of new Set(result.goals.map(entry => entry.goal.id))) {
+      eventBus.publish({ type: 'graph.changed', goalId });
+    }
     return result;
   }
 }

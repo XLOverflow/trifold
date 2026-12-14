@@ -462,9 +462,13 @@ export class TrifoldStore implements StoreLike {
       `).run(sourceGoalId, pointId, pointId);
       this.db.prepare('DELETE FROM cross_reads WHERE callerPointId = ? OR targetPointId = ?').run(pointId, pointId);
 
-      // The composite runs → points foreign key is valid again once both updates complete.
+      // Cross-goal moves detach inheritable native session pointers so the new Goal never
+      // silently inherits the old Goal's brief/cwd, while Run history stays intact for read-session.
       this.db.exec('PRAGMA defer_foreign_keys = ON');
-      const moved = this.update<Point>('points', pointId, { goalId: targetGoalId, taskId }, ['goalId', 'taskId'])!;
+      const moved = this.update<Point>('points', pointId, {
+        goalId: targetGoalId, taskId,
+        nativeSessionId: null, nativeSessionPath: null, sessionVersion: null,
+      }, ['goalId', 'taskId', 'nativeSessionId', 'nativeSessionPath', 'sessionVersion'])!;
       this.db.prepare('UPDATE runs SET goalId = ? WHERE pointId = ?').run(targetGoalId, pointId);
       return { point: moved, sourceGoalId, targetGoalId, removedEdgeCount: Number(removed.changes), staledPointIds };
     });

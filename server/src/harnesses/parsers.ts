@@ -1,4 +1,5 @@
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { zstdDecompressSync } from 'node:zlib';
 import type { RunUsage, SessionEvent } from '../../../shared/types.ts';
 
 type Event = Omit<SessionEvent, 'index'>;
@@ -169,6 +170,7 @@ function usage(row: Row, fallback?: Row): RunUsage | undefined {
 type CodexTokenCounts = Required<Pick<RunUsage, 'inputTokens' | 'cachedInputTokens' | 'cacheWriteTokens' | 'outputTokens'>>;
 
 export function readCodexCumulativeUsage(filePath: string): CodexTokenCounts | null {
+  if (filePath.endsWith('.zst')) return null;
   let fd: number;
   try {
     fd = openSync(filePath, 'r');
@@ -307,9 +309,21 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
   return { events: [] };
 }
 
+function readTranscriptText(filePath: string): string {
+  const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const raw = readFileSync(fd);
+    return filePath.endsWith('.zst')
+      ? zstdDecompressSync(raw, { maxOutputLength: 128 * 1024 * 1024 }).toString('utf8')
+      : raw.toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function nativeEvents(filePath: string, parse: (row: Row, timestamp: string) => Event[]) {
   const events: SessionEvent[] = [];
-  for (const line of readFileSync(filePath, 'utf8').split('\n')) {
+  for (const line of readTranscriptText(filePath).split('\n')) {
     const row = decode(line);
     const timestamp = string(row.timestamp ?? row.created_at) || new Date().toISOString();
     for (const e of parse(row, timestamp)) {
@@ -382,7 +396,8 @@ export function parseAgyNativeTranscript(filePath: string): SessionEvent[] {
     const events: Event[] = [];
     if (row.thinking) events.push(event(now, 'thinking', 'Thinking', row.thinking));
     if (row.content) {
-      const kind = row.type === 'PLANNER_RESPONSE' ? 'message' : row.type === 'USER_INPUT' ? 'user'
+      const kind = row.type === 'PLANNER_RESPONSE' || row.type === 'AGENT_RESPONSE' ? 'message'
+        : row.type === 'USER_INPUT' ? 'user'
         : row.type === 'GENERIC' ? 'tool_result' : row.type === 'ERROR' ? 'error' : 'system';
       events.push(event(now, kind, string(row.type), row.content));
     }

@@ -71,13 +71,63 @@ export function propagateStale(store: StoreLike, sourcePointId: string, reason: 
   });
 }
 
+export const GOAL_DESCRIPTION_CHANGED = '目标描述已变更';
+export const GOAL_CWD_CHANGED = '目标工作目录已变更';
+export const TASK_DESCRIPTION_CHANGED = '任务描述已变更';
+
+function mergeReason(existing: string | null, next: string): string {
+  if (!existing) return next;
+  const parts = existing.split('；');
+  for (const part of next.split('；')) {
+    if (part && !parts.includes(part)) parts.push(part);
+  }
+  return parts.join('；');
+}
+
+function markContextChanged(store: StoreLike, points: Point[], reason: string): void {
+  for (const point of points) {
+    const current = store.getPoint(point.id);
+    if (!current) continue;
+    if (current.status === 'running' || current.activeRunId) {
+      store.updatePoint(current.id, { staleReason: mergeReason(current.staleReason, reason), bumpVersion: true });
+    } else if (current.status === 'stale' && current.nativeSessionId) {
+      const merged = mergeReason(current.staleReason, reason);
+      if (merged !== current.staleReason) store.updatePoint(current.id, { staleReason: merged });
+    }
+  }
+}
+
 export function propagateGoalStale(store: StoreLike, goalId: string, reason: string): string[] {
-  return atomic(store, () => markStale(store, store.listPoints(goalId), store.listEdges(goalId), reason));
+  return atomic(store, () => {
+    const points = store.listPoints(goalId);
+    const staled = markStale(store, points, store.listEdges(goalId), reason);
+    markContextChanged(store, points, reason);
+    return staled;
+  });
+}
+
+export function propagateTaskStale(store: StoreLike, goalId: string, taskId: string, reason: string): string[] {
+  return atomic(store, () => {
+    const points = store.listPoints(goalId);
+    const edges = store.listEdges(goalId);
+    const taskPoints = points.filter(point => point.taskId === taskId);
+    const affectedIds = new Set<string>();
+    for (const point of taskPoints) {
+      affectedIds.add(point.id);
+      for (const id of getDownstreamPointIds(edges, point.id)) affectedIds.add(id);
+    }
+    const affected = points.filter(point => affectedIds.has(point.id));
+    const staled = markStale(store, affected, edges, reason);
+    markContextChanged(store, taskPoints, reason);
+    return staled;
+  });
 }
 
 function runDriftReason(store: StoreLike, point: Point, run: Run | null): string | null {
   if (run && point.version !== run.pointVersion) {
-    return `运行期间本节点指令或结论已变更 (v${run.pointVersion} → v${point.version})`;
+    return point.staleReason
+      ? `运行期间${point.staleReason} (v${run.pointVersion} → v${point.version})`
+      : `运行期间本节点指令或结论已变更 (v${run.pointVersion} → v${point.version})`;
   }
   const upstreamIds = new Set(store.listEdges(point.goalId)
     .filter(e => e.toPointId === point.id).map(e => e.fromPointId));

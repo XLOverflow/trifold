@@ -1,5 +1,6 @@
 // Internal module boundaries — Trifold V0.2 (single edge, unified brief + human lock).
 import type {
+  CommitOrganizedGoalsResult,
   CrossReadRecord,
   Edge,
   Goal,
@@ -8,6 +9,8 @@ import type {
   HarnessKind,
   HarnessStatus,
   NativeSessionSummary,
+  OrganizeSessionItem,
+  OrganizeSessionsPlan,
   Point,
   PointConclusion,
   PointQuestion,
@@ -218,6 +221,15 @@ export interface HarnessRunnerLike {
     harness?: 'all' | HarnessKind;
     limit?: number;
   }): Promise<NativeSessionSummary[]>;
+  organizeNativeSessions(args: {
+    sessions: OrganizeSessionItem[];
+    mode?: OrganizeSessionsPlan['mode'];
+    harness?: HarnessKind;
+  }): Promise<OrganizeSessionsPlan>;
+  commitOrganizedGoals(args: {
+    sessions: OrganizeSessionItem[];
+    plan: OrganizeSessionsPlan;
+  }): Promise<CommitOrganizedGoalsResult>;
   importNativeSession(args: {
     goalId: string;
     taskId: string;

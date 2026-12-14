@@ -8,19 +8,28 @@ import type {
   CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, MovePointInput,
   UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
-import { REASONING_EFFORTS, type Edge, type HarnessKind, type ReasoningEffort } from '../../../shared/types.ts';
+import {
+  REASONING_EFFORTS, type Edge, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort,
+} from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
 import {
   applyGraphPatch,
   forkPoint,
+  GOAL_CWD_CHANGED,
+  GOAL_DESCRIPTION_CHANGED,
   propagateGoalStale,
   propagateStale,
+  propagateTaskStale,
   runConclusionPatch,
+  TASK_DESCRIPTION_CHANGED,
   EdgeConflictError,
   isGraphPatchOp,
   type TransactionalStore,
 } from '../core/graph.ts';
 import { InvalidTargetTaskError, TargetGoalNotFoundError } from '../core/store.ts';
+import {
+  type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError,
+} from '../harnesses/runner.ts';
 
 export interface PickDirectoryResult {
   path: string | null;
@@ -128,7 +137,7 @@ interface RouterDeps {
   eventBus: EventBusLike & {
     subscribe(goalId: string | null, res: http.ServerResponse): () => void;
   };
-  runner: HarnessRunnerLike;
+  runner: Pick<HarnessRunner, keyof HarnessRunnerLike>;
   staticDir: string;
   apiUrl?: string;
   cliPath?: string;
@@ -314,11 +323,47 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
       // GET /api/native-sessions
       if (method === 'GET' && pathname === '/api/native-sessions') {
-        const harness = (url.searchParams.get('harness') || 'all') as 'all' | HarnessKind;
-        const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') || '20')));
+        const harness = url.searchParams.get('harness') || 'all';
+        if (harness !== 'all' && harness !== 'agy' && harness !== 'codex') return sendError(res, 400, 'Invalid harness');
+        const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || '50')));
+        if (!Number.isFinite(limit)) return sendError(res, 400, 'Invalid limit');
         const sessions = await runner.listNativeSessions({ harness, limit });
+        const imported = new Map(sessions.map(s => [s.sessionId, new Map<string, string>()]));
+        for (const goal of store.listGoals()) {
+          for (const id of nativeSessionPoints(store, goal.id).keys()) {
+            imported.get(id)?.set(goal.id, goal.title);
+          }
+        }
+        for (const session of sessions) {
+          const goals = imported.get(session.sessionId)!;
+          session.importable = !session.path.endsWith('.db');
+          session.alreadyImported = goals.size > 0;
+          session.importedGoalIds = [...goals.keys()];
+          session.importedGoalTitles = [...goals.values()];
+        }
         sendJson(res, 200, { sessions });
         return;
+      }
+
+      if (method === 'POST' && (pathname === '/api/native-sessions/organize' ||
+          pathname === '/api/native-sessions/commit-goals')) {
+        type Request = Parameters<HarnessRunner['organizeNativeSessions']>[0] & { goals?: OrganizedGoalDraft[] };
+        let body: Request;
+        try {
+          body = await readJsonBody<Request>(req);
+        } catch {
+          return sendError(res, 400, 'Expected a JSON request up to 4 MB');
+        }
+        if (!body || !Array.isArray(body.sessions)) return sendError(res, 400, 'sessions must be an array');
+        if (pathname === '/api/native-sessions/organize') {
+          const { digests, ...plan } = await runner.organizeNativeSessions(body);
+          return sendJson(res, 200, { plan, digests });
+        }
+        if (!Array.isArray(body.goals)) return sendError(res, 400, 'goals must be an array');
+        const result = await runner.commitOrganizedGoals({
+          sessions: body.sessions, plan: { goals: body.goals, mode: 'deterministic', warnings: [] },
+        });
+        return sendJson(res, 201, result);
       }
 
       // POST /api/system/pick-directory
@@ -395,8 +440,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               body.archived = false;
             }
             const goal = store.updateGoal(goalId, body)!;
-            const staledPointIds = goal.description !== existing.description
-              ? propagateGoalStale(store, goalId, '目标描述已变更')
+            const goalReasons: string[] = [];
+            if (goal.description !== existing.description) goalReasons.push(GOAL_DESCRIPTION_CHANGED);
+            if (goal.cwd !== existing.cwd) goalReasons.push(GOAL_CWD_CHANGED);
+            const staledPointIds = goalReasons.length
+              ? propagateGoalStale(store, goalId, goalReasons.join('；'))
               : [];
             return { goal, staledPointIds };
           });
@@ -576,9 +624,18 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (!existing) return sendError(res, 404, 'Task not found');
         if (method === 'PATCH') {
           const body = await readJsonBody<{ title?: string; description?: string }>(req);
-          const task = store.updateTask(taskId, body);
+          const result = store.transaction(() => {
+            const current = store.getTask(taskId);
+            if (!current) return null;
+            const task = store.updateTask(taskId, body)!;
+            const staledPointIds = task.description !== current.description
+              ? propagateTaskStale(store, current.goalId, taskId, TASK_DESCRIPTION_CHANGED)
+              : [];
+            return { task, staledPointIds };
+          });
+          if (!result) return sendError(res, 404, 'Task not found');
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
-          sendJson(res, 200, { task });
+          sendJson(res, 200, result);
           return;
         }
         if (method === 'DELETE') {
@@ -900,17 +957,24 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             summary?: string;
             artifacts?: string[];
             highlights?: string[];
+            runId?: unknown;
           }>(req);
           const summary = body.summary?.trim();
           if (!summary) return sendError(res, 400, 'summary is required');
+          const rawRunId = body.runId !== undefined ? body.runId : req.headers['x-trifold-run-id'];
+          if (rawRunId !== undefined && (typeof rawRunId !== 'string' || !rawRunId.trim())) {
+            return sendError(res, 400, 'runId must be a non-empty string');
+          }
+          const requestedRunId = typeof rawRunId === 'string' ? rawRunId.trim() : null;
           const now = new Date().toISOString();
           const committed = store.transaction(() => {
             const point = store.getPoint(pointId);
             if (!point || point.activeRunId !== existing.activeRunId) return null;
-            // A delayed commit must not bypass the snapshot just because the worker closed.
-            const runId = point.activeRunId ?? point.lastRunId;
-            const run = runId ? store.getRun(runId) : null;
-            if (runId && (!run || run.pointId !== pointId)) return null;
+            // Only the currently executing run may commit; delayed commits from stopped, ended, or superseded runs are rejected.
+            if (point.status !== 'running' || !point.activeRunId) return null;
+            if (requestedRunId && point.activeRunId !== requestedRunId) return null;
+            const run = store.getRun(point.activeRunId);
+            if (!run || run.pointId !== pointId || run.status !== 'running') return null;
             const updated = store.updatePointRuntime(pointId, runConclusionPatch(store, point, run, {
               summary,
               artifacts: Array.isArray(body.artifacts) ? body.artifacts.filter(Boolean) : [],
@@ -923,24 +987,22 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             );
             return { point: updated, staledPointIds, run };
           });
-          if (!committed) return sendError(res, 409, 'Active run changed before commit');
+          if (!committed) return sendError(res, 409, 'Active run is missing or no longer matches commit');
           const { point: updated, staledPointIds, run } = committed;
-          if (run) {
-            const ev = eventBus.appendSessionEvent(run.eventsPath, {
-              timestamp: now,
-              kind: 'graph_op',
-              title: 'Agent 提交节点结论 (commit)',
-              text: summary,
-              status: 'ok',
-            });
-            eventBus.publish({
-              type: 'run.event',
-              goalId: existing.goalId,
-              pointId,
-              runId: run.id,
-              payload: ev,
-            });
-          }
+          const ev = eventBus.appendSessionEvent(run.eventsPath, {
+            timestamp: now,
+            kind: 'graph_op',
+            title: 'Agent 提交节点结论 (commit)',
+            text: summary,
+            status: 'ok',
+          });
+          eventBus.publish({
+            type: 'run.event',
+            goalId: existing.goalId,
+            pointId,
+            runId: run.id,
+            payload: ev,
+          });
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
           if (updated.status === 'done') void runner.maybeAutoAdvance(updated.goalId);
           sendJson(res, 200, { point: updated, staledPointIds });
@@ -948,19 +1010,38 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
 
         if (sub === 'agent/ask-human' && method === 'POST') {
-          const body = await readJsonBody<{ question?: string; options?: string[] }>(req);
+          const body = await readJsonBody<{ question?: string; options?: string[]; runId?: unknown }>(req);
           if (!body.question?.trim()) return sendError(res, 400, 'question is required');
+          const rawRunId = body.runId !== undefined ? body.runId : req.headers['x-trifold-run-id'];
+          if (rawRunId !== undefined && (typeof rawRunId !== 'string' || !rawRunId.trim())) {
+            return sendError(res, 400, 'runId must be a non-empty string');
+          }
+          const requestedRunId = typeof rawRunId === 'string' ? rawRunId.trim() : null;
           const now = new Date().toISOString();
-          const updated = store.updatePoint(pointId, {
-            status: 'needs_human',
-            pendingQuestion: {
-              question: body.question.trim(),
-              options: Array.isArray(body.options) ? body.options.filter(Boolean) : [],
-              askedAt: now,
-            },
-          })!;
-          const runs = store.listRunsForPoint(pointId);
-          const activeRun = runs.find((r) => r.id === existing.activeRunId) || runs[0];
+          const asked = store.transaction(() => {
+            const point = store.getPoint(pointId);
+            if (!point) return null;
+            if (requestedRunId) {
+              if (point.activeRunId !== requestedRunId) return null;
+              const run = store.getRun(requestedRunId);
+              if (!run || run.pointId !== pointId || run.status !== 'running') return null;
+            }
+            const updated = store.updatePoint(pointId, {
+              status: 'needs_human',
+              pendingQuestion: {
+                question: body.question!.trim(),
+                options: Array.isArray(body.options) ? body.options.filter(Boolean) : [],
+                askedAt: now,
+              },
+            })!;
+            const runs = store.listRunsForPoint(pointId);
+            const activeRun = (requestedRunId ? runs.find((r) => r.id === requestedRunId) : null)
+              || runs.find((r) => r.id === point.activeRunId)
+              || runs[0];
+            return { point: updated, activeRun };
+          });
+          if (!asked) return sendError(res, 409, 'Active run no longer matches ask-human');
+          const { point: updated, activeRun } = asked;
           if (activeRun) {
             const ev = eventBus.appendSessionEvent(activeRun.eventsPath, {
               timestamp: now,
@@ -987,7 +1068,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof TargetGoalNotFoundError) return sendError(res, 404, message);
-      if (err instanceof InvalidTargetTaskError) return sendError(res, 400, message);
+      if (err instanceof InvalidTargetTaskError || err instanceof InvalidNativeSessionError) return sendError(res, 400, message);
+      if (err instanceof SessionPlannerError) return sendError(res, 502, message);
       sendError(res, err instanceof EdgeConflictError ? 409 : 500, message);
     }
   };
