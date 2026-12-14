@@ -9,8 +9,10 @@ import {
 import type {
   CrossReadRecord,
   Edge,
+  GoalGraphSnapshot,
   Point,
   PointStatus,
+  Run,
   Task,
 } from '../../../shared/types.ts';
 import {
@@ -23,6 +25,7 @@ interface ListViewProps {
   tasks: Task[];
   points: Point[];
   edges: Edge[];
+  runsByPoint: GoalGraphSnapshot['runsByPoint'];
   crossReads: CrossReadRecord[];
   liveRunIds: string[];
   selectedPointId: string | null;
@@ -30,6 +33,57 @@ interface ListViewProps {
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
   onRunPoint: (pointId: string, mode?: 'fresh' | 'resume') => Promise<void>;
   onStopPoint: (pointId: string) => Promise<void>;
+}
+
+const compactTokens = new Intl.NumberFormat('en', {
+  notation: 'compact',
+  maximumFractionDigits: 1,
+});
+
+export function summarizeTokens(runs: Run[]) {
+  let input: number | undefined;
+  let output: number | undefined;
+  let reads: number | undefined;
+  let comparableInput = 0;
+  let hits = 0;
+  for (const { usage } of runs) {
+    if (!usage) continue;
+    const { inputTokens, outputTokens, cachedInputTokens } = usage;
+    if (inputTokens !== undefined) input = (input ?? 0) + inputTokens;
+    if (outputTokens !== undefined) output = (output ?? 0) + outputTokens;
+    if (cachedInputTokens === undefined) continue;
+    reads = (reads ?? 0) + cachedInputTokens;
+    // Some harnesses count cache reads across turns, not as a subset of input.
+    if (
+      inputTokens !== undefined && inputTokens > 0 &&
+      cachedInputTokens >= 0 && cachedInputTokens <= inputTokens
+    ) {
+      comparableInput += inputTokens;
+      hits += cachedInputTokens;
+    }
+  }
+  if (!input && !output && !reads) return null;
+
+  const parts: string[] = [];
+  const details: string[] = [];
+  const compact = (n: number) => compactTokens.format(n).replace('K', 'k');
+  if (input !== undefined) {
+    parts.push(`in ${compact(input)}`);
+    details.push(`输入 ${input.toLocaleString()} Token`);
+  }
+  if (output !== undefined) {
+    parts.push(`out ${compact(output)}`);
+    details.push(`输出 ${output.toLocaleString()} Token`);
+  }
+  if (reads !== undefined) details.push(`缓存读取 ${reads.toLocaleString()} Token`);
+  if (comparableInput > 0) {
+    const rate = `${((hits / comparableInput) * 100).toFixed(1)}%`;
+    parts.push(`cache ${rate}`);
+    details.push(`有效命中率 ${rate}（可比运行：${hits.toLocaleString()} / ${comparableInput.toLocaleString()}）`);
+  } else if (reads) {
+    parts.push(`缓存读取 ${compact(reads)}`);
+  }
+  return { label: parts.join(' · '), detail: details.join('\n') };
 }
 
 const STATUS_FILTERS: { key: 'all' | PointStatus; label: string }[] = [
@@ -46,6 +100,7 @@ export function ListView({
   tasks,
   points,
   edges,
+  runsByPoint,
   crossReads,
   liveRunIds,
   selectedPointId,
@@ -329,6 +384,7 @@ export function ListView({
                       const outCount = depCounts.outgoing.get(point.id) ?? 0;
                       const xCount = xReadCounts.get(point.id)?.size ?? 0;
                       const isBusy = busyId === point.id;
+                      const usage = summarizeTokens(runsByPoint[point.id] ?? []);
 
                       const snippet =
                         point.status === 'needs_human' &&
@@ -371,11 +427,28 @@ export function ListView({
                           </td>
 
                           <td style={{ padding: '10px 14px', maxWidth: 420 }}>
-                            <div
-                              className="tf-clamp-1"
-                              style={{ fontWeight: 500, color: 'var(--color-ink)' }}
-                            >
-                              {point.title}
+                            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+                              <span
+                                className="tf-clamp-1"
+                                style={{ fontWeight: 500, color: 'var(--color-ink)' }}
+                              >
+                                {point.title}
+                              </span>
+                              {usage && (
+                                <span
+                                  className="tf-mono tf-tabular tf-clamp-1"
+                                  title={`本点累计\n${usage.detail}`}
+                                  style={{
+                                    marginLeft: 'auto',
+                                    flexShrink: 0,
+                                    maxWidth: '60%',
+                                    fontSize: 'var(--text-caption)',
+                                    color: 'var(--color-muted)',
+                                  }}
+                                >
+                                  {usage.label}
+                                </span>
+                              )}
                             </div>
                             <div
                               className="tf-clamp-1"

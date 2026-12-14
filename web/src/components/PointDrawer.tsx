@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -110,6 +110,12 @@ interface PointDrawerProps {
 }
 
 const SESSION_PAGE_LIMIT = 80;
+const SESSION_STRATEGY_LABEL: Record<PointContextPlan['sessionStrategy'], string> = {
+  fork_upstream: '分叉继承',
+  append_upstream: '同线程续接',
+  resume_self: '续跑本点',
+  fresh: '洁净新会话',
+};
 
 export function PointDrawer({
   point,
@@ -193,12 +199,16 @@ export function PointDrawer({
   const promptDirty = promptDraft !== point.prompt;
 
   // Context composition & KV-cache inheritance preview
-  const [runContextMode, setRunContextMode] = useState<'auto' | 'fresh'>('auto');
+  const [contextMode, setContextMode] = useState<PointContextPlan['requestedMode']>('auto');
+  const runContextMode = contextMode === 'resume' && !point.nativeSessionId ? 'auto' : contextMode;
   const [contextPlan, setContextPlan] = useState<PointContextPlan | null>(null);
+  const cacheAttempted = contextPlan?.kvCacheAttempted ?? contextPlan?.kvCacheReuse;
   const [showCompiledPrompt, setShowCompiledPrompt] = useState(false);
   const [promptViewSource, setPromptViewSource] = useState<'next' | 'last'>('next');
 
   useEffect(() => {
+    setContextMode('auto');
+    setContextPlan(null);
     setShowCompiledPrompt(false);
     setPromptViewSource('next');
   }, [point.id]);
@@ -218,7 +228,7 @@ export function PointDrawer({
     return () => {
       cancelled = true;
     };
-  }, [point.id, point.harness, point.version, edges.length, runs.length, runContextMode]);
+  }, [point.id, point.harness, allPoints, edges, runs.length, runContextMode]);
 
   // Conclusion editing
   const [editingConclusion, setEditingConclusion] = useState(false);
@@ -255,107 +265,6 @@ export function PointDrawer({
     setConfirmDelete(false);
   }, [point.id]);
 
-  // Session Microscope state
-  const [sessionLevel, setSessionLevel] = useState<'card' | 'index' | 'slice'>(
-    'index',
-  );
-  const [selectedRunId, setSelectedRunId] = useState<string>('');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
-  const [sessionView, setSessionView] = useState<SessionView | null>(null);
-  const [sessionEvents, setSessionEvents] = useState<SessionEvent[]>([]);
-  const [sessionLoading, setSessionLoading] = useState(false);
-  const [sessionError, setSessionError] = useState<string | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [expandedEvents, setExpandedEvents] = useState<Set<number>>(new Set());
-  const [copiedCmd, setCopiedCmd] = useState(false);
-  const [autoScroll, setAutoScroll] = useState(true);
-  const sessionScrollRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    setSelectedRunId('');
-    setSearchQuery('');
-    setDebouncedQuery('');
-    setExpandedEvents(new Set());
-    setAutoScroll(true);
-  }, [point.id]);
-
-  useEffect(() => {
-    const t = window.setTimeout(() => setDebouncedQuery(searchQuery.trim()), 250);
-    return () => window.clearTimeout(t);
-  }, [searchQuery]);
-
-  const loadSession = useCallback(
-    async (opts?: { silent?: boolean }) => {
-      if (!opts?.silent) setSessionLoading(true);
-      setSessionError(null);
-      try {
-        const data = await fetchPointSession(point.id, {
-          level: sessionLevel,
-          from: 0,
-          limit: SESSION_PAGE_LIMIT,
-          query: debouncedQuery || undefined,
-          runId: selectedRunId || undefined,
-        });
-        setSessionView(data);
-        setSessionEvents(data.events);
-      } catch (err) {
-        setSessionError(getErrorMessage(err));
-      } finally {
-        if (!opts?.silent) setSessionLoading(false);
-      }
-    },
-    [point.id, sessionLevel, debouncedQuery, selectedRunId],
-  );
-
-  useEffect(() => {
-    if (tab !== 'session') return;
-    void loadSession();
-  }, [tab, loadSession]);
-
-  // Live refresh on SSE run.event / point updates while inspecting session
-  useEffect(() => {
-    if (tab !== 'session') return;
-    if (liveEventTick === 0) return;
-    void loadSession({ silent: true });
-  }, [tab, liveEventTick, loadSession]);
-
-  // Auto-scroll to bottom when live streaming and autoScroll is enabled
-  useEffect(() => {
-    if (tab !== 'session' || !live || !autoScroll) return;
-    const el = sessionScrollRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-  }, [tab, live, autoScroll, sessionEvents.length]);
-
-  const handleLoadMoreEvents = async () => {
-    if (!sessionView || loadingMore) return;
-    setLoadingMore(true);
-    try {
-      const nextFrom = sessionEvents.length;
-      const more = await fetchPointSession(point.id, {
-        level: sessionLevel,
-        from: nextFrom,
-        limit: SESSION_PAGE_LIMIT,
-        query: debouncedQuery || undefined,
-        runId: selectedRunId || undefined,
-      });
-      setSessionView(more);
-      setSessionEvents((prev) => {
-        const seen = new Set(prev.map((e) => e.index));
-        const merged = [...prev];
-        for (const ev of more.events) {
-          if (!seen.has(ev.index)) merged.push(ev);
-        }
-        return merged;
-      });
-    } catch (err) {
-      setSessionError(getErrorMessage(err));
-    } finally {
-      setLoadingMore(false);
-    }
-  };
-
   const upstreamEdges = useMemo(
     () => edges.filter((e) => e.toPointId === point.id),
     [edges, point.id],
@@ -371,58 +280,8 @@ export function PointDrawer({
     );
   }, [allPoints, upstreamEdges, point.id]);
 
-  // Separate outgoing reads (this point read another) and incoming reads (another read this point)
-  const { outgoingCrossReads, incomingCrossReads } = useMemo(() => {
-    const merged = [
-      ...(sessionView?.card.crossReads ?? []),
-      ...crossReads.filter(
-        (cr) => cr.callerPointId === point.id || cr.targetPointId === point.id,
-      ),
-    ];
-    const outMap = new Map<string, CrossReadRecord>();
-    const inMap = new Map<string, CrossReadRecord>();
-
-    for (const cr of merged) {
-      if (cr.callerPointId === point.id && cr.targetPointId !== point.id) {
-        const prev = outMap.get(cr.targetPointId);
-        if (!prev || cr.createdAt > prev.createdAt) {
-          outMap.set(cr.targetPointId, cr);
-        }
-      } else if (cr.targetPointId === point.id && cr.callerPointId !== point.id) {
-        const prev = inMap.get(cr.callerPointId);
-        if (!prev || cr.createdAt > prev.createdAt) {
-          inMap.set(cr.callerPointId, cr);
-        }
-      }
-    }
-    return {
-      outgoingCrossReads: [...outMap.values()],
-      incomingCrossReads: [...inMap.values()],
-    };
-  }, [sessionView?.card.crossReads, crossReads, point.id]);
-
   const harnessInfo = harnesses.find((h) => h.kind === point.harness);
   const modelOptions = harnessInfo?.models ?? [];
-
-  const effectiveNativeSessionId =
-    sessionView?.nativeSessionId ?? point.nativeSessionId;
-  const effectiveHarness = sessionView?.harness ?? point.harness;
-  const resumeCliCmd = effectiveNativeSessionId
-    ? effectiveHarness === 'codex'
-      ? `codex exec resume ${effectiveNativeSessionId}`
-      : `agy -r ${effectiveNativeSessionId}`
-    : null;
-
-  const handleCopyCmd = async () => {
-    if (!resumeCliCmd) return;
-    try {
-      await navigator.clipboard.writeText(resumeCliCmd);
-      setCopiedCmd(true);
-      window.setTimeout(() => setCopiedCmd(false), 1800);
-    } catch {
-      // Clipboard API unavailable
-    }
-  };
 
   const handleToggleLock = async () => {
     if (togglingLock) return;
@@ -732,8 +591,8 @@ export function PointDrawer({
                     }
                   }}
                   title={
-                    contextPlan?.kvCacheReuse
-                      ? contextPlan.strategySummary
+                    cacheAttempted
+                      ? '尝试复用 KV Cache，实际命中以运行遥测为准'
                       : '以洁净会话运行当前探索点'
                   }
                 >
@@ -1051,6 +910,7 @@ export function PointDrawer({
             gap: 20,
           }}
         >
+          {latestRun?.usage && <RunTelemetry run={latestRun} latest />}
           {/* Unified Intent & Requirements + Quiet Human Lock */}
           <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div
@@ -1253,7 +1113,7 @@ export function PointDrawer({
           </section>
 
           {/* Context Composition & KV-Cache Strategy — Shown when upstreams or prior run exist */}
-          {contextPlan && (contextPlan.upstreams.length > 0 || contextPlan.lastRunPrompt) && (
+          {contextPlan && (contextPlan.upstreams.length > 0 || contextPlan.lastRunPrompt || point.nativeSessionId) && (
             <section
               style={{
                 display: 'flex',
@@ -1276,41 +1136,38 @@ export function PointDrawer({
                   <span style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-body)' }}>
                     上下文构成
                   </span>
-                  <span
-                    className={`tf-badge ${contextPlan.kvCacheReuse ? 'tf-badge-done' : ''}`}
-                    style={{ height: 20, padding: '0 6px' }}
-                  >
-                    {contextPlan.sessionStrategy === 'fork_upstream'
-                      ? 'Fork 复用 KV Cache'
-                      : contextPlan.sessionStrategy === 'append_upstream'
-                        ? '续接复用 KV Cache'
-                        : '洁净新会话'}
+                  <span className="tf-badge" title={contextPlan.strategySummary}>
+                    {SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy]}
+                    {cacheAttempted && ' · 尝试复用 KV Cache'}
                   </span>
                 </div>
 
-                {contextPlan.upstreams.some((u) => u.hasNativeSession && u.harness === point.harness) && (
-                  <div className="tf-segmented" style={{ height: 26, padding: 2 }} role="group" aria-label="会话上下文模式">
-                    <button
-                      type="button"
-                      className="tf-segmented-item"
-                      style={{ height: 20, padding: '0 8px', fontSize: 'var(--text-caption)' }}
-                      data-active={runContextMode === 'auto' ? 'true' : 'false'}
-                      onClick={() => setRunContextMode('auto')}
-                    >
-                      复用 Cache
-                    </button>
-                    <button
-                      type="button"
-                      className="tf-segmented-item"
-                      style={{ height: 20, padding: '0 8px', fontSize: 'var(--text-caption)' }}
-                      data-active={runContextMode === 'fresh' ? 'true' : 'false'}
-                      onClick={() => setRunContextMode('fresh')}
-                    >
-                      洁净新建
-                    </button>
+                {(point.nativeSessionId || contextPlan.upstreams.some((u) => u.hasNativeSession && u.harness === point.harness)) && (
+                  <div className="tf-segmented" role="group" aria-label="会话上下文模式">
+                    {(['auto', 'fresh', 'resume'] as const).map((mode) => (
+                      (mode !== 'resume' || point.nativeSessionId) && (
+                        <button
+                          key={mode}
+                          type="button"
+                          className="tf-segmented-item"
+                          aria-pressed={runContextMode === mode}
+                          data-active={runContextMode === mode}
+                          onClick={() => setContextMode(mode)}
+                        >
+                          {{ auto: '自动', fresh: '洁净新建', resume: '续跑本点' }[mode]}
+                        </button>
+                      )
+                    ))}
                   </div>
                 )}
               </div>
+
+              {(contextPlan.hasSelfSyncDelta || contextPlan.upstreams.some((up) => up.hasSyncDelta)) && (
+                <div>
+                  <span className="tf-badge tf-badge-xread">已注入人工修订增量（Sync Delta）</span>
+                  {contextPlan.hasSelfSyncDelta && <span className="tf-context-reason"> · 本点</span>}
+                </div>
+              )}
 
               {contextPlan.upstreams.length > 0 && (
                 <div className="tf-context-list">
@@ -1355,13 +1212,16 @@ export function PointDrawer({
                           style={{ height: 20, padding: '0 6px', flexShrink: 0 }}
                         >
                           {up.delivery === 'inherited_prefix'
-                            ? '继承前缀 · Cache'
+                            ? SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy]
                             : up.delivery === 'inline_text'
                               ? '直接内联文本'
                               : '摘要 + 按需跨读'}
                         </span>
                       </div>
                       <div className="tf-context-reason">{up.reason}</div>
+                      {up.hasSyncDelta && (
+                        <div className="tf-context-reason">Sync Delta · {up.syncDeltaReason || '已同步上游修订'}</div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1507,397 +1367,17 @@ export function PointDrawer({
         </div>
       )}
 
-      {/* Tab 2: Session Microscope */}
       {tab === 'session' && (
-        <div
-          style={{
-            flex: 1,
-            minHeight: 0,
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden',
-          }}
-        >
-          {/* Session Controls Bar */}
-          <div
-            style={{
-              padding: '10px 16px',
-              borderBottom: '1px solid var(--color-border)',
-              background: 'var(--color-canvas)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-              flexShrink: 0,
-            }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-              }}
-            >
-              {/* Progressive Zoom Switcher */}
-              <div className="tf-segmented" role="tablist" aria-label="Session 透视层级">
-                {(
-                  [
-                    { key: 'card', label: 'L0 卡片' },
-                    { key: 'index', label: 'L1 索引' },
-                    { key: 'slice', label: 'L2 原始轨迹' },
-                  ] as const
-                ).map((lvl) => (
-                  <button
-                    key={lvl.key}
-                    type="button"
-                    role="tab"
-                    aria-selected={sessionLevel === lvl.key}
-                    className="tf-segmented-item"
-                    data-active={sessionLevel === lvl.key ? 'true' : 'false'}
-                    onClick={() => setSessionLevel(lvl.key)}
-                  >
-                    {lvl.label}
-                  </button>
-                ))}
-              </div>
-
-              {/* Run History Switcher */}
-              {runs.length > 0 && (
-                <select
-                  className="tf-select tf-mono"
-                  style={{
-                    width: 196,
-                    height: 28,
-                    fontSize: 'var(--text-caption)',
-                  }}
-                  value={selectedRunId}
-                  onChange={(e) => setSelectedRunId(e.target.value)}
-                  aria-label="选择运行记录"
-                >
-                  <option value="">最新运行 ({runs.length} 次记录)</option>
-                  {runs.map((r, idx) => (
-                    <option key={r.id} value={r.id}>
-                      #{runs.length - idx} · {getHarnessShortName(r.harness)} ·{' '}
-                      {r.status}
-                      {r.usage?.durationMs
-                        ? ` (${formatDuration(r.usage.durationMs)})`
-                        : ''}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-
-            {/* Search box for L1 / L2 */}
-            {sessionLevel !== 'card' && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <div style={{ position: 'relative', flex: 1 }}>
-                  <Search
-                    size={13}
-                    aria-hidden="true"
-                    style={{
-                      position: 'absolute',
-                      left: 9,
-                      top: '50%',
-                      transform: 'translateY(-50%)',
-                      color: 'var(--color-muted)',
-                      pointerEvents: 'none',
-                    }}
-                  />
-                  <input
-                    className="tf-input"
-                    style={{ height: 28, paddingLeft: 28, fontSize: 'var(--text-caption)' }}
-                    placeholder="在轨迹中搜索关键字、工具名或路径…"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    aria-label="搜索 Session 事件"
-                  />
-                </div>
-                <button
-                  type="button"
-                  className="tf-icon-btn"
-                  style={{ width: 28, height: 28 }}
-                  onClick={() => void loadSession()}
-                  title="刷新轨迹"
-                  aria-label="刷新轨迹"
-                >
-                  <RefreshCw
-                    size={13}
-                    className={sessionLoading ? 'animate-spin' : ''}
-                  />
-                </button>
-              </div>
-            )}
-
-            {/* Cross-Session Read Jump Pills */}
-            {(outgoingCrossReads.length > 0 || incomingCrossReads.length > 0) && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-                <span
-                  style={{
-                    fontSize: 'var(--text-caption)',
-                    color: 'var(--color-muted)',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 4,
-                  }}
-                >
-                  <BookOpen size={12} />
-                  <span>跨 Session 互读：</span>
-                </span>
-                {outgoingCrossReads.map((cr) => {
-                  const target = pointsById.get(cr.targetPointId);
-                  const targetTitle = cr.targetTitle || target?.title || cr.targetPointId;
-                  const lvlTag =
-                    cr.level === 'card'
-                      ? 'L0'
-                      : cr.level === 'index'
-                        ? 'L1'
-                        : 'L2';
-                  return (
-                    <button
-                      key={`out-${cr.id}`}
-                      type="button"
-                      className="tf-badge tf-badge-xread"
-                      style={{ cursor: 'pointer', maxWidth: '100%' }}
-                      onClick={() =>
-                        onNavigatePoint(cr.targetPointId, 'session', true)
-                      }
-                      title={`点击跳转到 ${targetTitle} 的 Session`}
-                    >
-                      <span>{target ? getHarnessShortName(target.harness) : '读'}</span>
-                      <span className="tf-clamp-1" style={{ maxWidth: 240 }}>
-                        {targetTitle}
-                      </span>
-                      <span className="tf-mono">{lvlTag}</span>
-                      <ArrowRight size={11} />
-                    </button>
-                  );
-                })}
-                {incomingCrossReads.map((cr) => {
-                  const callerTitle =
-                    pointsById.get(cr.callerPointId)?.title || cr.callerPointId;
-                  return (
-                    <button
-                      key={`in-${cr.id}`}
-                      type="button"
-                      className="tf-badge"
-                      style={{ cursor: 'pointer' }}
-                      onClick={() =>
-                        onNavigatePoint(cr.callerPointId, 'session', true)
-                      }
-                      title={`被 ${callerTitle} 跨 Session 读取，点击跳转`}
-                    >
-                      <span>被读</span>
-                      <span className="tf-clamp-1" style={{ maxWidth: 160 }}>
-                        {callerTitle}
-                      </span>
-                      <ArrowRight size={11} />
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Native CLI Resume Command Copy Bar */}
-            {resumeCliCmd && (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  padding: '5px 8px',
-                  borderRadius: 'var(--radius-tight)',
-                  border: '1px solid var(--color-border)',
-                  background: 'var(--color-surface)',
-                }}
-              >
-                <div
-                  className="tf-mono tf-clamp-1"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    fontSize: 'var(--text-caption)',
-                    color: 'var(--color-body)',
-                    minWidth: 0,
-                  }}
-                  title={resumeCliCmd}
-                >
-                  <Terminal size={12} style={{ flexShrink: 0, color: 'var(--color-muted)' }} />
-                  <span className="tf-clamp-1">{resumeCliCmd}</span>
-                </div>
-                <button
-                  type="button"
-                  className="tf-btn tf-btn-sm tf-btn-ghost"
-                  style={{ height: 22, padding: '0 6px', flexShrink: 0 }}
-                  onClick={() => void handleCopyCmd()}
-                >
-                  {copiedCmd ? <Check size={12} /> : <Copy size={12} />}
-                  <span>{copiedCmd ? '已复制' : '复制'}</span>
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Session Scrollable Viewport */}
-          <div
-            ref={sessionScrollRef}
-            onScroll={(e) => {
-              const el = e.currentTarget;
-              const atBottom =
-                el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-              setAutoScroll(atBottom);
-            }}
-            style={{
-              flex: 1,
-              minHeight: 0,
-              overflowY: 'auto',
-              padding: '14px 16px 24px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-              position: 'relative',
-            }}
-          >
-            {sessionError && (
-              <div
-                style={{
-                  padding: '10px 12px',
-                  borderRadius: 'var(--radius-tight)',
-                  border: '1px solid var(--color-danger)',
-                  background: 'var(--color-danger-soft)',
-                  color: 'var(--color-danger)',
-                  fontSize: 'var(--text-caption)',
-                }}
-              >
-                读取 Session 失败：{sessionError}
-              </div>
-            )}
-
-            {sessionLoading && !sessionView ? (
-              <div
-                style={{
-                  padding: '32px 0',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 8,
-                  color: 'var(--color-muted)',
-                }}
-              >
-                <Loader2 size={15} className="animate-spin" />
-                <span>正在加载 Session…</span>
-              </div>
-            ) : sessionLevel === 'card' ? (
-              <SessionCardView
-                card={sessionView?.card ?? {
-                  pointId: point.id,
-                  title: point.title,
-                  status: point.status,
-                  harness: point.harness,
-                  version: point.version,
-                  lockedByHuman: point.lockedByHuman,
-                  conclusion: point.conclusion,
-                  pendingQuestion: point.pendingQuestion,
-                  staleReason: point.staleReason,
-                  nativeSessionId: point.nativeSessionId,
-                  crossReads: outgoingCrossReads,
-                }}
-                latestRun={latestRun}
-              />
-            ) : sessionEvents.length === 0 ? (
-              <div
-                style={{
-                  padding: '32px 0',
-                  textAlign: 'center',
-                  color: 'var(--color-muted)',
-                }}
-              >
-                {debouncedQuery
-                  ? `未找到匹配「${debouncedQuery}」的事件。`
-                  : '暂无可展示的运行事件。'}
-              </div>
-            ) : (
-              <>
-                <div
-                  className="tf-mono tf-tabular"
-                  style={{
-                    fontSize: 'var(--text-caption)',
-                    color: 'var(--color-muted)',
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                  }}
-                >
-                  <span>
-                    已展示 {sessionEvents.length} / {sessionView?.totalEvents ?? sessionEvents.length} 条事件
-                  </span>
-                  {live && !autoScroll && (
-                    <button
-                      type="button"
-                      className="tf-btn tf-btn-sm"
-                      style={{ height: 22, padding: '0 6px' }}
-                      onClick={() => {
-                        setAutoScroll(true);
-                        if (sessionScrollRef.current) {
-                          sessionScrollRef.current.scrollTop =
-                            sessionScrollRef.current.scrollHeight;
-                        }
-                      }}
-                    >
-                      <ArrowDown size={11} />
-                      <span>跟随最新</span>
-                    </button>
-                  )}
-                </div>
-
-                {sessionEvents.map((ev) => (
-                  <SessionEventRow
-                    key={ev.index}
-                    event={ev}
-                    level={sessionLevel}
-                    expanded={expandedEvents.has(ev.index)}
-                    onToggleExpand={() =>
-                      setExpandedEvents((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(ev.index)) next.delete(ev.index);
-                        else next.add(ev.index);
-                        return next;
-                      })
-                    }
-                    targetPointTitle={
-                      ev.targetPointId
-                        ? pointsById.get(ev.targetPointId)?.title ?? ev.targetPointId
-                        : undefined
-                    }
-                    onJumpTarget={(targetId) =>
-                      onNavigatePoint(targetId, 'session', true)
-                    }
-                  />
-                ))}
-
-                {sessionView && sessionEvents.length < sessionView.totalEvents && (
-                  <button
-                    type="button"
-                    className="tf-btn"
-                    style={{ alignSelf: 'center', marginTop: 6 }}
-                    disabled={loadingMore}
-                    onClick={() => void handleLoadMoreEvents()}
-                  >
-                    {loadingMore ? (
-                      <Loader2 size={14} className="animate-spin" />
-                    ) : null}
-                    <span>
-                      加载更多（剩余{' '}
-                      {sessionView.totalEvents - sessionEvents.length} 条）
-                    </span>
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-        </div>
+        <SessionPanel
+          key={point.id}
+          point={point}
+          runs={runs}
+          liveRunIds={liveRunIds}
+          liveEventTick={liveEventTick}
+          crossReads={crossReads}
+          pointsById={pointsById}
+          onNavigatePoint={onNavigatePoint}
+        />
       )}
     </aside>
   );
@@ -2007,86 +1487,309 @@ function LinkPill({
   );
 }
 
-function SessionCardView({
-  card,
-  latestRun,
-}: {
-  card: SessionView['card'];
-  latestRun?: Run;
-}) {
+function RunTelemetry({ run, latest }: { run: Run; latest?: boolean }) {
+  const { inputTokens, outputTokens, cachedInputTokens, ttftMs, durationMs } = run.usage ?? {};
+  const rate = cachedInputTokens !== undefined && inputTokens !== undefined &&
+    inputTokens > 0 && cachedInputTokens >= 0 && cachedInputTokens <= inputTokens
+    ? ((cachedInputTokens / inputTokens) * 100).toFixed(1) + '%'
+    : null;
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      <div
-        style={{
-          padding: '12px 14px',
-          borderRadius: 'var(--radius-card)',
-          border: '1px solid var(--color-border)',
-          background: 'var(--color-canvas)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 8,
-        }}
-      >
+    <div className="tf-run-telemetry tf-tabular">
+      {latest && <strong>最近运行</strong>}
+      <span title={rate ? '缓存命中率 = 缓存输入 Token / 总输入 Token' : '仅当缓存读取量是输入量的一部分时计算命中率'}>
+        {rate ? '缓存命中' : '缓存读取'} <b>{cachedInputTokens?.toLocaleString() ?? '—'}</b> Token{rate && ` (${rate})`}
+      </span>
+      <span title="首个 Token 延迟">TTFT <b>{formatDuration(ttftMs)}</b></span>
+      <span>耗时 <b>{formatDuration(durationMs)}</b></span>
+      {(inputTokens !== undefined || outputTokens !== undefined) && (
+        <span>in {inputTokens?.toLocaleString() ?? '—'} / out {outputTokens?.toLocaleString() ?? '—'}</span>
+      )}
+    </div>
+  );
+}
+
+function SessionPanel({
+  point, runs, liveRunIds, liveEventTick, crossReads, pointsById, onNavigatePoint,
+}: Pick<PointDrawerProps, 'point' | 'runs' | 'liveRunIds' | 'liveEventTick' | 'crossReads' | 'onNavigatePoint'> & {
+  pointsById: Map<string, Point>;
+}) {
+  const [selectedRunId, setSelectedRunId] = useState('');
+  const run = selectedRunId ? runs.find(r => r.id === selectedRunId) : runs[0];
+  const [level, setLevel] = useState<'index' | 'slice'>('index');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [query, setQuery] = useState('');
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const [follow, setFollow] = useState(true);
+  const viewport = useRef<HTMLDivElement>(null);
+  const live = !!run && liveRunIds.includes(run.id);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setQuery(searchQuery.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    setFollow(true);
+    setCopiedCmd(false);
+    if (viewport.current) viewport.current.scrollTop = 0;
+  }, [run?.id]);
+
+  // Separate outgoing reads (this point read another) and incoming reads (another read this point)
+  const { outgoingCrossReads, incomingCrossReads } = useMemo(() => {
+    const outMap = new Map<string, CrossReadRecord>();
+    const inMap = new Map<string, CrossReadRecord>();
+
+    for (const cr of crossReads) {
+      if (cr.callerPointId === point.id && cr.targetPointId !== point.id) {
+        const prev = outMap.get(cr.targetPointId);
+        if (!prev || cr.createdAt > prev.createdAt) {
+          outMap.set(cr.targetPointId, cr);
+        }
+      } else if (cr.targetPointId === point.id && cr.callerPointId !== point.id) {
+        const prev = inMap.get(cr.callerPointId);
+        if (!prev || cr.createdAt > prev.createdAt) {
+          inMap.set(cr.callerPointId, cr);
+        }
+      }
+    }
+    return {
+      outgoingCrossReads: [...outMap.values()],
+      incomingCrossReads: [...inMap.values()],
+    };
+  }, [crossReads, point.id]);
+
+  const effectiveNativeSessionId =
+    run ? run.nativeSessionId : point.nativeSessionId;
+  const effectiveHarness = run?.harness ?? point.harness;
+  const resumeCliCmd = effectiveNativeSessionId
+    ? effectiveHarness === 'codex'
+      ? `codex exec resume ${effectiveNativeSessionId}`
+      : `agy -r ${effectiveNativeSessionId}`
+    : null;
+
+  const handleCopyCmd = async () => {
+    if (!resumeCliCmd) return;
+    try {
+      await navigator.clipboard.writeText(resumeCliCmd);
+      setCopiedCmd(true);
+      window.setTimeout(() => setCopiedCmd(false), 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
+
+  return (
+    <div
+      className="tf-session"
+      ref={viewport}
+      onScroll={({ currentTarget: el }) => setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 48)}
+    >
+      <div className="tf-session-heading">
+        {/* Run History Switcher */}
+        {runs.length > 0 && (
+          <select
+            className="tf-select tf-mono"
+            style={{
+              width: 196,
+              height: 28,
+              fontSize: 'var(--text-caption)',
+            }}
+            value={selectedRunId}
+            onChange={(e) => setSelectedRunId(e.target.value)}
+            aria-label="选择运行记录"
+          >
+            <option value="">最新运行 ({runs.length} 次记录)</option>
+            {runs.map((r, idx) => (
+              <option key={r.id} value={r.id}>
+                #{runs.length - idx} · {getHarnessShortName(r.harness)} ·{' '}
+                {r.status}
+                {r.usage?.durationMs !== undefined
+                  ? ` (${formatDuration(r.usage.durationMs)})`
+                  : ''}
+              </option>
+            ))}
+          </select>
+        )}
+        {run && <RunTelemetry run={run} />}
+      </div>
+      <details className="tf-session-card">
+        <summary>
+          L0 · 当前结论 <span className="tf-mono">v{point.version}</span>
+          {point.lockedByHuman && <Lock size={11} aria-label="已锁定" />}
+          <span className="tf-clamp-1">
+            {point.conclusion ? markdownPreview(point.conclusion.summary) : '暂无已提交的结论'}
+          </span>
+        </summary>
+        {point.conclusion && (
+          <div className="tf-session-conclusion">
+            <MarkdownView text={point.conclusion.summary} />
+            {point.conclusion.highlights.length > 0 && (
+              <ul>{point.conclusion.highlights.map((h, i) => <li key={i}>{h}</li>)}</ul>
+            )}
+            {point.conclusion.artifacts.map((a, i) => (
+              <span key={i} className="tf-badge tf-mono">{a}</span>
+            ))}
+          </div>
+        )}
+      </details>
+      {/* Cross-Session Read Jump Pills */}
+      {(outgoingCrossReads.length > 0 || incomingCrossReads.length > 0) && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+          <span
+            style={{
+              fontSize: 'var(--text-caption)',
+              color: 'var(--color-muted)',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+            }}
+          >
+            <BookOpen size={12} />
+            <span>跨 Session 互读：</span>
+          </span>
+          {outgoingCrossReads.map((cr) => {
+            const target = pointsById.get(cr.targetPointId);
+            const targetTitle = cr.targetTitle || target?.title || cr.targetPointId;
+            const lvlTag =
+              cr.level === 'card'
+                ? 'L0'
+                : cr.level === 'index'
+                  ? 'L1'
+                  : 'L2';
+            return (
+              <button
+                key={`out-${cr.id}`}
+                type="button"
+                className="tf-badge tf-badge-xread"
+                style={{ cursor: 'pointer', maxWidth: '100%' }}
+                onClick={() =>
+                  onNavigatePoint(cr.targetPointId, 'session', true)
+                }
+                title={`点击跳转到 ${targetTitle} 的 Session`}
+              >
+                <span>{target ? getHarnessShortName(target.harness) : '读'}</span>
+                <span className="tf-clamp-1" style={{ maxWidth: 240 }}>
+                  {targetTitle}
+                </span>
+                <span className="tf-mono">{lvlTag}</span>
+                <ArrowRight size={11} />
+              </button>
+            );
+          })}
+          {incomingCrossReads.map((cr) => {
+            const callerTitle =
+              pointsById.get(cr.callerPointId)?.title || cr.callerPointId;
+            return (
+              <button
+                key={`in-${cr.id}`}
+                type="button"
+                className="tf-badge"
+                style={{ cursor: 'pointer' }}
+                onClick={() =>
+                  onNavigatePoint(cr.callerPointId, 'session', true)
+                }
+                title={`被 ${callerTitle} 跨 Session 读取，点击跳转`}
+              >
+                <span>被读</span>
+                <span className="tf-clamp-1" style={{ maxWidth: 160 }}>
+                  {callerTitle}
+                </span>
+                <ArrowRight size={11} />
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Native CLI Resume Command Copy Bar */}
+      {resumeCliCmd && (
         <div
           style={{
             display: 'flex',
-            flexWrap: 'wrap',
             alignItems: 'center',
+            justifyContent: 'space-between',
             gap: 8,
-            fontSize: 'var(--text-caption)',
-            color: 'var(--color-muted)',
+            padding: '5px 8px',
+            borderRadius: 'var(--radius-tight)',
+            border: '1px solid var(--color-border)',
+            background: 'var(--color-surface)',
           }}
         >
-          <span className="tf-badge tf-mono">
-            {getHarnessShortName(card.harness)}
-          </span>
-          <span className="tf-mono">v{card.version}</span>
-          {card.lockedByHuman && (
-            <span className="tf-badge" style={{ height: 20 }}>
-              <Lock size={10} />
-              <span>已锁定</span>
-            </span>
-          )}
-          {latestRun?.usage?.durationMs !== undefined && (
-            <span className="tf-mono">
-              耗时 {formatDuration(latestRun.usage.durationMs)}
-            </span>
-          )}
-          {latestRun?.usage?.inputTokens !== undefined && (
-            <span className="tf-mono tf-tabular">
-              in {latestRun.usage.inputTokens.toLocaleString()} / out{' '}
-              {(latestRun.usage.outputTokens ?? 0).toLocaleString()}
-            </span>
-          )}
-        </div>
-
-        <div style={{ fontWeight: 600 }}>L0 结论卡片</div>
-        {card.conclusion ? (
-          <>
-            <MarkdownView text={card.conclusion.summary} />
-            {card.conclusion.highlights.length > 0 && (
-              <ul style={{ margin: 0, paddingLeft: 18, color: 'var(--color-body)', lineHeight: 1.6 }}>
-                {card.conclusion.highlights.map((h, i) => (
-                  <li key={i}>{h}</li>
-                ))}
-              </ul>
-            )}
-            {card.conclusion.artifacts.length > 0 && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {card.conclusion.artifacts.map((a, i) => (
-                  <span key={i} className="tf-badge tf-mono">
-                    {a}
-                  </span>
-                ))}
-              </div>
-            )}
-          </>
-        ) : (
-          <div style={{ color: 'var(--color-muted)', fontSize: 'var(--text-caption)' }}>
-            暂无已提交的 L0 结论。
+          <div
+            className="tf-mono tf-clamp-1"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              fontSize: 'var(--text-caption)',
+              color: 'var(--color-body)',
+              minWidth: 0,
+            }}
+            title={resumeCliCmd}
+          >
+            <Terminal size={12} style={{ flexShrink: 0, color: 'var(--color-muted)' }} />
+            <span className="tf-clamp-1">{resumeCliCmd}</span>
           </div>
+          <button
+            type="button"
+            className="tf-btn tf-btn-sm tf-btn-ghost"
+            style={{ height: 22, padding: '0 6px', flexShrink: 0 }}
+            onClick={() => void handleCopyCmd()}
+          >
+            {copiedCmd ? <Check size={12} /> : <Copy size={12} />}
+            <span>{copiedCmd ? '已复制' : '复制'}</span>
+          </button>
+        </div>
+      )}
+
+      <div className="tf-timeline-tools">
+        <div className="tf-segmented" role="group" aria-label="时间线范围">
+          {(['index', 'slice'] as const).map(mode => (
+            <button
+              key={mode}
+              type="button"
+              className="tf-segmented-item"
+              data-active={level === mode}
+              aria-pressed={level === mode}
+              onClick={() => setLevel(mode)}
+            >
+              {mode === 'index' ? '仅关键步骤' : '全部轨迹'}
+            </button>
+          ))}
+        </div>
+        <label className="tf-timeline-search">
+          <Search size={13} aria-hidden="true" />
+          <input
+            type="search"
+            className="tf-input"
+            placeholder="搜索文字、工具或路径"
+            value={searchQuery}
+            onChange={e => setSearchQuery(e.target.value)}
+            aria-label="搜索 Session 事件"
+          />
+        </label>
+        <button type="button" className="tf-icon-btn" onClick={() => setRefresh(n => n + 1)} aria-label="刷新轨迹">
+          <RefreshCw size={13} />
+        </button>
+        {live && !query && !follow && (
+          <button type="button" className="tf-btn tf-btn-sm" onClick={() => setFollow(true)}>
+            <ArrowDown size={11} />跟随最新
+          </button>
         )}
       </div>
+      <SessionTimeline
+        key={JSON.stringify([run?.id, level, query])}
+        pointId={point.id}
+        runId={run?.id}
+        level={level}
+        query={query}
+        refresh={refresh + (run?.id === runs[0]?.id ? liveEventTick : 0)}
+        viewport={viewport}
+        follow={live && follow && !query}
+        pointsById={pointsById}
+        onNavigatePoint={onNavigatePoint}
+      />
     </div>
   );
 }
@@ -2104,174 +1807,195 @@ const EVENT_KIND_LABEL: Record<SessionEvent['kind'], string> = {
   usage: '用量',
 };
 
+function SessionTimeline({
+  pointId, runId, level, query, refresh, viewport, follow, pointsById, onNavigatePoint,
+}: {
+  pointId: string;
+  runId?: string;
+  level: 'index' | 'slice';
+  query: string;
+  refresh: number;
+  viewport: React.RefObject<HTMLDivElement | null>;
+  follow: boolean;
+  pointsById: Map<string, Point>;
+  onNavigatePoint: PointDrawerProps['onNavigatePoint'];
+}) {
+  const [view, setView] = useState<SessionView | null>(null);
+  const [pageStart, setPageStart] = useState({ from: 0 });
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const { from } = pageStart;
+    setLoading(true);
+    setError(null);
+    void fetchPointSession(pointId, {
+      level, runId, query, from, limit: SESSION_PAGE_LIMIT, maxChars: 32000,
+    }).then(page => {
+      if (cancelled) return;
+      // Logs are append-only. Refresh the current page without dropping earlier pages.
+      setView(prev => from && prev
+        ? { ...page, events: [...prev.events.slice(0, from), ...page.events] }
+        : page);
+    }).catch(err => {
+      if (!cancelled) setError(getErrorMessage(err));
+    }).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [pointId, runId, level, query, pageStart, refresh]);
+
+  const count = view?.events.length ?? 0;
+  useEffect(() => {
+    if (follow && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
+  }, [count, follow, viewport]);
+
+  return (
+    <div className="tf-timeline" aria-busy={loading}>
+      {error && <div role="alert">读取时间线失败：{error}</div>}
+      {!view && loading && <span role="status">正在加载时间线…</span>}
+      {view && !count && !error && (query ? `未找到匹配「${query}」的事件。` : '暂无运行事件。')}
+      {view && count > 0 && (
+        <>
+          <div className="tf-tabular">已展示 {count} / {view.totalEvents} 条事件</div>
+          {view.events.map(event => (
+            <SessionEventRow
+              key={event.index}
+              event={event}
+              pointId={pointId}
+              runId={view.runId}
+              targetPointTitle={event.targetPointId ? pointsById.get(event.targetPointId)?.title : undefined}
+              onJumpTarget={id => onNavigatePoint(id, 'session', true)}
+            />
+          ))}
+          {count < view.totalEvents && (
+            <button
+              type="button"
+              className="tf-btn"
+              disabled={loading}
+              onClick={() => setPageStart({ from: count })}
+            >
+              {loading && <Loader2 size={14} className="animate-spin" />}
+              加载更多（剩余 {view.totalEvents - count} 条）
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 function SessionEventRow({
-  event,
-  level,
-  expanded,
-  onToggleExpand,
-  targetPointTitle,
-  onJumpTarget,
+  event, pointId, runId, targetPointTitle, onJumpTarget,
 }: {
   event: SessionEvent;
-  level: 'index' | 'slice';
-  expanded: boolean;
-  onToggleExpand: () => void;
+  pointId: string;
+  runId: string | null;
   targetPointTitle?: string;
   onJumpTarget: (pointId: string) => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const [showRaw, setShowRaw] = useState(false);
+  const [detail, setDetail] = useState<SessionEvent | null>(null);
+  const [rawRequested, setRawRequested] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const current = detail ?? event;
   const isError = event.kind === 'error' || event.status === 'error';
   const isCrossRead = event.kind === 'cross_read' || Boolean(event.targetPointId);
-  const showFullText = level === 'slice' || expanded;
+  const preview = event.text.slice(0, 220);
+  const title = event.title || event.toolName;
+
+  const loadDetail = async (includeRaw: boolean) => {
+    if (loading) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const page = await fetchPointSession(pointId, {
+        level: 'slice', runId: runId ?? undefined, eventIndex: event.index, includeRaw,
+      });
+      const full = page.events[0];
+      if (page.runId !== runId || full?.index !== event.index || full.truncated) {
+        throw new Error('未能读取该事件的完整内容');
+      }
+      setDetail(full);
+      setRawRequested(includeRaw);
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const toggle = () => {
+    setExpanded(!expanded);
+    if (expanded) {
+      setShowRaw(false);
+      setError(null);
+    } else if (current.truncated) {
+      void loadDetail(false);
+    }
+  };
 
   return (
-    <div
-      style={{
-        padding: '8px 10px',
-        borderRadius: 'var(--radius-tight)',
-        border: isError
-          ? '1px solid var(--color-danger)'
-          : isCrossRead
-            ? '1px solid rgba(0, 112, 243, 0.35)'
-            : '1px solid var(--color-border)',
-        background: isError
-          ? 'var(--color-danger-soft)'
-          : isCrossRead
-            ? 'var(--color-running-soft)'
-            : 'var(--color-surface)',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 6,
-      }}
-    >
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 8,
-        }}
-      >
-        <button
-          type="button"
-          onClick={onToggleExpand}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            border: 'none',
-            background: 'transparent',
-            padding: 0,
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6,
-            textAlign: 'left',
-          }}
-        >
-          {expanded ? (
-            <ChevronDown size={13} style={{ color: 'var(--color-muted)', flexShrink: 0 }} />
-          ) : (
-            <ChevronRight size={13} style={{ color: 'var(--color-muted)', flexShrink: 0 }} />
-          )}
-          <span
-            className="tf-mono tf-tabular"
-            style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}
-          >
-            #{event.index}
-          </span>
-          <span
-            className={`tf-badge tf-mono ${
-              isError
-                ? 'tf-badge-failed'
-                : isCrossRead
-                  ? 'tf-badge-xread'
-                  : ''
-            }`}
-            style={{ height: 20, padding: '0 6px' }}
-          >
-            {EVENT_KIND_LABEL[event.kind]}
-          </span>
-          <span
-            className="tf-clamp-1"
-            style={{
-              fontWeight: 500,
-              color: isError ? 'var(--color-danger)' : 'var(--color-ink)',
-            }}
-          >
-            {event.title || event.toolName || event.kind}
-          </span>
-        </button>
-
-        <span
-          className="tf-mono"
-          style={{
-            fontSize: 'var(--text-caption)',
-            color: 'var(--color-muted)',
-            flexShrink: 0,
-          }}
-        >
-          {formatRelativeTime(event.timestamp)}
+    <div className="tf-event" data-tone={isError ? 'error' : isCrossRead ? 'cross-read' : undefined}>
+      <button type="button" className="tf-event-row" aria-expanded={expanded} onClick={toggle}>
+        {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        <span className="tf-mono">#{event.index}</span>
+        <span className={`tf-badge ${isError ? 'tf-badge-failed' : isCrossRead ? 'tf-badge-xread' : ''}`}>
+          {EVENT_KIND_LABEL[event.kind]}
         </span>
-      </div>
-
-      {event.targetPointId && (
-        <div>
-          <button
-            type="button"
-            className="tf-badge tf-badge-xread"
-            style={{ cursor: 'pointer' }}
-            onClick={() => onJumpTarget(event.targetPointId!)}
-          >
-            <BookOpen size={11} />
-            <span>跳转到 {targetPointTitle ?? event.targetPointId}</span>
-            <ArrowRight size={11} />
-          </button>
-        </div>
-      )}
-
-      {event.text && (
-        showFullText && event.kind === 'message' && !isError ? (
-          <MarkdownView text={event.text} />
-        ) : (
-          <div
-            className={
-              event.kind === 'tool_call' || event.kind === 'tool_result'
-                ? 'tf-mono'
-                : undefined
-            }
-            style={{
-              fontSize:
-                event.kind === 'tool_call' || event.kind === 'tool_result'
-                  ? 'var(--text-caption)'
-                  : 'var(--text-body)',
-              color: isError ? 'var(--color-danger)' : 'var(--color-body)',
-              lineHeight: 1.55,
-              whiteSpace: showFullText ? 'pre-wrap' : 'nowrap',
-              overflow: showFullText ? 'visible' : 'hidden',
-              textOverflow: showFullText ? 'clip' : 'ellipsis',
-              wordBreak: 'break-word',
-            }}
-          >
-            {event.kind === 'message' && !showFullText ? markdownPreview(event.text) : event.text}
+        <span className="tf-clamp-1">
+          <strong>{title}</strong>
+          {!expanded && preview && preview !== title && (
+            <> {event.kind === 'message' ? markdownPreview(preview) : preview}</>
+          )}
+        </span>
+        <time dateTime={event.timestamp}>{formatRelativeTime(event.timestamp)}</time>
+      </button>
+      {expanded && (
+        <div className="tf-event-body">
+          <div className="tf-event-actions">
+            {event.targetPointId && (
+              <button
+                type="button"
+                className="tf-badge tf-badge-xread tf-clamp-1"
+                onClick={() => onJumpTarget(event.targetPointId!)}
+              >
+                <BookOpen size={11} /> 跳转到 {targetPointTitle ?? event.targetPointId} <ArrowRight size={11} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="tf-btn tf-btn-sm"
+              aria-pressed={showRaw}
+              disabled={loading}
+              onClick={() => {
+                setShowRaw(!showRaw);
+                setError(null);
+                if (!showRaw && current.raw === undefined && !rawRequested) void loadDetail(true);
+              }}
+            >
+              {showRaw ? '返回正文' : '原始 JSON'}
+            </button>
           </div>
-        )
-      )}
-
-      {level === 'slice' && expanded && event.raw !== undefined && (
-        <pre
-          className="tf-mono"
-          style={{
-            margin: 0,
-            padding: 8,
-            borderRadius: 'var(--radius-tight)',
-            background: 'var(--color-canvas)',
-            border: '1px solid var(--color-border)',
-            fontSize: 'var(--text-caption)',
-            overflowX: 'auto',
-            maxHeight: 260,
-          }}
-        >
-          {JSON.stringify(event.raw, null, 2)}
-        </pre>
+          {loading && <span role="status">正在读取完整事件…</span>}
+          {error && (
+            <div role="alert">
+              {error} <button type="button" className="tf-btn tf-btn-sm" onClick={() => void loadDetail(showRaw)}>重试</button>
+            </div>
+          )}
+          {showRaw ? (
+            current.raw !== undefined
+              ? <pre>{JSON.stringify(current.raw, null, 2)}</pre>
+              : rawRequested && '此事件没有原始 JSON。'
+          ) : event.kind === 'message' && !isError ? (
+            <MarkdownView text={current.text} />
+          ) : (
+            <pre>{current.text}</pre>
+          )}
+        </div>
       )}
     </div>
   );

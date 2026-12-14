@@ -50,7 +50,7 @@ import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
 import { CommandBar } from './components/CommandBar.tsx';
 import { GraphCanvas } from './components/GraphCanvas.tsx';
 import { InboxView } from './components/InboxView.tsx';
-import { ListView } from './components/ListView.tsx';
+import { ListView, summarizeTokens } from './components/ListView.tsx';
 import { PointDrawer } from './components/PointDrawer.tsx';
 import { ImportSessionModal } from './components/ImportSessionModal.tsx';
 import { CreatePointModal } from './components/CreatePointModal.tsx';
@@ -300,6 +300,10 @@ export function App() {
   const crossReads = snapshot?.crossReads ?? [];
   const liveRunIds = snapshot?.liveRunIds ?? [];
   const runsByPoint = snapshot?.runsByPoint ?? {};
+  const goalUsage = useMemo(
+    () => summarizeTokens(Object.values(runsByPoint).flat()),
+    [runsByPoint],
+  );
 
   const pointsById = useMemo(
     () => new Map(points.map((p) => [p.id, p])),
@@ -829,6 +833,15 @@ export function App() {
                     <span>{livePointCount} 运行中</span>
                   </span>
                 )}
+                {goalUsage && (
+                  <span
+                    className="tf-badge tf-mono tf-tabular"
+                    style={{ flexShrink: 0, maxWidth: '50%' }}
+                    title={`Goal 累计\n${goalUsage.detail}`}
+                  >
+                    <span className="tf-clamp-1">{goalUsage.label}</span>
+                  </span>
+                )}
               </div>
             ) : (
               <span
@@ -1030,6 +1043,7 @@ export function App() {
                   tasks={tasks}
                   points={points}
                   edges={edges}
+                  runsByPoint={runsByPoint}
                   crossReads={crossReads}
                   liveRunIds={liveRunIds}
                   selectedPointId={selectedPointId}

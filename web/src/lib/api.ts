@@ -325,6 +325,9 @@ export function fetchPointSession(
     level?: 'card' | 'index' | 'slice';
     from?: number;
     limit?: number;
+    maxChars?: number;
+    eventIndex?: number;
+    includeRaw?: boolean;
     query?: string;
     runId?: string;
   },
@@ -333,6 +336,9 @@ export function fetchPointSession(
   if (params?.level) sp.set('level', params.level);
   if (params?.from !== undefined) sp.set('from', String(params.from));
   if (params?.limit !== undefined) sp.set('limit', String(params.limit));
+  if (params?.maxChars !== undefined) sp.set('maxChars', String(params.maxChars));
+  if (params?.eventIndex !== undefined) sp.set('eventIndex', String(params.eventIndex));
+  if (params?.includeRaw) sp.set('includeRaw', 'true');
   if (params?.query) sp.set('query', params.query);
   if (params?.runId) sp.set('runId', params.runId);
   const qs = sp.toString();
