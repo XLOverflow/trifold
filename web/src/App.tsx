@@ -1,0 +1,1254 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Inbox,
+  List,
+  Loader2,
+  Menu,
+  Network,
+  Plus,
+  X,
+} from 'lucide-react';
+import type {
+  Goal,
+  GoalGraphSnapshot,
+  HarnessKind,
+  PlanResult,
+  Point,
+  PointConclusion,
+  TrifoldSseEvent,
+} from '../../shared/types.ts';
+import {
+  answerPoint,
+  applyGoalPatch,
+  createEdge,
+  createGoal,
+  createPoint,
+  createTask,
+  deleteEdge,
+  deleteGoal,
+  deletePoint,
+  fetchGoalGraph,
+  fetchGoals,
+  fetchHealth,
+  forkPoint,
+  getErrorMessage,
+  importNativeSession,
+  planGoal,
+  runPoint,
+  runReadyPoints,
+  stopPoint,
+  updateGoal,
+  updatePoint,
+  useTrifoldEvents,
+  type HealthResponse,
+} from './lib/api.ts';
+import { computeReadyPointIds, isPointLive } from './lib/layout.ts';
+import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
+import { CommandBar } from './components/CommandBar.tsx';
+import { GraphCanvas } from './components/GraphCanvas.tsx';
+import { InboxView } from './components/InboxView.tsx';
+import { ListView } from './components/ListView.tsx';
+import { PointDrawer } from './components/PointDrawer.tsx';
+import { ImportSessionModal } from './components/ImportSessionModal.tsx';
+import { CreatePointModal } from './components/CreatePointModal.tsx';
+
+type ViewMode = 'graph' | 'inbox' | 'list';
+
+interface ToastItem {
+  id: number;
+  tone: 'info' | 'warning' | 'error';
+  message: string;
+}
+
+const STORAGE_GOAL_KEY = 'trifold-selected-goal';
+const STORAGE_THEME_KEY = 'trifold-theme';
+
+export function App() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return localStorage.getItem(STORAGE_THEME_KEY) === 'dark'
+        ? 'dark'
+        : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+
+  useEffect(() => {
+    if (theme === 'dark') {
+      document.documentElement.setAttribute('data-theme', 'dark');
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+    }
+    try {
+      localStorage.setItem(STORAGE_THEME_KEY, theme);
+    } catch {
+      // Ignore storage failures
+    }
+  }, [theme]);
+
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
+
+  const [goals, setGoals] = useState<Goal[]>([]);
+  const [goalsLoaded, setGoalsLoaded] = useState(false);
+  const [selectedGoalId, setSelectedGoalId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(STORAGE_GOAL_KEY);
+    } catch {
+      return null;
+    }
+  });
+
+  const [snapshot, setSnapshot] = useState<GoalGraphSnapshot | null>(null);
+  const [loadingGraph, setLoadingGraph] = useState(false);
+  const [graphError, setGraphError] = useState<string | null>(null);
+
+  const [activeView, setActiveView] = useState<ViewMode>('graph');
+  const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
+  const [drawerInitialTab, setDrawerInitialTab] = useState<
+    'overview' | 'session'
+  >('overview');
+  const [jumpBackStack, setJumpBackStack] = useState<
+    { id: string; title: string }[]
+  >([]);
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
+
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [createPointModal, setCreatePointModal] = useState<{
+    open: boolean;
+    taskId?: string | null;
+  }>({ open: false });
+  const [importModalOpen, setImportModalOpen] = useState(false);
+
+  const [previewPlan, setPreviewPlan] = useState<PlanResult | null>(null);
+  const [planning, setPlanning] = useState(false);
+  const [applyingPreview, setApplyingPreview] = useState(false);
+  const [runningReady, setRunningReady] = useState(false);
+
+  const [liveEventTick, setLiveEventTick] = useState(0);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const nextToastId = useRef(1);
+
+  const pushToast = useCallback(
+    (message: string, tone: ToastItem['tone'] = 'info') => {
+      const id = nextToastId.current++;
+      setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, tone === 'error' ? 6500 : 4200);
+    },
+    [],
+  );
+
+  // Initial health & goals load
+  useEffect(() => {
+    void (async () => {
+      try {
+        const h = await fetchHealth();
+        setHealth(h);
+        setHealthError(null);
+      } catch (err) {
+        setHealthError(getErrorMessage(err));
+      }
+    })();
+
+    void (async () => {
+      try {
+        const res = await fetchGoals();
+        setGoals(res.goals);
+        setSelectedGoalId((prev) => {
+          if (prev && res.goals.some((g) => g.id === prev)) return prev;
+          return res.goals[0]?.id ?? null;
+        });
+      } catch (err) {
+        pushToast(`加载目标列表失败：${getErrorMessage(err)}`, 'error');
+      } finally {
+        setGoalsLoaded(true);
+      }
+    })();
+  }, [pushToast]);
+
+  // Persist selectedGoalId
+  useEffect(() => {
+    try {
+      if (selectedGoalId) {
+        localStorage.setItem(STORAGE_GOAL_KEY, selectedGoalId);
+      } else {
+        localStorage.removeItem(STORAGE_GOAL_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [selectedGoalId]);
+
+  // Load graph snapshot for selected goal
+  const refreshGraph = useCallback(
+    async (goalId: string, opts?: { silent?: boolean }) => {
+      if (!opts?.silent) setLoadingGraph(true);
+      try {
+        const data = await fetchGoalGraph(goalId);
+        setSnapshot(data);
+        setGraphError(null);
+        // Keep goals array in sync with latest goal title/description/cwd
+        setGoals((prev) =>
+          prev.map((g) => (g.id === data.goal.id ? data.goal : g)),
+        );
+      } catch (err) {
+        setGraphError(getErrorMessage(err));
+      } finally {
+        if (!opts?.silent) setLoadingGraph(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setSelectedPointId(null);
+    setJumpBackStack([]);
+    setFocusedTaskId(null);
+    setPreviewPlan(null);
+    if (!selectedGoalId) {
+      setSnapshot(null);
+      return;
+    }
+    void refreshGraph(selectedGoalId);
+  }, [selectedGoalId, refreshGraph]);
+
+  // Coalesced SSE refresh so bursty updates never jitter or drop scroll state
+  const refreshTimerRef = useRef<number | null>(null);
+  const scheduleSilentRefresh = useCallback(
+    (goalId: string) => {
+      if (refreshTimerRef.current !== null) return;
+      refreshTimerRef.current = window.setTimeout(() => {
+        refreshTimerRef.current = null;
+        void refreshGraph(goalId, { silent: true });
+      }, 180);
+    },
+    [refreshGraph],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleSseEvent = useCallback(
+    (ev: TrifoldSseEvent) => {
+      if (!selectedGoalId) return;
+      if (ev.goalId && ev.goalId !== selectedGoalId) return;
+
+      if (ev.type === 'run.event') {
+        if (ev.pointId && ev.pointId === selectedPointId) {
+          setLiveEventTick((n) => n + 1);
+        }
+        return;
+      }
+
+      if (
+        ev.type === 'graph.changed' ||
+        ev.type === 'run.started' ||
+        ev.type === 'run.completed' ||
+        ev.type === 'session.cross_read'
+      ) {
+        scheduleSilentRefresh(selectedGoalId);
+        if (ev.pointId && ev.pointId === selectedPointId) {
+          setLiveEventTick((n) => n + 1);
+        }
+      }
+    },
+    [selectedGoalId, selectedPointId, scheduleSilentRefresh],
+  );
+
+  const sseState = useTrifoldEvents(selectedGoalId, handleSseEvent);
+
+  // Keyboard Escape handler (closes modals first, then drawer, then preview)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (importModalOpen) {
+        setImportModalOpen(false);
+        return;
+      }
+      if (createPointModal.open) {
+        setCreatePointModal({ open: false });
+        return;
+      }
+      if (selectedPointId) {
+        setSelectedPointId(null);
+        setJumpBackStack([]);
+        return;
+      }
+      if (previewPlan) {
+        setPreviewPlan(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [importModalOpen, createPointModal.open, selectedPointId, previewPlan]);
+
+  // Derived graph collections
+  const tasks = snapshot?.tasks ?? [];
+  const points = snapshot?.points ?? [];
+  const edges = snapshot?.edges ?? [];
+  const crossReads = snapshot?.crossReads ?? [];
+  const liveRunIds = snapshot?.liveRunIds ?? [];
+  const runsByPoint = snapshot?.runsByPoint ?? {};
+
+  const pointsById = useMemo(
+    () => new Map(points.map((p) => [p.id, p])),
+    [points],
+  );
+
+  const selectedPoint = selectedPointId
+    ? (pointsById.get(selectedPointId) ?? null)
+    : null;
+
+  const attentionCount = useMemo(
+    () =>
+      points.filter(
+        (p) =>
+          p.status === 'needs_human' ||
+          p.status === 'stale' ||
+          p.status === 'failed',
+      ).length,
+    [points],
+  );
+
+  const staleCount = useMemo(
+    () => points.filter((p) => p.status === 'stale').length,
+    [points],
+  );
+
+  const livePointCount = useMemo(
+    () => points.filter((p) => isPointLive(p, liveRunIds)).length,
+    [points, liveRunIds],
+  );
+
+  const readyCount = useMemo(
+    () => computeReadyPointIds(points, edges, false).length,
+    [points, edges],
+  );
+
+  const defaultHarness: HarnessKind = useMemo(() => {
+    const codex = health?.harnesses.find((h) => h.kind === 'codex');
+    if (codex?.available) return 'codex';
+    const agy = health?.harnesses.find((h) => h.kind === 'agy');
+    if (agy?.available) return 'agy';
+    return 'codex';
+  }, [health]);
+
+  // Action Handlers
+  const handleSelectPoint = (
+    pointId: string,
+    tab: 'overview' | 'session' = 'overview',
+    recordBack = false,
+  ) => {
+    if (recordBack && selectedPoint && selectedPoint.id !== pointId) {
+      setJumpBackStack((prev) => [
+        ...prev.slice(-6),
+        { id: selectedPoint.id, title: selectedPoint.title },
+      ]);
+    } else if (!recordBack) {
+      setJumpBackStack([]);
+    }
+    setDrawerInitialTab(tab);
+    setSelectedPointId(pointId);
+  };
+
+  const handleJumpBack = () => {
+    setJumpBackStack((prev) => {
+      const last = prev[prev.length - 1];
+      if (!last) return prev;
+      setSelectedPointId(last.id);
+      return prev.slice(0, -1);
+    });
+  };
+
+  const handleCreateGoal = async (data: {
+    title: string;
+    description?: string;
+    cwd?: string;
+  }) => {
+    try {
+      const { goal } = await createGoal(data);
+      setGoals((prev) => [goal, ...prev]);
+      setSelectedGoalId(goal.id);
+      pushToast(`已创建目标「${goal.title}」`);
+    } catch (err) {
+      pushToast(`创建目标失败：${getErrorMessage(err)}`, 'error');
+      throw err;
+    }
+  };
+
+  const handleUpdateGoal = async (
+    goalId: string,
+    data: {
+      title?: string;
+      description?: string;
+      cwd?: string;
+    },
+  ) => {
+    try {
+      const res = await updateGoal(goalId, data);
+      setGoals((prev) => prev.map((g) => (g.id === goalId ? res.goal : g)));
+      if (selectedGoalId === goalId) {
+        await refreshGraph(goalId, { silent: true });
+      }
+      pushToast('目标设置已保存');
+    } catch (err) {
+      pushToast(`更新目标失败：${getErrorMessage(err)}`, 'error');
+      throw err;
+    }
+  };
+
+  const handleDeleteGoal = async (goalId: string) => {
+    try {
+      await deleteGoal(goalId);
+      setGoals((prev) => {
+        const next = prev.filter((g) => g.id !== goalId);
+        if (selectedGoalId === goalId) {
+          setSelectedGoalId(next[0]?.id ?? null);
+        }
+        return next;
+      });
+      pushToast('目标已删除');
+    } catch (err) {
+      pushToast(`删除目标失败：${getErrorMessage(err)}`, 'error');
+    }
+  };
+
+  const handleCreateTask = async (data: {
+    title: string;
+    description?: string;
+  }) => {
+    if (!selectedGoalId) return;
+    try {
+      await createTask(selectedGoalId, data);
+      await refreshGraph(selectedGoalId, { silent: true });
+    } catch (err) {
+      pushToast(`创建任务失败：${getErrorMessage(err)}`, 'error');
+      throw err;
+    }
+  };
+
+  const handleCreatePoint = async (data: {
+    taskId?: string;
+    newTaskTitle?: string;
+    title: string;
+    prompt: string;
+    harness: HarnessKind;
+    model?: string | null;
+    dependsOn: string[];
+  }) => {
+    if (!selectedGoalId) return;
+    try {
+      let targetTaskId = data.taskId;
+      if (!targetTaskId) {
+        const { task } = await createTask(selectedGoalId, {
+          title: data.newTaskTitle || '默认任务',
+        });
+        targetTaskId = task.id;
+      }
+      const res = await createPoint(selectedGoalId, {
+        taskId: targetTaskId,
+        title: data.title,
+        prompt: data.prompt,
+        lockedByHuman: true,
+        harness: data.harness,
+        model: data.model ?? undefined,
+        dependsOn: data.dependsOn,
+      });
+      await refreshGraph(selectedGoalId, { silent: true });
+      handleSelectPoint(res.point.id, 'overview');
+    } catch (err) {
+      pushToast(`创建探索点失败：${getErrorMessage(err)}`, 'error');
+      throw err;
+    }
+  };
+
+  const handleUpdatePoint = async (
+    pointId: string,
+    body: {
+      title?: string;
+      prompt?: string;
+      lockedByHuman?: boolean;
+      harness?: HarnessKind;
+      model?: string | null;
+      conclusion?: PointConclusion | null;
+    },
+  ) => {
+    if (!selectedGoalId) return;
+    try {
+      const res = await updatePoint(pointId, body);
+      await refreshGraph(selectedGoalId, { silent: true });
+      if (res.staledPointIds.length > 0) {
+        pushToast(
+          `已保存变更，并将 ${res.staledPointIds.length} 个下游探索点标记为需重算`,
+          'warning',
+        );
+      }
+    } catch (err) {
+      pushToast(`保存失败：${getErrorMessage(err)}`, 'error');
+      throw err;
+    }
+  };
+
+  const handleDeletePoint = async (pointId: string) => {
+    if (!selectedGoalId) return;
+    try {
+      await deletePoint(pointId);
+      if (selectedPointId === pointId) {
+        setSelectedPointId(null);
+        setJumpBackStack([]);
+      }
+      await refreshGraph(selectedGoalId, { silent: true });
+      pushToast('探索点已删除');
+    } catch (err) {
+      pushToast(`删除探索点失败：${getErrorMessage(err)}`, 'error');
+    }
+  };
+
+  const handleAnswerPoint = async (
+    pointId: string,
+    body: { answer: string; rerunPoint?: boolean },
+  ) => {
+    if (!selectedGoalId) return;
+    try {
+      const res = await answerPoint(pointId, body);
+      await refreshGraph(selectedGoalId, { silent: true });
+      if (res.staledPointIds.length > 0) {
+        pushToast(
+          `已确认决定，${res.staledPointIds.length} 个下游探索点标为需重算`,
+          'warning',
+        );
+      } else {
+        pushToast(body.rerunPoint ? '已确认决定并继续执行' : '已记录决定并锁定节点');
+      }
+    } catch (err) {
+      pushToast(`提交决定失败：${getErrorMessage(err)}`, 'error');
+      throw err;
+    }
+  };
+
+  const handleRunPoint = async (
+    pointId: string,
+    body?: {
+      mode?: 'auto' | 'fresh' | 'resume';
+      harness?: HarnessKind;
+      model?: string;
+      inheritFromPointId?: string | null;
+    },
+  ) => {
+    if (!selectedGoalId) return;
+    try {
+      await runPoint(pointId, body);
+      await refreshGraph(selectedGoalId, { silent: true });
+    } catch (err) {
+      pushToast(`启动运行失败：${getErrorMessage(err)}`, 'error');
+    }
+  };
+
+  const handleStopPoint = async (pointId: string) => {
+    if (!selectedGoalId) return;
+    try {
+      await stopPoint(pointId);
+      await refreshGraph(selectedGoalId, { silent: true });
+      pushToast('已发送停止信号');
+    } catch (err) {
+      pushToast(`停止运行失败：${getErrorMessage(err)}`, 'error');
+    }
+  };
+
+  const handleForkPoint = async (pointId: string) => {
+    if (!selectedGoalId) return;
+    try {
+      const res = await forkPoint(pointId);
+      await refreshGraph(selectedGoalId, { silent: true });
+      handleSelectPoint(res.point.id, 'overview');
+      pushToast(`已分叉出新探索点「${res.point.title}」`);
+    } catch (err) {
+      pushToast(`分叉失败：${getErrorMessage(err)}`, 'error');
+    }
+  };
+
+  const handleCreateEdge = async (body: {
+    fromPointId: string;
+    toPointId: string;
+  }) => {
+    if (!selectedGoalId) return;
+    try {
+      await createEdge(selectedGoalId, body);
+      await refreshGraph(selectedGoalId, { silent: true });
+    } catch (err) {
+      pushToast(`添加关联失败：${getErrorMessage(err)}`, 'error');
+      throw err;
+    }
+  };
+
+  const handleDeleteEdge = async (edgeId: string) => {
+    if (!selectedGoalId) return;
+    try {
+      await deleteEdge(edgeId);
+      await refreshGraph(selectedGoalId, { silent: true });
+    } catch (err) {
+      pushToast(`删除连线失败：${getErrorMessage(err)}`, 'error');
+    }
+  };
+
+  const handleRunReady = async (includeStale: boolean) => {
+    if (!selectedGoalId || runningReady) return;
+    setRunningReady(true);
+    try {
+      const res = await runReadyPoints(selectedGoalId, { includeStale });
+      await refreshGraph(selectedGoalId, { silent: true });
+      if (res.startedRuns.length === 0) {
+        pushToast('当前没有可立即启动的就绪探索点');
+      } else {
+        pushToast(`已并行启动 ${res.startedRuns.length} 个探索点`);
+      }
+    } catch (err) {
+      pushToast(`推进就绪点失败：${getErrorMessage(err)}`, 'error');
+    } finally {
+      setRunningReady(false);
+    }
+  };
+
+  const handlePlan = async (
+    instruction: string,
+    harness: HarnessKind,
+    apply: boolean,
+  ) => {
+    if (!selectedGoalId) return;
+    setPlanning(true);
+    try {
+      const result = await planGoal(selectedGoalId, {
+        instruction,
+        harness,
+        apply,
+      });
+      if (apply) {
+        setPreviewPlan(null);
+        if (result.snapshot) {
+          setSnapshot(result.snapshot);
+        } else {
+          await refreshGraph(selectedGoalId, { silent: true });
+        }
+        const staleMsg =
+          result.staledPointIds.length > 0
+            ? `，${result.staledPointIds.length} 个下游点标记为过期`
+            : '';
+        pushToast(
+          `已应用图谱改动（${result.ops.length} 项操作${staleMsg}）`,
+          result.staledPointIds.length > 0 ? 'warning' : 'info',
+        );
+      } else {
+        setPreviewPlan(result);
+      }
+    } catch (err) {
+      pushToast(`规划失败：${getErrorMessage(err)}`, 'error');
+    } finally {
+      setPlanning(false);
+    }
+  };
+
+  // Apply the exact reviewed GraphPatchOp list atomically via the lock-sovereign server owner
+  const handleApplyPreview = async (plan: PlanResult) => {
+    if (!selectedGoalId || applyingPreview) return;
+    setApplyingPreview(true);
+    try {
+      const res = await applyGoalPatch(selectedGoalId, {
+        ops: plan.ops,
+        reason: plan.summary ? `应用规划预览: ${plan.summary.slice(0, 60)}` : '应用图谱改动预览',
+      });
+      setPreviewPlan(null);
+      if (res.snapshot) {
+        setSnapshot(res.snapshot);
+      } else {
+        await refreshGraph(selectedGoalId, { silent: true });
+      }
+      pushToast(
+        res.staledPointIds.length > 0
+          ? `已应用 ${plan.ops.length} 项改动，${res.staledPointIds.length} 个下游点标记为过期`
+          : `已应用 ${plan.ops.length} 项图谱改动`,
+        res.staledPointIds.length > 0 ? 'warning' : 'info',
+      );
+    } catch (err) {
+      pushToast(`应用预览失败：${getErrorMessage(err)}`, 'error');
+    } finally {
+      setApplyingPreview(false);
+    }
+  };
+
+  const handleImportNativeSession = async (data: {
+    taskId?: string;
+    newTaskTitle?: string;
+    harness: HarnessKind;
+    sessionId: string;
+    path: string;
+    title?: string;
+  }) => {
+    if (!selectedGoalId) return;
+    try {
+      let targetTaskId = data.taskId;
+      if (!targetTaskId) {
+        const { task } = await createTask(selectedGoalId, {
+          title: data.newTaskTitle || '导入的原生会话',
+        });
+        targetTaskId = task.id;
+      }
+      const res = await importNativeSession(selectedGoalId, {
+        taskId: targetTaskId,
+        harness: data.harness,
+        sessionId: data.sessionId,
+        path: data.path,
+        title: data.title,
+      });
+      await refreshGraph(selectedGoalId, { silent: true });
+      handleSelectPoint(res.point.id, 'session');
+      pushToast(`已导入原生 Session「${res.point.title}」`);
+    } catch (err) {
+      pushToast(`导入原生 Session 失败：${getErrorMessage(err)}`, 'error');
+      throw err;
+    }
+  };
+
+  const selectedGoal =
+    snapshot?.goal ?? goals.find((g) => g.id === selectedGoalId) ?? null;
+
+  return (
+    <div className="tf-shell">
+      <Sidebar
+        open={sidebarOpen}
+        onCloseMobile={() => setSidebarOpen(false)}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        health={health}
+        healthError={healthError}
+        sseState={sseState}
+        goals={goals}
+        selectedGoalId={selectedGoalId}
+        onSelectGoal={(id) => setSelectedGoalId(id)}
+        onCreateGoal={handleCreateGoal}
+        onUpdateGoal={handleUpdateGoal}
+        onDeleteGoal={handleDeleteGoal}
+        tasks={tasks}
+        points={points}
+        focusedTaskId={focusedTaskId}
+        onFocusTask={(id) => setFocusedTaskId(id)}
+        onCreateTask={handleCreateTask}
+        onOpenCreatePoint={(taskId) =>
+          setCreatePointModal({ open: true, taskId })
+        }
+        onOpenImportSession={() => setImportModalOpen(true)}
+      />
+
+      <main className="tf-main">
+        {/* Top Navigation Bar */}
+        <header className="tf-topbar">
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              minWidth: 0,
+            }}
+          >
+            <button
+              type="button"
+              className="tf-icon-btn tf-mobile-only"
+              onClick={() => setSidebarOpen(true)}
+              aria-label="打开导航侧边栏"
+            >
+              <Menu size={18} />
+            </button>
+
+            {selectedGoal ? (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 10,
+                  minWidth: 0,
+                }}
+              >
+                <h1
+                  className="tf-clamp-1"
+                  style={{
+                    margin: 0,
+                    fontSize: 'var(--text-lead)',
+                    fontWeight: 600,
+                    letterSpacing: '-0.02em',
+                  }}
+                >
+                  {selectedGoal.title}
+                </h1>
+                {selectedGoal.cwd && (
+                  <span
+                    className="tf-mono tf-clamp-1 tf-goal-cwd"
+                    title={selectedGoal.cwd}
+                    style={{
+                      fontSize: 'var(--text-caption)',
+                      color: 'var(--color-muted)',
+                      maxWidth: 220,
+                    }}
+                  >
+                    {selectedGoal.cwd}
+                  </span>
+                )}
+                {livePointCount > 0 && (
+                  <span className="tf-badge tf-badge-running tf-tabular">
+                    <span className="tf-dot tf-dot-running-live" />
+                    <span>{livePointCount} 运行中</span>
+                  </span>
+                )}
+              </div>
+            ) : (
+              <span
+                style={{
+                  fontWeight: 600,
+                  fontSize: 'var(--text-lead)',
+                  color: 'var(--color-muted)',
+                }}
+              >
+                Trifold
+              </span>
+            )}
+          </div>
+
+          {/* View Switcher — Attention Inbox badge stays quiet/hidden when count === 0 */}
+          {selectedGoal && (
+            <div className="tf-segmented" role="tablist" aria-label="视图切换">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeView === 'graph'}
+                className="tf-segmented-item"
+                data-active={activeView === 'graph' ? 'true' : 'false'}
+                onClick={() => setActiveView('graph')}
+              >
+                <Network size={14} />
+                <span>图谱</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeView === 'inbox'}
+                className="tf-segmented-item"
+                data-active={activeView === 'inbox' ? 'true' : 'false'}
+                onClick={() => setActiveView('inbox')}
+              >
+                <Inbox size={14} />
+                <span>待拍板</span>
+                {attentionCount > 0 && (
+                  <span
+                    className="tf-mono tf-tabular"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      minWidth: 18,
+                      height: 18,
+                      padding: '0 5px',
+                      borderRadius: 9999,
+                      fontSize: 'var(--text-caption)',
+                      fontWeight: 600,
+                      background: 'var(--color-warning)',
+                      color: '#171717',
+                    }}
+                  >
+                    {attentionCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeView === 'list'}
+                className="tf-segmented-item"
+                data-active={activeView === 'list' ? 'true' : 'false'}
+                onClick={() => setActiveView('list')}
+              >
+                <List size={14} />
+                <span>列表</span>
+              </button>
+            </div>
+          )}
+        </header>
+
+        {/* Natural-Language Command Bar (only when a Goal is active) */}
+        {selectedGoal && (
+          <CommandBar
+            disabled={!selectedGoalId}
+            defaultHarness={defaultHarness}
+            readyCount={readyCount}
+            staleCount={staleCount}
+            pointsById={pointsById}
+            previewPlan={previewPlan}
+            planning={planning}
+            applyingPreview={applyingPreview}
+            runningReady={runningReady}
+            onPlan={handlePlan}
+            onApplyPreview={handleApplyPreview}
+            onDismissPreview={() => setPreviewPlan(null)}
+            onOpenCreatePoint={() =>
+              setCreatePointModal({ open: true, taskId: focusedTaskId })
+            }
+            onRunReady={handleRunReady}
+          />
+        )}
+
+        {/* Main Workspace Body */}
+        <div className="tf-workspace-body">
+          {!goalsLoaded ? (
+            <div
+              style={{
+                flex: 1,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+                color: 'var(--color-muted)',
+              }}
+            >
+              <Loader2 size={16} className="animate-spin" />
+              <span>正在连接 Trifold 控制面…</span>
+            </div>
+          ) : !selectedGoal ? (
+            <EmptyGoalWorkspace onCreateGoal={handleCreateGoal} />
+          ) : graphError && !snapshot ? (
+            <div
+              style={{
+                flex: 1,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 12,
+                padding: 24,
+              }}
+            >
+              <div
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  color: 'var(--color-danger)',
+                }}
+              >
+                <AlertCircle size={18} />
+                <span>加载图谱失败：{graphError}</span>
+              </div>
+              <button
+                type="button"
+                className="tf-btn"
+                onClick={() => selectedGoalId && void refreshGraph(selectedGoalId)}
+              >
+                重试
+              </button>
+            </div>
+          ) : loadingGraph && !snapshot ? (
+            <div
+              style={{
+                flex: 1,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+                color: 'var(--color-muted)',
+              }}
+            >
+              <Loader2 size={16} className="animate-spin" />
+              <span>加载目标图谱…</span>
+            </div>
+          ) : (
+            <>
+              {activeView === 'graph' && (
+                <GraphCanvas
+                  goalId={selectedGoal.id}
+                  tasks={tasks}
+                  points={points}
+                  edges={edges}
+                  crossReads={crossReads}
+                  liveRunIds={liveRunIds}
+                  selectedPointId={selectedPointId}
+                  focusedTaskId={focusedTaskId}
+                  onSelectPoint={(id, tab) => handleSelectPoint(id, tab)}
+                  onOpenCreatePoint={(taskId) =>
+                    setCreatePointModal({ open: true, taskId })
+                  }
+                />
+              )}
+
+              {activeView === 'inbox' && (
+                <InboxView
+                  tasks={tasks}
+                  points={points}
+                  edges={edges}
+                  runsByPoint={runsByPoint}
+                  onAnswerPoint={handleAnswerPoint}
+                  onRunPoint={(pointId, mode) =>
+                    handleRunPoint(pointId, { mode })
+                  }
+                  onRunAllStale={() => handleRunReady(true)}
+                  onSelectPoint={(id, tab) => handleSelectPoint(id, tab)}
+                  onReturnToGraph={() => setActiveView('graph')}
+                />
+              )}
+
+              {activeView === 'list' && (
+                <ListView
+                  tasks={tasks}
+                  points={points}
+                  edges={edges}
+                  crossReads={crossReads}
+                  liveRunIds={liveRunIds}
+                  selectedPointId={selectedPointId}
+                  focusedTaskId={focusedTaskId}
+                  onSelectPoint={(id, tab) => handleSelectPoint(id, tab)}
+                  onRunPoint={(pointId, mode) =>
+                    handleRunPoint(pointId, { mode })
+                  }
+                  onStopPoint={handleStopPoint}
+                />
+              )}
+
+              {/* Right Point Microscope Drawer — Opens cleanly on selection */}
+              {selectedPoint && (
+                <PointDrawer
+                  point={selectedPoint}
+                  task={tasks.find((t) => t.id === selectedPoint.taskId)}
+                  allPoints={points}
+                  edges={edges}
+                  runs={runsByPoint[selectedPoint.id] ?? []}
+                  crossReads={crossReads}
+                  liveRunIds={liveRunIds}
+                  harnesses={health?.harnesses ?? []}
+                  initialTab={drawerInitialTab}
+                  liveEventTick={liveEventTick}
+                  jumpBackPoint={
+                    jumpBackStack[jumpBackStack.length - 1] ?? null
+                  }
+                  onJumpBack={handleJumpBack}
+                  onNavigatePoint={(id, tab, recordBack) =>
+                    handleSelectPoint(id, tab, recordBack)
+                  }
+                  onClose={() => {
+                    setSelectedPointId(null);
+                    setJumpBackStack([]);
+                  }}
+                  onUpdatePoint={handleUpdatePoint}
+                  onDeletePoint={handleDeletePoint}
+                  onAnswerPoint={handleAnswerPoint}
+                  onRunPoint={handleRunPoint}
+                  onStopPoint={handleStopPoint}
+                  onForkPoint={handleForkPoint}
+                  onCreateEdge={handleCreateEdge}
+                  onDeleteEdge={handleDeleteEdge}
+                />
+              )}
+            </>
+          )}
+        </div>
+      </main>
+
+      {/* Modals */}
+      <CreatePointModal
+        open={createPointModal.open}
+        tasks={tasks}
+        points={points}
+        harnesses={health?.harnesses ?? []}
+        defaultTaskId={createPointModal.taskId}
+        onClose={() => setCreatePointModal({ open: false })}
+        onCreate={handleCreatePoint}
+      />
+
+      <ImportSessionModal
+        open={importModalOpen}
+        tasks={tasks}
+        defaultTaskId={focusedTaskId}
+        onClose={() => setImportModalOpen(false)}
+        onImport={handleImportNativeSession}
+      />
+
+      {/* Non-intrusive Hairline Toast Stack */}
+      {toasts.length > 0 && (
+        <div className="tf-toast-stack" role="status" aria-live="polite">
+          {toasts.map((t) => (
+            <div key={t.id} className="tf-toast" data-tone={t.tone}>
+              <span>{t.message}</span>
+              <button
+                type="button"
+                className="tf-icon-btn"
+                style={{ width: 20, height: 20, flexShrink: 0 }}
+                onClick={() =>
+                  setToasts((prev) => prev.filter((item) => item.id !== t.id))
+                }
+                aria-label="关闭通知"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function EmptyGoalWorkspace({
+  onCreateGoal,
+}: {
+  onCreateGoal: (data: {
+    title: string;
+    description?: string;
+    cwd?: string;
+  }) => Promise<void>;
+}) {
+  const [title, setTitle] = useState('');
+  const [cwd, setCwd] = useState('');
+  const [description, setDescription] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim() || submitting) return;
+    setSubmitting(true);
+    try {
+      await onCreateGoal({
+        title: title.trim(),
+        cwd: cwd.trim() || undefined,
+        description: description.trim() || undefined,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      style={{
+        flex: 1,
+        overflowY: 'auto',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 24,
+      }}
+    >
+      <form
+        onSubmit={handleSubmit}
+        style={{
+          width: '100%',
+          maxWidth: 480,
+          padding: 24,
+          borderRadius: 'var(--radius-card)',
+          border: '1px solid var(--color-border)',
+          background: 'var(--color-surface)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 14,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <TrifoldLogo size={22} />
+          <h2
+            style={{
+              margin: 0,
+              fontSize: 'var(--text-heading)',
+              fontWeight: 600,
+              letterSpacing: '-0.02em',
+            }}
+          >
+            创建第一个目标
+          </h2>
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+          <label
+            htmlFor="empty-goal-title"
+            style={{
+              fontSize: 'var(--text-caption)',
+              fontWeight: 500,
+              color: 'var(--color-body)',
+            }}
+          >
+            目标名称
+          </label>
+          <input
+            id="empty-goal-title"
+            className="tf-input"
+            placeholder="例如：重构本地索引存储引擎"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            autoFocus
+            required
+          />
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+          <label
+            htmlFor="empty-goal-cwd"
+            style={{
+              fontSize: 'var(--text-caption)',
+              fontWeight: 500,
+              color: 'var(--color-body)',
+            }}
+          >
+            工作目录 cwd（可选）
+          </label>
+          <input
+            id="empty-goal-cwd"
+            className="tf-input tf-mono"
+            style={{ fontSize: 'var(--text-caption)' }}
+            placeholder="/path/to/workspace"
+            value={cwd}
+            onChange={(e) => setCwd(e.target.value)}
+          />
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+          <label
+            htmlFor="empty-goal-desc"
+            style={{
+              fontSize: 'var(--text-caption)',
+              fontWeight: 500,
+              color: 'var(--color-body)',
+            }}
+          >
+            背景说明（可选）
+          </label>
+          <textarea
+            id="empty-goal-desc"
+            className="tf-textarea"
+            rows={2}
+            placeholder="简述目标边界或最终验收标准"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+          />
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 4 }}>
+          <button
+            type="submit"
+            className="tf-btn tf-btn-primary"
+            disabled={!title.trim() || submitting}
+          >
+            {submitting ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : (
+              <Plus size={14} />
+            )}
+            <span>创建目标</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

@@ -1,0 +1,188 @@
+// Internal module boundaries — Trifold V0.2 (single edge, unified brief + human lock).
+import type {
+  CrossReadRecord,
+  Edge,
+  Goal,
+  GoalGraphSnapshot,
+  GraphPatchOp,
+  HarnessKind,
+  HarnessStatus,
+  NativeSessionSummary,
+  Point,
+  PointConclusion,
+  PointQuestion,
+  PointStatus,
+  Run,
+  RunStatus,
+  RunUsage,
+  SessionEvent,
+  SessionView,
+  Task,
+  TrifoldSseEvent,
+} from './types.ts';
+
+export interface CreateGoalInput {
+  title: string;
+  description?: string;
+  cwd?: string;
+}
+
+export interface UpdateGoalInput {
+  title?: string;
+  description?: string;
+  cwd?: string;
+}
+
+export interface CreateTaskInput {
+  goalId: string;
+  title: string;
+  description?: string;
+}
+
+export interface CreatePointInput {
+  goalId: string;
+  taskId: string;
+  title: string;
+  prompt: string;
+  lockedByHuman?: boolean;
+  harness?: HarnessKind;
+  model?: string | null;
+  dependsOn?: string[];
+}
+
+export interface UpdatePointInput {
+  title?: string;
+  prompt?: string;
+  lockedByHuman?: boolean;
+  harness?: HarnessKind;
+  model?: string | null;
+  status?: PointStatus;
+  conclusion?: PointConclusion | null;
+  pendingQuestion?: PointQuestion | null;
+  staleReason?: string | null;
+  taskId?: string;
+  bumpVersion?: boolean;
+}
+
+export interface CreateRunInput {
+  pointId: string;
+  goalId: string;
+  harness: HarnessKind;
+  model: string;
+  mode: 'fresh' | 'resume';
+  eventsPath: string;
+  compiledPrompt: string;
+  nativeSessionId?: string | null;
+  nativeSessionPath?: string | null;
+}
+
+export interface UpdateRunInput {
+  status?: RunStatus;
+  pid?: number | null;
+  nativeSessionId?: string | null;
+  nativeSessionPath?: string | null;
+  error?: string | null;
+  usage?: RunUsage | null;
+  endedAt?: string | null;
+}
+
+export interface EventBusLike {
+  publish(event: Omit<TrifoldSseEvent, 'timestamp'> & { timestamp?: string }): void;
+  appendSessionEvent(eventsPath: string, event: Omit<SessionEvent, 'index'>): SessionEvent;
+  readSessionEvents(eventsPath: string): SessionEvent[];
+  buildSessionView(args: {
+    point: Point;
+    run: Run | null;
+    crossReads: CrossReadRecord[];
+    level: 'card' | 'index' | 'slice';
+    from?: number;
+    limit?: number;
+    query?: string;
+  }): SessionView;
+}
+
+export interface StoreLike {
+  readonly dataDir: string;
+  readonly runsDir: string;
+  close(): void;
+  reconcileOrphanedRuns(): string[];
+
+  listGoals(): Goal[];
+  getGoal(id: string): Goal | null;
+  createGoal(input: CreateGoalInput): Goal;
+  updateGoal(id: string, input: UpdateGoalInput): Goal | null;
+  deleteGoal(id: string): boolean;
+
+  listTasks(goalId: string): Task[];
+  getTask(id: string): Task | null;
+  createTask(input: CreateTaskInput): Task;
+  updateTask(id: string, input: { title?: string; description?: string }): Task | null;
+  deleteTask(id: string): boolean;
+
+  listPoints(goalId: string): Point[];
+  getPoint(id: string): Point | null;
+  createPoint(input: CreatePointInput): { point: Point; edges: Edge[] };
+  updatePoint(id: string, input: UpdatePointInput): Point | null;
+  deletePoint(id: string): boolean;
+
+  listEdges(goalId: string): Edge[];
+  createEdge(input: {
+    goalId: string;
+    fromPointId: string;
+    toPointId: string;
+  }): Edge;
+  deleteEdge(id: string): boolean;
+
+  listRunsForPoint(pointId: string): Run[];
+  listRunsForGoal(goalId: string): Run[];
+  getRun(id: string): Run | null;
+  createRun(input: CreateRunInput): Run;
+  updateRun(id: string, input: UpdateRunInput): Run | null;
+
+  recordCrossRead(input: {
+    callerPointId: string;
+    targetPointId: string;
+    level: 'card' | 'index' | 'slice';
+    query?: string | null;
+  }): CrossReadRecord;
+  listCrossReadsForGoal(goalId: string): CrossReadRecord[];
+  listCrossReadsForPoint(pointId: string): CrossReadRecord[];
+
+  getGoalGraphSnapshot(goalId: string, liveRunIds: string[]): GoalGraphSnapshot | null;
+}
+
+export interface HarnessRunnerLike {
+  detectHarnesses(): Promise<HarnessStatus[]>;
+  getLiveRunIds(): string[];
+  startPointRun(args: {
+    pointId: string;
+    mode?: 'auto' | 'fresh' | 'resume';
+    harness?: HarnessKind;
+    model?: string;
+    inheritFromPointId?: string | null;
+    extraInstruction?: string;
+  }): Promise<{ run: Run; point: Point }>;
+  stopPointRun(pointId: string): Promise<Point | null>;
+  runReadyPoints(args: {
+    goalId: string;
+    includeStale?: boolean;
+    maxConcurrency?: number;
+  }): Promise<{ startedRuns: Run[]; skippedPointIds: string[] }>;
+  planGraph(args: {
+    goalId: string;
+    instruction: string;
+    harness?: HarnessKind;
+  }): Promise<{ summary: string; ops: GraphPatchOp[]; plannerHarness: HarnessKind }>;
+  listNativeSessions(args?: {
+    harness?: 'all' | HarnessKind;
+    limit?: number;
+  }): Promise<NativeSessionSummary[]>;
+  importNativeSession(args: {
+    goalId: string;
+    taskId: string;
+    harness: HarnessKind;
+    sessionId: string;
+    path: string;
+    title?: string;
+  }): Promise<{ point: Point; run: Run }>;
+}

@@ -1,0 +1,868 @@
+import { useState } from 'react';
+import {
+  Check,
+  Download,
+  FolderOpen,
+  Moon,
+  Pencil,
+  Plus,
+  Sun,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { Goal, Point, Task } from '../../../shared/types.ts';
+import type { HealthResponse, SseConnectionState } from '../lib/api.ts';
+
+interface SidebarProps {
+  open: boolean;
+  onCloseMobile: () => void;
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
+  health: HealthResponse | null;
+  healthError: string | null;
+  sseState: SseConnectionState;
+  goals: Goal[];
+  selectedGoalId: string | null;
+  onSelectGoal: (goalId: string) => void;
+  onCreateGoal: (data: {
+    title: string;
+    description?: string;
+    cwd?: string;
+  }) => Promise<void>;
+  onUpdateGoal: (
+    goalId: string,
+    data: {
+      title?: string;
+      description?: string;
+      cwd?: string;
+    },
+  ) => Promise<void>;
+  onDeleteGoal: (goalId: string) => Promise<void>;
+  tasks: Task[];
+  points: Point[];
+  focusedTaskId: string | null;
+  onFocusTask: (taskId: string | null) => void;
+  onCreateTask: (data: { title: string; description?: string }) => Promise<void>;
+  onOpenCreatePoint: (taskId?: string) => void;
+  onOpenImportSession: () => void;
+}
+
+export function TrifoldLogo({ size = 20 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      style={{ flexShrink: 0 }}
+    >
+      <path
+        d="M3 5.5L9 3v15.5L3 21V5.5Z"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M9 3l6 2.5V21l-6-2.5V3Z"
+        fill="currentColor"
+        fillOpacity="0.1"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M15 5.5L21 3v15.5L15 21V5.5Z"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function Sidebar({
+  open,
+  onCloseMobile,
+  theme,
+  onToggleTheme,
+  health,
+  healthError,
+  sseState,
+  goals,
+  selectedGoalId,
+  onSelectGoal,
+  onCreateGoal,
+  onUpdateGoal,
+  onDeleteGoal,
+  tasks,
+  points,
+  focusedTaskId,
+  onFocusTask,
+  onCreateTask,
+  onOpenCreatePoint,
+  onOpenImportSession,
+}: SidebarProps) {
+  const [showNewGoal, setShowNewGoal] = useState(false);
+  const [goalTitle, setGoalTitle] = useState('');
+  const [goalCwd, setGoalCwd] = useState('');
+  const [goalDesc, setGoalDesc] = useState('');
+  const [creatingGoal, setCreatingGoal] = useState(false);
+
+  const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
+  const [editGoalTitle, setEditGoalTitle] = useState('');
+  const [editGoalDesc, setEditGoalDesc] = useState('');
+  const [editGoalCwd, setEditGoalCwd] = useState('');
+  const [savingGoal, setSavingGoal] = useState(false);
+
+  const [confirmDeleteGoalId, setConfirmDeleteGoalId] = useState<string | null>(
+    null,
+  );
+
+  const [showNewTask, setShowNewTask] = useState(false);
+  const [taskTitle, setTaskTitle] = useState('');
+  const [taskDesc, setTaskDesc] = useState('');
+  const [creatingTask, setCreatingTask] = useState(false);
+
+  const sortedTasks = [...tasks].sort((a, b) => {
+    if (a.position !== b.position) return a.position - b.position;
+    return a.createdAt.localeCompare(b.createdAt);
+  });
+
+  const handleSubmitGoal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = goalTitle.trim();
+    if (!trimmed || creatingGoal) return;
+    setCreatingGoal(true);
+    try {
+      await onCreateGoal({
+        title: trimmed,
+        cwd: goalCwd.trim() || undefined,
+        description: goalDesc.trim() || undefined,
+      });
+      setGoalTitle('');
+      setGoalCwd('');
+      setGoalDesc('');
+      setShowNewGoal(false);
+    } finally {
+      setCreatingGoal(false);
+    }
+  };
+
+  const beginEditGoal = (g: Goal) => {
+    setEditingGoalId(g.id);
+    setEditGoalTitle(g.title);
+    setEditGoalDesc(g.description ?? '');
+    setEditGoalCwd(g.cwd ?? '');
+  };
+
+  const handleSaveEditGoal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingGoalId || !editGoalTitle.trim() || savingGoal) return;
+    setSavingGoal(true);
+    try {
+      await onUpdateGoal(editingGoalId, {
+        title: editGoalTitle.trim(),
+        description: editGoalDesc.trim(),
+        cwd: editGoalCwd.trim(),
+      });
+      setEditingGoalId(null);
+    } finally {
+      setSavingGoal(false);
+    }
+  };
+
+  const handleSubmitTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = taskTitle.trim();
+    if (!trimmed || creatingTask) return;
+    setCreatingTask(true);
+    try {
+      await onCreateTask({
+        title: trimmed,
+        description: taskDesc.trim() || undefined,
+      });
+      setTaskTitle('');
+      setTaskDesc('');
+      setShowNewTask(false);
+    } finally {
+      setCreatingTask(false);
+    }
+  };
+
+  const codexHealth = health?.harnesses.find((h) => h.kind === 'codex');
+  const agyHealth = health?.harnesses.find((h) => h.kind === 'agy');
+
+  return (
+    <>
+      {open && (
+        <div
+          className="tf-sidebar-scrim"
+          onClick={onCloseMobile}
+          aria-hidden="true"
+        />
+      )}
+      <aside className="tf-sidebar" data-open={open ? 'true' : 'false'}>
+        {/* Brand Header */}
+        <div
+          style={{
+            height: 52,
+            padding: '0 14px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            borderBottom: '1px solid var(--color-border)',
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+            <TrifoldLogo size={20} />
+            <span
+              style={{
+                fontWeight: 600,
+                fontSize: '0.9375rem',
+                letterSpacing: '-0.02em',
+              }}
+            >
+              Trifold
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <button
+              type="button"
+              className="tf-icon-btn"
+              onClick={onToggleTheme}
+              aria-label={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
+              title={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
+            >
+              {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+            <button
+              type="button"
+              className="tf-icon-btn tf-mobile-only"
+              onClick={onCloseMobile}
+              aria-label="关闭侧边栏"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+
+        {/* Live Runtime Health Strip */}
+        <div
+          style={{
+            padding: '10px 14px',
+            borderBottom: '1px solid var(--color-border)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+            flexShrink: 0,
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <HarnessHealthPill label="Codex" status={codexHealth} />
+            <HarnessHealthPill label="AGY" status={agyHealth} />
+          </div>
+          {healthError && (
+            <div
+              style={{
+                fontSize: 'var(--text-caption)',
+                color: 'var(--color-danger)',
+              }}
+            >
+              后端检测失败：{healthError}
+            </div>
+          )}
+          {sseState.reconnecting && (
+            <div
+              style={{
+                fontSize: 'var(--text-caption)',
+                color: 'var(--color-stale)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+              }}
+            >
+              <span className="tf-dot tf-dot-stale" />
+              <span>实时事件流重连中…</span>
+            </div>
+          )}
+        </div>
+
+        {/* Scrollable Goals + Tasks */}
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            overflowY: 'auto',
+            padding: '14px 10px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 20,
+          }}
+        >
+          {/* Goals Section */}
+          <section aria-label="目标列表">
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '0 6px',
+                marginBottom: 6,
+              }}
+            >
+              <span
+                className="tf-mono"
+                style={{
+                  fontSize: 'var(--text-caption)',
+                  fontWeight: 500,
+                  color: 'var(--color-muted)',
+                  letterSpacing: '0.04em',
+                }}
+              >
+                目标 · GOALS
+              </span>
+              <button
+                type="button"
+                className="tf-icon-btn"
+                style={{ width: 24, height: 24 }}
+                onClick={() => setShowNewGoal((v) => !v)}
+                aria-label="新建目标"
+                title="新建目标"
+              >
+                {showNewGoal ? <X size={14} /> : <Plus size={14} />}
+              </button>
+            </div>
+
+            {showNewGoal && (
+              <form
+                onSubmit={handleSubmitGoal}
+                style={{
+                  padding: 10,
+                  marginBottom: 8,
+                  borderRadius: 'var(--radius-tight)',
+                  border: '1px solid var(--color-border)',
+                  background: 'var(--color-canvas)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <input
+                  className="tf-input"
+                  placeholder="目标标题（必填）"
+                  value={goalTitle}
+                  onChange={(e) => setGoalTitle(e.target.value)}
+                  autoFocus
+                  required
+                />
+                <input
+                  className="tf-input tf-mono"
+                  style={{ fontSize: 'var(--text-caption)' }}
+                  placeholder="工作目录 cwd（可选）"
+                  value={goalCwd}
+                  onChange={(e) => setGoalCwd(e.target.value)}
+                />
+                <textarea
+                  className="tf-textarea"
+                  rows={2}
+                  style={{ fontSize: 'var(--text-caption)' }}
+                  placeholder="目标背景（可选）"
+                  value={goalDesc}
+                  onChange={(e) => setGoalDesc(e.target.value)}
+                />
+                <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="tf-btn tf-btn-sm tf-btn-ghost"
+                    onClick={() => setShowNewGoal(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    className="tf-btn tf-btn-sm tf-btn-primary"
+                    disabled={!goalTitle.trim() || creatingGoal}
+                  >
+                    {creatingGoal ? '创建中…' : '创建'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              {goals.length === 0 ? (
+                <div
+                  style={{
+                    padding: '10px 8px',
+                    fontSize: 'var(--text-caption)',
+                    color: 'var(--color-muted)',
+                  }}
+                >
+                  暂无目标
+                </div>
+              ) : (
+                goals.map((g) => {
+                  const selected = g.id === selectedGoalId;
+                  const isEditing = editingGoalId === g.id;
+                  const isConfirmingDel = confirmDeleteGoalId === g.id;
+
+                  if (isEditing) {
+                    return (
+                      <form
+                        key={g.id}
+                        onSubmit={handleSaveEditGoal}
+                        style={{
+                          padding: 10,
+                          margin: '4px 0',
+                          borderRadius: 'var(--radius-tight)',
+                          border: '1px solid var(--color-border-strong)',
+                          background: 'var(--color-canvas)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
+                        }}
+                      >
+                        <input
+                          className="tf-input"
+                          value={editGoalTitle}
+                          onChange={(e) => setEditGoalTitle(e.target.value)}
+                          placeholder="目标标题"
+                          required
+                        />
+                        <textarea
+                          className="tf-textarea"
+                          rows={2}
+                          style={{ fontSize: 'var(--text-caption)' }}
+                          value={editGoalDesc}
+                          onChange={(e) => setEditGoalDesc(e.target.value)}
+                          placeholder="目标描述（可选）"
+                        />
+                        <input
+                          className="tf-input tf-mono"
+                          style={{ fontSize: 'var(--text-caption)' }}
+                          value={editGoalCwd}
+                          onChange={(e) => setEditGoalCwd(e.target.value)}
+                          placeholder="工作目录 cwd"
+                        />
+                        <div
+                          style={{
+                            display: 'flex',
+                            gap: 6,
+                            justifyContent: 'flex-end',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            className="tf-btn tf-btn-sm tf-btn-ghost"
+                            onClick={() => setEditingGoalId(null)}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="submit"
+                            className="tf-btn tf-btn-sm tf-btn-primary"
+                            disabled={savingGoal}
+                          >
+                            {savingGoal ? '保存…' : '保存'}
+                          </button>
+                        </div>
+                      </form>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={g.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        padding: '6px 8px',
+                        borderRadius: 'var(--radius-tight)',
+                        background: selected
+                          ? 'var(--color-surface-soft)'
+                          : 'transparent',
+                        border: selected
+                          ? '1px solid var(--color-border)'
+                          : '1px solid transparent',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectGoal(g.id);
+                          setConfirmDeleteGoalId(null);
+                          onCloseMobile();
+                        }}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          textAlign: 'left',
+                          border: 'none',
+                          background: 'transparent',
+                          padding: 0,
+                          cursor: 'pointer',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 2,
+                        }}
+                      >
+                        <span
+                          className="tf-clamp-1"
+                          style={{
+                            fontWeight: selected ? 600 : 400,
+                            color: selected
+                              ? 'var(--color-ink)'
+                              : 'var(--color-body)',
+                          }}
+                        >
+                          {g.title}
+                        </span>
+                      </button>
+
+                      {selected && !isConfirmingDel && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                          <button
+                            type="button"
+                            className="tf-icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            onClick={() => beginEditGoal(g)}
+                            aria-label="编辑目标"
+                            title="编辑目标"
+                          >
+                            <Pencil size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="tf-icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            onClick={() => setConfirmDeleteGoalId(g.id)}
+                            aria-label="删除目标"
+                            title="删除目标"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      )}
+
+                      {isConfirmingDel && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                          <button
+                            type="button"
+                            className="tf-btn tf-btn-sm tf-btn-danger"
+                            style={{ height: 24, padding: '0 6px' }}
+                            onClick={async () => {
+                              await onDeleteGoal(g.id);
+                              setConfirmDeleteGoalId(null);
+                            }}
+                          >
+                            <Check size={12} />
+                            删除
+                          </button>
+                          <button
+                            type="button"
+                            className="tf-icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            onClick={() => setConfirmDeleteGoalId(null)}
+                            aria-label="取消删除"
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </section>
+
+          {/* Tasks Under Selected Goal */}
+          {selectedGoalId && (
+            <section aria-label="任务列表">
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '0 6px',
+                  marginBottom: 6,
+                }}
+              >
+                <span
+                  className="tf-mono"
+                  style={{
+                    fontSize: 'var(--text-caption)',
+                    fontWeight: 500,
+                    color: 'var(--color-muted)',
+                    letterSpacing: '0.04em',
+                  }}
+                >
+                  任务 · TASKS
+                </span>
+                <button
+                  type="button"
+                  className="tf-icon-btn"
+                  style={{ width: 24, height: 24 }}
+                  onClick={() => setShowNewTask((v) => !v)}
+                  aria-label="新建任务"
+                  title="新建任务"
+                >
+                  {showNewTask ? <X size={14} /> : <Plus size={14} />}
+                </button>
+              </div>
+
+              {showNewTask && (
+                <form
+                  onSubmit={handleSubmitTask}
+                  style={{
+                    padding: 10,
+                    marginBottom: 8,
+                    borderRadius: 'var(--radius-tight)',
+                    border: '1px solid var(--color-border)',
+                    background: 'var(--color-canvas)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <input
+                    className="tf-input"
+                    placeholder="任务名称（如：数据架构探索）"
+                    value={taskTitle}
+                    onChange={(e) => setTaskTitle(e.target.value)}
+                    autoFocus
+                    required
+                  />
+                  <input
+                    className="tf-input"
+                    style={{ fontSize: 'var(--text-caption)' }}
+                    placeholder="简短描述（可选）"
+                    value={taskDesc}
+                    onChange={(e) => setTaskDesc(e.target.value)}
+                  />
+                  <div
+                    style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}
+                  >
+                    <button
+                      type="button"
+                      className="tf-btn tf-btn-sm tf-btn-ghost"
+                      onClick={() => setShowNewTask(false)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      className="tf-btn tf-btn-sm tf-btn-primary"
+                      disabled={!taskTitle.trim() || creatingTask}
+                    >
+                      {creatingTask ? '添加…' : '添加'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                {sortedTasks.length === 0 ? (
+                  <div
+                    style={{
+                      padding: '8px 6px',
+                      fontSize: 'var(--text-caption)',
+                      color: 'var(--color-muted)',
+                    }}
+                  >
+                    暂无任务，点右上角 + 创建
+                  </div>
+                ) : (
+                  sortedTasks.map((t) => {
+                    const taskPoints = points.filter((p) => p.taskId === t.id);
+                    const doneCount = taskPoints.filter(
+                      (p) => p.status === 'done',
+                    ).length;
+                    const focused = focusedTaskId === t.id;
+                    return (
+                      <div
+                        key={t.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          padding: '5px 8px',
+                          borderRadius: 'var(--radius-tight)',
+                          background: focused
+                            ? 'var(--color-surface-soft)'
+                            : 'transparent',
+                          border: focused
+                            ? '1px solid var(--color-border)'
+                            : '1px solid transparent',
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onFocusTask(focused ? null : t.id)}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            border: 'none',
+                            background: 'transparent',
+                            padding: 0,
+                            textAlign: 'left',
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <span
+                            className="tf-clamp-1"
+                            style={{
+                              color: focused
+                                ? 'var(--color-ink)'
+                                : 'var(--color-body)',
+                              fontWeight: focused ? 500 : 400,
+                            }}
+                          >
+                            {t.title}
+                          </span>
+                          <span
+                            className="tf-mono tf-tabular"
+                            style={{
+                              fontSize: 'var(--text-caption)',
+                              color: 'var(--color-muted)',
+                              flexShrink: 0,
+                            }}
+                          >
+                            {doneCount}/{taskPoints.length}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="tf-icon-btn"
+                          style={{ width: 22, height: 22 }}
+                          onClick={() => onOpenCreatePoint(t.id)}
+                          aria-label={`在 ${t.title} 下新建探索点`}
+                          title="在此任务下新建探索点"
+                        >
+                          <Plus size={13} />
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+          )}
+        </div>
+
+        {/* Bottom Action Footer */}
+        <div
+          style={{
+            padding: '12px 14px',
+            borderTop: '1px solid var(--color-border)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <button
+            type="button"
+            className="tf-btn"
+            style={{ width: '100%', justifyContent: 'center' }}
+            disabled={!selectedGoalId}
+            onClick={() => {
+              onOpenImportSession();
+              onCloseMobile();
+            }}
+          >
+            <Download size={14} />
+            <span>导入原生 Session</span>
+          </button>
+          {health?.dataDir && (
+            <div
+              className="tf-mono tf-clamp-1"
+              title={health.dataDir}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: 'var(--text-caption)',
+                color: 'var(--color-muted)',
+              }}
+            >
+              <FolderOpen size={12} style={{ flexShrink: 0 }} />
+              <span className="tf-clamp-1">{health.dataDir}</span>
+            </div>
+          )}
+        </div>
+      </aside>
+    </>
+  );
+}
+
+function HarnessHealthPill({
+  label,
+  status,
+}: {
+  label: string;
+  status: HealthResponse['harnesses'][number] | undefined;
+}) {
+  const titleText = !status
+    ? `${label}：状态未知`
+    : status.available
+      ? `${label} 可用${status.version ? ` (${status.version})` : ''}${status.defaultModel ? ` · 默认 ${status.defaultModel}` : ''}`
+      : `${label} 不可用${status.detail ? `：${status.detail}` : ''}`;
+
+  return (
+    <div
+      title={titleText}
+      style={{
+        flex: 1,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 6,
+        padding: '4px 8px',
+        borderRadius: 'var(--radius-tight)',
+        border: '1px solid var(--color-border)',
+        background: 'var(--color-canvas)',
+        fontSize: 'var(--text-caption)',
+      }}
+    >
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <span
+          className="tf-dot"
+          style={
+            !status
+              ? {
+                  background: 'transparent',
+                  border: '1.5px solid var(--color-faint)',
+                }
+              : status.available
+                ? { background: 'var(--color-done)' }
+                : {
+                    background: 'transparent',
+                    border: '1.5px solid var(--color-danger)',
+                  }
+          }
+        />
+        <span className="tf-mono" style={{ fontWeight: 500 }}>
+          {label}
+        </span>
+      </span>
+      <span style={{ color: 'var(--color-muted)' }}>
+        {!status ? '—' : status.available ? '就绪' : '离线'}
+      </span>
+    </div>
+  );
+}

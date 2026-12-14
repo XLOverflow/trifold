@@ -1,0 +1,285 @@
+// Trifold canonical shared contract — Occam's Razor V0.2:
+// Four primitives (Goal, Task, Point, Edge), one edge relation, one unified Point brief + human lock.
+
+export type HarnessKind = 'codex' | 'agy';
+
+export type PointStatus =
+  | 'pending'
+  | 'running'
+  | 'needs_human'
+  | 'done'
+  | 'stale'
+  | 'failed';
+
+export type RunStatus = 'running' | 'done' | 'failed' | 'stopped' | 'interrupted';
+
+export interface Goal {
+  id: string;
+  title: string;
+  description: string;
+  cwd: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Task {
+  id: string;
+  goalId: string;
+  title: string;
+  description: string;
+  position: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PointQuestion {
+  question: string;
+  options: string[];
+  askedAt: string;
+  answeredAt?: string;
+  answer?: string;
+}
+
+export interface PointConclusion {
+  summary: string;
+  artifacts: string[];
+  highlights: string[];
+  updatedAt: string;
+  source: 'agent_commit' | 'stream_extract' | 'human_edit' | 'native_import';
+}
+
+export interface Point {
+  id: string;
+  goalId: string;
+  taskId: string;
+  title: string;
+  prompt: string;
+  lockedByHuman: boolean;
+  harness: HarnessKind;
+  model: string | null;
+  status: PointStatus;
+  conclusion: PointConclusion | null;
+  pendingQuestion: PointQuestion | null;
+  staleReason: string | null;
+  version: number;
+  activeRunId: string | null;
+  lastRunId: string | null;
+  nativeSessionId: string | null;
+  nativeSessionPath: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// Single directed relation: fromPointId -> toPointId ("toPoint builds on fromPoint")
+export interface Edge {
+  id: string;
+  goalId: string;
+  fromPointId: string;
+  toPointId: string;
+  createdAt: string;
+}
+
+export interface RunUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  durationMs?: number;
+}
+
+export interface Run {
+  id: string;
+  pointId: string;
+  goalId: string;
+  harness: HarnessKind;
+  model: string;
+  mode: 'fresh' | 'resume';
+  status: RunStatus;
+  pid: number | null;
+  nativeSessionId: string | null;
+  nativeSessionPath: string | null;
+  eventsPath: string;
+  compiledPrompt: string;
+  error: string | null;
+  usage: RunUsage | null;
+  startedAt: string;
+  endedAt: string | null;
+}
+
+export type SessionEventKind =
+  | 'system'
+  | 'user'
+  | 'thinking'
+  | 'message'
+  | 'tool_call'
+  | 'tool_result'
+  | 'cross_read'
+  | 'graph_op'
+  | 'error'
+  | 'usage';
+
+export interface SessionEvent {
+  index: number;
+  timestamp: string;
+  kind: SessionEventKind;
+  title: string;
+  text: string;
+  toolName?: string;
+  targetPointId?: string;
+  status?: 'running' | 'ok' | 'error';
+  raw?: unknown;
+}
+
+export interface CrossReadRecord {
+  id: string;
+  callerPointId: string;
+  targetPointId: string;
+  targetTitle?: string;
+  level: 'card' | 'index' | 'slice';
+  query?: string | null;
+  createdAt: string;
+}
+
+export interface SessionCard {
+  pointId: string;
+  title: string;
+  status: PointStatus;
+  harness: HarnessKind;
+  version: number;
+  lockedByHuman: boolean;
+  conclusion: PointConclusion | null;
+  pendingQuestion: PointQuestion | null;
+  staleReason: string | null;
+  nativeSessionId: string | null;
+  crossReads: CrossReadRecord[];
+}
+
+export interface SessionView {
+  level: 'card' | 'index' | 'slice';
+  pointId: string;
+  runId: string | null;
+  harness: HarnessKind;
+  nativeSessionId: string | null;
+  nativeSessionPath: string | null;
+  card: SessionCard;
+  totalEvents: number;
+  from: number;
+  limit: number;
+  events: SessionEvent[];
+}
+
+export interface HarnessStatus {
+  kind: HarnessKind;
+  available: boolean;
+  binaryPath: string | null;
+  version: string | null;
+  defaultModel: string;
+  models: string[];
+  detail?: string;
+}
+
+export interface NativeSessionSummary {
+  harness: HarnessKind;
+  sessionId: string;
+  title: string;
+  cwd?: string;
+  updatedAt: string;
+  path: string;
+  sizeBytes?: number;
+}
+
+export interface GoalGraphSnapshot {
+  goal: Goal;
+  tasks: Task[];
+  points: Point[];
+  edges: Edge[];
+  runsByPoint: Record<string, Run[]>;
+  crossReads: CrossReadRecord[];
+  liveRunIds: string[];
+}
+
+export type GraphPatchOp =
+  | { op: 'create_task'; tempId?: string; title: string; description?: string }
+  | {
+      op: 'create_point';
+      tempId?: string;
+      taskId: string;
+      title: string;
+      prompt: string;
+      harness?: HarnessKind;
+      model?: string;
+      dependsOn?: string[];
+    }
+  | {
+      op: 'update_point';
+      pointId: string;
+      title?: string;
+      prompt?: string;
+      harness?: HarnessKind;
+      model?: string;
+    }
+  | {
+      op: 'add_edge';
+      fromPointId: string;
+      toPointId: string;
+    };
+
+export interface PlanResult {
+  summary: string;
+  ops: GraphPatchOp[];
+  plannerHarness: HarnessKind;
+  applied: boolean;
+  staledPointIds: string[];
+  createdPointIds: string[];
+  snapshot?: GoalGraphSnapshot;
+}
+
+export type ContextDelivery = 'inherited_prefix' | 'inline_text' | 'card_and_read';
+
+export type SessionStrategy =
+  | 'fresh'
+  | 'fork_upstream'
+  | 'append_upstream'
+  | 'resume_self';
+
+export interface UpstreamContextItem {
+  pointId: string;
+  title: string;
+  taskId: string;
+  sameTask: boolean;
+  harness: HarnessKind;
+  status: PointStatus;
+  version: number;
+  hasNativeSession: boolean;
+  delivery: ContextDelivery;
+  reason: string;
+  summaryPreview: string;
+}
+
+export interface PointContextPlan {
+  pointId: string;
+  harness: HarnessKind;
+  requestedMode: 'auto' | 'fresh' | 'resume';
+  sessionStrategy: SessionStrategy;
+  inheritFromPointId: string | null;
+  inheritFromTitle: string | null;
+  inheritNativeSessionId: string | null;
+  kvCacheReuse: boolean;
+  strategySummary: string;
+  upstreams: UpstreamContextItem[];
+  compiledPrompt: string;
+  lastRunPrompt: string | null;
+}
+
+export interface TrifoldSseEvent {
+  type:
+    | 'graph.changed'
+    | 'run.started'
+    | 'run.event'
+    | 'run.completed'
+    | 'session.cross_read'
+    | 'heartbeat';
+  goalId?: string;
+  pointId?: string;
+  runId?: string;
+  timestamp: string;
+  payload?: unknown;
+}

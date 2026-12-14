@@ -1,0 +1,351 @@
+import { useEffect, useState } from 'react';
+import { Loader2, X } from 'lucide-react';
+import type {
+  HarnessKind,
+  HarnessStatus,
+  Point,
+  Task,
+} from '../../../shared/types.ts';
+import { getHarnessDisplayName } from '../lib/layout.ts';
+
+interface CreatePointModalProps {
+  open: boolean;
+  tasks: Task[];
+  points: Point[];
+  harnesses: HarnessStatus[];
+  defaultTaskId?: string | null;
+  onClose: () => void;
+  onCreate: (data: {
+    taskId?: string;
+    newTaskTitle?: string;
+    title: string;
+    prompt: string;
+    harness: HarnessKind;
+    model?: string | null;
+    dependsOn: string[];
+  }) => Promise<void>;
+}
+
+export function CreatePointModal({
+  open,
+  tasks,
+  points,
+  harnesses,
+  defaultTaskId,
+  onClose,
+  onCreate,
+}: CreatePointModalProps) {
+  const [taskId, setTaskId] = useState('');
+  const [newTaskTitle, setNewTaskTitle] = useState('默认任务');
+  const [title, setTitle] = useState('');
+  const [prompt, setPrompt] = useState('');
+  const [harness, setHarness] = useState<HarnessKind>('codex');
+  const [model, setModel] = useState<string>('');
+  const [dependsOn, setDependsOn] = useState<string[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    if (defaultTaskId && tasks.some((t) => t.id === defaultTaskId)) {
+      setTaskId(defaultTaskId);
+    } else if (tasks[0]) {
+      setTaskId(tasks[0].id);
+    } else {
+      setTaskId('');
+    }
+    setTitle('');
+    setPrompt('');
+    setModel('');
+    setDependsOn([]);
+  }, [open, defaultTaskId, tasks]);
+
+  if (!open) return null;
+
+  const harnessInfo = harnesses.find((h) => h.kind === harness);
+  const availableModels = harnessInfo?.models ?? [];
+
+  const toggleDep = (id: string) => {
+    setDependsOn((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim() || !prompt.trim() || submitting) return;
+    setSubmitting(true);
+    try {
+      await onCreate({
+        taskId: taskId || undefined,
+        newTaskTitle: !taskId ? newTaskTitle.trim() || '默认任务' : undefined,
+        title: title.trim(),
+        prompt: prompt.trim(),
+        harness,
+        model: model || null,
+        dependsOn,
+      });
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="tf-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="新建探索点"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <form className="tf-modal" onSubmit={handleSubmit}>
+        {/* Header */}
+        <div
+          style={{
+            padding: '14px 18px',
+            borderBottom: '1px solid var(--color-border)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
+            新建探索点
+          </h2>
+          <button
+            type="button"
+            className="tf-icon-btn"
+            onClick={onClose}
+            aria-label="关闭窗口"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        {/* Form Body */}
+        <div
+          style={{
+            flex: 1,
+            overflowY: 'auto',
+            padding: '16px 18px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 14,
+          }}
+        >
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              <label
+                htmlFor="cp-task"
+                style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)', fontWeight: 500 }}
+              >
+                所属任务
+              </label>
+              {tasks.length > 0 ? (
+                <select
+                  id="cp-task"
+                  className="tf-select"
+                  value={taskId}
+                  onChange={(e) => setTaskId(e.target.value)}
+                >
+                  {tasks.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.title}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  id="cp-task"
+                  className="tf-input"
+                  value={newTaskTitle}
+                  onChange={(e) => setNewTaskTitle(e.target.value)}
+                  placeholder="新建任务名称"
+                  required
+                />
+              )}
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              <label
+                htmlFor="cp-harness"
+                style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)', fontWeight: 500 }}
+              >
+                执行器与模型
+              </label>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <select
+                  id="cp-harness"
+                  className="tf-select"
+                  style={{ width: 112 }}
+                  value={harness}
+                  onChange={(e) => {
+                    setHarness(e.target.value as HarnessKind);
+                    setModel('');
+                  }}
+                >
+                  <option value="codex">{getHarnessDisplayName('codex')}</option>
+                  <option value="agy">{getHarnessDisplayName('agy')}</option>
+                </select>
+                <select
+                  className="tf-select tf-mono"
+                  style={{ flex: 1, fontSize: 'var(--text-caption)' }}
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  aria-label="模型"
+                >
+                  <option value="">
+                    默认
+                    {harnessInfo?.defaultModel
+                      ? ` (${harnessInfo.defaultModel})`
+                      : ''}
+                  </option>
+                  {availableModels.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <label
+              htmlFor="cp-title"
+              style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)', fontWeight: 500 }}
+            >
+              标题
+            </label>
+            <input
+              id="cp-title"
+              className="tf-input"
+              placeholder="简明描述该探索点的研究或执行目标"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              autoFocus
+              required
+            />
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <label
+              htmlFor="cp-prompt"
+              style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)', fontWeight: 500 }}
+            >
+              意图与要求
+            </label>
+            <textarea
+              id="cp-prompt"
+              className="tf-textarea"
+              rows={4}
+              placeholder="说明需要验证的问题、约束边界与期望产出…"
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              required
+            />
+          </div>
+
+          {/* Upstream Dependencies */}
+          {points.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <span
+                style={{
+                  fontSize: 'var(--text-caption)',
+                  color: 'var(--color-body)',
+                  fontWeight: 500,
+                }}
+              >
+                前置节点（可选）
+              </span>
+              <div
+                style={{
+                  maxHeight: 148,
+                  overflowY: 'auto',
+                  border: '1px solid var(--color-border)',
+                  borderRadius: 'var(--radius-tight)',
+                  padding: 6,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 2,
+                }}
+              >
+                {points.map((p) => {
+                  const checked = dependsOn.includes(p.id);
+                  const taskName =
+                    tasks.find((t) => t.id === p.taskId)?.title ?? '';
+                  return (
+                    <label
+                      key={p.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '5px 8px',
+                        borderRadius: 4,
+                        cursor: 'pointer',
+                        background: checked
+                          ? 'var(--color-surface-soft)'
+                          : 'transparent',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleDep(p.id)}
+                      />
+                      <span className="tf-clamp-1" style={{ flex: 1 }}>
+                        {p.title}
+                      </span>
+                      {taskName && (
+                        <span
+                          style={{
+                            fontSize: 'var(--text-caption)',
+                            color: 'var(--color-muted)',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {taskName}
+                        </span>
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div
+          style={{
+            padding: '12px 18px',
+            borderTop: '1px solid var(--color-border)',
+            display: 'flex',
+            justifyContent: 'flex-end',
+            gap: 8,
+          }}
+        >
+          <button
+            type="button"
+            className="tf-btn tf-btn-ghost"
+            onClick={onClose}
+            disabled={submitting}
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            className="tf-btn tf-btn-primary"
+            disabled={!title.trim() || !prompt.trim() || submitting}
+          >
+            {submitting ? <Loader2 size={14} className="animate-spin" /> : null}
+            <span>创建探索点</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

@@ -1,0 +1,441 @@
+import { randomBytes } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
+import type {
+  CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, StoreLike,
+  UpdateGoalInput, UpdatePointInput, UpdateRunInput,
+} from '../../../shared/interfaces.ts';
+import type { CrossReadRecord, Edge, Goal, GoalGraphSnapshot, Point, Run, Task } from '../../../shared/types.ts';
+import { EdgeConflictError, wouldCreateCycle } from './graph.ts';
+
+type RuntimePatch = Pick<UpdatePointInput,
+  'status' | 'conclusion' | 'pendingQuestion' | 'staleReason' | 'bumpVersion'
+> & Partial<Pick<Point, 'activeRunId' | 'lastRunId' | 'nativeSessionId' | 'nativeSessionPath'>>;
+
+const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
+const now = () => new Date().toISOString();
+const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage']);
+
+function hydrate<T>(row: Record<string, SQLOutputValue>): T {
+  const { locked_by_human, pins_json, constraints_json, ...data }: Record<string, unknown> = row;
+  if (locked_by_human !== undefined) data.lockedByHuman = Boolean(locked_by_human);
+  for (const key of jsonColumns) {
+    if (typeof row[key] === 'string') data[key] = JSON.parse(row[key]);
+  }
+  return data as T;
+}
+
+const edgeFields = 'id, goal_id AS goalId, from_point_id AS fromPointId, to_point_id AS toPointId, created_at AS createdAt';
+
+const crossReadQuery = `
+  SELECT cr.*, target.title AS targetTitle FROM cross_reads cr
+  JOIN points target ON target.id = cr.targetPointId
+`;
+
+export class TrifoldStore implements StoreLike {
+  readonly dataDir: string;
+  readonly runsDir: string;
+  private readonly db: DatabaseSync;
+
+  constructor(dataDir = process.env.TRIFOLD_DATA_DIR || join(homedir(), '.trifold')) {
+    this.dataDir = dataDir;
+    this.runsDir = join(dataDir, 'runs');
+    mkdirSync(this.runsDir, { recursive: true });
+    this.db = new DatabaseSync(join(dataDir, 'trifold.sqlite'), { timeout: 5000 });
+    try {
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
+      this.transaction(() => this.initializeSchema());
+    } catch (error) {
+      this.close();
+      throw error;
+    }
+  }
+
+  private initializeSchema(): void {
+    // The shipped store uses camelCase. Normalize the alternate V0.1 layout before creating indexes.
+    const timestamps = ['created_at', 'updated_at'];
+    const native = ['native_session_id', 'native_session_path'];
+    this.renameLegacyColumns('goals', timestamps);
+    this.renameLegacyColumns('tasks', ['goal_id', ...timestamps]);
+    this.renameLegacyColumns('points', [
+      'goal_id', 'task_id', 'conclusion_json', 'pending_question_json', 'stale_reason',
+      'active_run_id', 'last_run_id', ...native, ...timestamps,
+    ]);
+    this.renameLegacyColumns('runs', [
+      'point_id', 'goal_id', 'events_path', 'compiled_prompt', 'usage_json', 'started_at', 'ended_at', ...native,
+    ]);
+    this.renameLegacyColumns('cross_reads', ['caller_point_id', 'target_point_id', 'created_at']);
+    const oldEdges = this.columns('edges');
+    const rebuildEdges = oldEdges.has('kind') || oldEdges.has('note') || oldEdges.has('goalId');
+    if (rebuildEdges) this.db.exec('ALTER TABLE edges RENAME TO edges_v01');
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS goals (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
+        cwd TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY, goalId TEXT NOT NULL REFERENCES goals ON DELETE CASCADE,
+        title TEXT NOT NULL, description TEXT NOT NULL, position INTEGER NOT NULL,
+        createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, UNIQUE(goalId, id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS points (
+        id TEXT PRIMARY KEY, goalId TEXT NOT NULL, taskId TEXT NOT NULL,
+        title TEXT NOT NULL, prompt TEXT NOT NULL, harness TEXT NOT NULL CHECK(harness IN ('codex','agy')),
+        model TEXT, status TEXT NOT NULL DEFAULT 'pending'
+          CHECK(status IN ('pending','running','needs_human','done','stale','failed')),
+        locked_by_human INTEGER NOT NULL DEFAULT 0, conclusion TEXT, pendingQuestion TEXT, staleReason TEXT,
+        version INTEGER NOT NULL DEFAULT 1, activeRunId TEXT, lastRunId TEXT,
+        nativeSessionId TEXT, nativeSessionPath TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
+        UNIQUE(goalId, id), FOREIGN KEY(goalId, taskId) REFERENCES tasks(goalId, id) ON DELETE CASCADE
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS edges (
+        id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, from_point_id TEXT NOT NULL, to_point_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY(goal_id, from_point_id) REFERENCES points(goalId, id) ON DELETE CASCADE,
+        FOREIGN KEY(goal_id, to_point_id) REFERENCES points(goalId, id) ON DELETE CASCADE
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY, pointId TEXT NOT NULL, goalId TEXT NOT NULL,
+        harness TEXT NOT NULL CHECK(harness IN ('codex','agy')), model TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK(mode IN ('fresh','resume')),
+        status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running','done','failed','stopped','interrupted')),
+        pid INTEGER, nativeSessionId TEXT, nativeSessionPath TEXT, eventsPath TEXT NOT NULL,
+        compiledPrompt TEXT NOT NULL, error TEXT, usage TEXT, startedAt TEXT NOT NULL, endedAt TEXT,
+        FOREIGN KEY(goalId, pointId) REFERENCES points(goalId, id) ON DELETE CASCADE
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS runs_by_point ON runs(pointId, startedAt);
+      CREATE INDEX IF NOT EXISTS runs_by_goal ON runs(goalId, startedAt);
+      CREATE TABLE IF NOT EXISTS cross_reads (
+        id TEXT PRIMARY KEY, callerPointId TEXT NOT NULL REFERENCES points ON DELETE CASCADE,
+        targetPointId TEXT NOT NULL REFERENCES points ON DELETE CASCADE,
+        level TEXT NOT NULL CHECK(level IN ('card','index','slice')), query TEXT, createdAt TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS reads_by_caller ON cross_reads(callerPointId);
+    `);
+
+    if (!this.columns('points').has('locked_by_human')) {
+      this.db.exec('ALTER TABLE points ADD COLUMN locked_by_human INTEGER NOT NULL DEFAULT 0');
+    }
+    this.foldBrief('goals', 'constraints', 'description', '核心原则');
+    this.foldBrief('points', 'pins', 'prompt', '要求');
+
+    // Rebuild only edges: the old NOT NULL kind and four-column UNIQUE prevent V0.2 inserts.
+    if (rebuildEdges) {
+      const fields = oldEdges.has('goalId')
+        ? 'id, goalId, fromPointId, toPointId, createdAt'
+        : 'id, goal_id, from_point_id, to_point_id, created_at';
+      this.db.exec(`
+        INSERT INTO edges SELECT ${fields} FROM edges_v01 ORDER BY rowid;
+        DROP TABLE edges_v01;
+      `);
+    }
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_edges_unique_pair'").get()) {
+      this.db.exec(`
+        DELETE FROM edges WHERE rowid NOT IN (
+          SELECT min(rowid) FROM edges GROUP BY goal_id, from_point_id, to_point_id
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_unique_pair ON edges(goal_id, from_point_id, to_point_id);
+      `);
+    }
+  }
+
+  private columns(table: string) {
+    const info = this.db.prepare(`PRAGMA table_info(${table})`).all();
+    return new Map(info.map(col => [String(col.name), col]));
+  }
+
+  private renameLegacyColumns(table: string, names: string[]) {
+    const columns = this.columns(table);
+    for (const name of names) {
+      if (!columns.has(name)) continue;
+      const field = name.replace(/_json$/, '').replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+      this.db.exec(`ALTER TABLE ${table} RENAME COLUMN ${name} TO ${field}`);
+    }
+    if (table === 'points' && columns.has('goal_id')) {
+      // Composite edge foreign keys require this exact parent key, even when id is unique.
+      this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_points_goal_id ON points(goalId, id)');
+    }
+  }
+
+  private foldBrief(table: 'goals' | 'points', legacy: string, field: string, heading: string) {
+    const columns = this.columns(table);
+    for (const column of [legacy, legacy + '_json']) {
+      const info = columns.get(column);
+      if (!info) continue;
+      const rows = this.db.prepare(`
+        SELECT id, ${field} AS brief, ${column} AS items FROM ${table} WHERE ${column} <> '[]'
+      `).all();
+      const lock = table === 'points' ? ', locked_by_human = 1' : '';
+      const update = this.db.prepare(`UPDATE ${table} SET ${field} = ?, ${column} = '[]'${lock} WHERE id = ?`);
+      for (const row of rows) {
+        const items: unknown = JSON.parse(String(row.items));
+        if (!Array.isArray(items) || !items.every(item => typeof item === 'string')) {
+          throw new Error(`Invalid ${table}.${column} for ${row.id}`);
+        }
+        if (!items.length) continue;
+        const brief = String(row.brief ?? '');
+        const section = `${heading}：\n- ${items.join('\n- ')}`;
+        const folded = ('\n' + brief + '\n').includes('\n' + section + '\n');
+        update.run(folded ? brief : [brief, section].filter(Boolean).join('\n\n'), row.id);
+      }
+      // Bare V0.1 fields are NOT NULL without defaults. Retain only the cleared JSON
+      // columns in the alternate layout, with a default for future inserts.
+      if (column === legacy || (info.notnull && info.dflt_value === null)) {
+        this.db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+        if (column !== legacy) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT NOT NULL DEFAULT '[]'`);
+      }
+    }
+  }
+
+  close(): void {
+    if (this.db.isOpen) this.db.close();
+  }
+
+  transaction<T>(work: () => T, mode: 'read' | 'write' = 'write'): T {
+    if (this.db.isTransaction) return work();
+    this.db.exec(mode === 'read' ? 'BEGIN' : 'BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private one<T>(sql: string, ...values: SQLInputValue[]): T | null {
+    const row = this.db.prepare(sql).get(...values);
+    return row ? hydrate<T>(row) : null;
+  }
+
+  private all<T>(sql: string, ...values: SQLInputValue[]): T[] {
+    return this.db.prepare(sql).all(...values).map(hydrate<T>);
+  }
+
+  // Only internal column lists enter SQL. Omitted fields and explicit nulls have different meanings.
+  private update<T extends Goal | Task | Point | Run>(
+    table: 'goals' | 'tasks' | 'points' | 'runs',
+    key: string,
+    input: Partial<T>,
+    columns: (keyof T & string)[],
+    bumpVersion = false,
+  ): T | null {
+    const fields: string[] = [];
+    const values: SQLInputValue[] = [];
+    for (const name of columns) {
+      const value = input[name];
+      if (value === undefined) continue;
+      if (name === 'lockedByHuman') {
+        fields.push('locked_by_human = ?');
+        values.push(Number(value));
+        continue;
+      }
+      fields.push(name + ' = ?');
+      values.push(value !== null && jsonColumns.has(name) ? JSON.stringify(value) : value as SQLInputValue);
+    }
+    if (table !== 'runs') {
+      fields.push('updatedAt = ?');
+      values.push(now());
+    }
+    if (bumpVersion) fields.push('version = version + 1');
+    if (!fields.length) return this.one<T>(`SELECT * FROM ${table} WHERE id = ?`, key);
+    return this.one<T>(`UPDATE ${table} SET ${fields.join(', ')} WHERE id = ? RETURNING *`, ...values, key);
+  }
+
+  reconcileOrphanedRuns(): string[] {
+    return this.transaction(() => {
+      const timestamp = now();
+      const orphaned = this.all<Pick<Run, 'id' | 'pointId'>>(`
+        UPDATE runs SET status = 'interrupted', endedAt = ?,
+          error = 'Process terminated before completion (recovered on startup)'
+        WHERE status = 'running' RETURNING id, pointId`, timestamp);
+      const reset = this.db.prepare(`
+        UPDATE points SET activeRunId = NULL, updatedAt = ?,
+          status = CASE WHEN status = 'running' THEN 'failed' ELSE status END
+        WHERE id = ?`);
+      for (const run of orphaned) reset.run(timestamp, run.pointId);
+      return orphaned.map(run => run.id);
+    });
+  }
+
+  listGoals(): Goal[] {
+    return this.all('SELECT * FROM goals ORDER BY updatedAt DESC, rowid DESC');
+  }
+
+  getGoal(key: string): Goal | null {
+    return this.one('SELECT * FROM goals WHERE id = ?', key);
+  }
+
+  createGoal(input: CreateGoalInput): Goal {
+    const timestamp = now();
+    return this.one<Goal>(`
+      INSERT INTO goals (id, title, description, cwd, createdAt, updatedAt)
+      VALUES (?, ?, ?, ?, ?, ?) RETURNING *`, id('g'), input.title, input.description ?? '',
+      input.cwd ?? process.cwd(), timestamp, timestamp)!;
+  }
+
+  updateGoal(key: string, input: UpdateGoalInput): Goal | null {
+    return this.update<Goal>('goals', key, input, ['title', 'description', 'cwd']);
+  }
+
+  deleteGoal(key: string): boolean {
+    return this.db.prepare('DELETE FROM goals WHERE id = ?').run(key).changes > 0;
+  }
+
+  listTasks(goalId: string): Task[] {
+    return this.all('SELECT * FROM tasks WHERE goalId = ? ORDER BY position, rowid', goalId);
+  }
+
+  getTask(key: string): Task | null {
+    return this.one('SELECT * FROM tasks WHERE id = ?', key);
+  }
+
+  createTask(input: CreateTaskInput): Task {
+    const timestamp = now();
+    return this.one<Task>(`
+      INSERT INTO tasks (id, goalId, title, description, position, createdAt, updatedAt)
+      VALUES (?, ?, ?, ?, (SELECT coalesce(max(position) + 1, 0) FROM tasks WHERE goalId = ?), ?, ?)
+      RETURNING *`, id('t'), input.goalId, input.title, input.description ?? '', input.goalId, timestamp, timestamp)!;
+  }
+
+  updateTask(key: string, input: Parameters<StoreLike['updateTask']>[1]): Task | null {
+    return this.update<Task>('tasks', key, input, ['title', 'description']);
+  }
+
+  deleteTask(key: string): boolean {
+    return this.db.prepare('DELETE FROM tasks WHERE id = ?').run(key).changes > 0;
+  }
+
+  listPoints(goalId: string): Point[] {
+    return this.all('SELECT * FROM points WHERE goalId = ? ORDER BY rowid', goalId);
+  }
+
+  getPoint(key: string): Point | null {
+    return this.one('SELECT * FROM points WHERE id = ?', key);
+  }
+
+  createPoint(input: CreatePointInput): { point: Point; edges: Edge[] } {
+    return this.transaction(() => {
+      const timestamp = now();
+      const point = this.one<Point>(`
+        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, locked_by_human, createdAt, updatedAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
+        input.title, input.prompt, input.harness ?? 'codex', input.model ?? null,
+        Number(input.lockedByHuman ?? false), timestamp, timestamp)!;
+      const edges = [...new Set(input.dependsOn)].map(fromPointId => this.createEdge({
+        goalId: point.goalId, fromPointId, toPointId: point.id,
+      }));
+      return { point, edges };
+    });
+  }
+
+  updatePoint(key: string, input: UpdatePointInput): Point | null {
+    return this.update<Point>('points', key, input, [
+      'title', 'prompt', 'harness', 'model', 'lockedByHuman', 'taskId',
+      'status', 'conclusion', 'pendingQuestion', 'staleReason',
+    ], input.bumpVersion);
+  }
+
+  updatePointRuntime(key: string, patch: RuntimePatch): Point | null {
+    return this.update<Point>('points', key, patch, [
+      'activeRunId', 'lastRunId', 'nativeSessionId', 'nativeSessionPath',
+      'status', 'conclusion', 'pendingQuestion', 'staleReason',
+    ], patch.bumpVersion);
+  }
+
+  deletePoint(key: string): boolean {
+    return this.db.prepare('DELETE FROM points WHERE id = ?').run(key).changes > 0;
+  }
+
+  listEdges(goalId: string): Edge[] {
+    return this.all(`SELECT ${edgeFields} FROM edges WHERE goal_id = ? ORDER BY rowid`, goalId);
+  }
+
+  createEdge(input: Parameters<StoreLike['createEdge']>[0]): Edge {
+    const { goalId, fromPointId, toPointId } = input;
+    return this.transaction(() => {
+      if (wouldCreateCycle(this.listEdges(goalId), fromPointId, toPointId)) {
+        throw new EdgeConflictError('Dependency would create a cycle');
+      }
+      const edge = this.one<Edge>(`
+        INSERT INTO edges (id, goal_id, from_point_id, to_point_id, created_at)
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT(goal_id, from_point_id, to_point_id) DO NOTHING
+        RETURNING ${edgeFields}`, id('e'), goalId, fromPointId, toPointId, now());
+      if (!edge) throw new EdgeConflictError('Duplicate edge');
+      return edge;
+    });
+  }
+
+  deleteEdge(key: string): boolean {
+    return this.db.prepare('DELETE FROM edges WHERE id = ?').run(key).changes > 0;
+  }
+
+  listRunsForPoint(pointId: string): Run[] {
+    return this.all('SELECT * FROM runs WHERE pointId = ? ORDER BY startedAt DESC, rowid DESC', pointId);
+  }
+
+  listRunsForGoal(goalId: string): Run[] {
+    return this.all('SELECT * FROM runs WHERE goalId = ? ORDER BY startedAt DESC, rowid DESC', goalId);
+  }
+
+  getRun(key: string): Run | null {
+    return this.one('SELECT * FROM runs WHERE id = ?', key);
+  }
+
+  createRun(input: CreateRunInput): Run {
+    return this.one<Run>(`
+      INSERT INTO runs (id, pointId, goalId, harness, model, mode, eventsPath, compiledPrompt,
+                        nativeSessionId, nativeSessionPath, startedAt)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('r'), input.pointId, input.goalId,
+      input.harness, input.model, input.mode, input.eventsPath, input.compiledPrompt,
+      input.nativeSessionId ?? null, input.nativeSessionPath ?? null, now())!;
+  }
+
+  updateRun(key: string, input: UpdateRunInput): Run | null {
+    return this.update<Run>('runs', key, input, [
+      'status', 'pid', 'nativeSessionId', 'nativeSessionPath', 'error', 'usage', 'endedAt',
+    ]);
+  }
+
+  recordCrossRead(input: Parameters<StoreLike['recordCrossRead']>[0]): CrossReadRecord {
+    return this.one<CrossReadRecord>(`
+      INSERT INTO cross_reads (id, callerPointId, targetPointId, level, query, createdAt)
+      VALUES (?, ?, ?, ?, ?, ?) RETURNING *`, id('cr'), input.callerPointId, input.targetPointId,
+      input.level, input.query ?? null, now())!;
+  }
+
+  listCrossReadsForGoal(goalId: string): CrossReadRecord[] {
+    return this.all(crossReadQuery + `
+      JOIN points caller ON caller.id = cr.callerPointId WHERE caller.goalId = ?
+      ORDER BY cr.rowid DESC`, goalId);
+  }
+
+  listCrossReadsForPoint(pointId: string): CrossReadRecord[] {
+    return this.all(crossReadQuery + ' WHERE cr.callerPointId = ? ORDER BY cr.rowid DESC', pointId);
+  }
+
+  getGoalGraphSnapshot(goalId: string, liveRunIds: string[]): GoalGraphSnapshot | null {
+    return this.transaction(() => {
+      const goal = this.getGoal(goalId);
+      if (!goal) return null;
+      const points = this.listPoints(goalId);
+      const runsByPoint: Record<string, Run[]> = {};
+      for (const point of points) runsByPoint[point.id] = [];
+      const live = new Set(liveRunIds);
+      const active: string[] = [];
+      for (const run of this.listRunsForGoal(goalId)) {
+        runsByPoint[run.pointId].push(run);
+        if (live.has(run.id)) active.push(run.id);
+      }
+      return {
+        goal, tasks: this.listTasks(goalId), points, edges: this.listEdges(goalId),
+        runsByPoint, crossReads: this.listCrossReadsForGoal(goalId), liveRunIds: active,
+      };
+    }, 'read');
+  }
+}

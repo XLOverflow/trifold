@@ -1,0 +1,436 @@
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  Loader2,
+  Play,
+  Plus,
+  RefreshCw,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import type {
+  GraphPatchOp,
+  HarnessKind,
+  PlanResult,
+  Point,
+} from '../../../shared/types.ts';
+import { getHarnessShortName } from '../lib/layout.ts';
+
+interface CommandBarProps {
+  disabled: boolean;
+  defaultHarness: HarnessKind;
+  readyCount: number;
+  staleCount: number;
+  pointsById: Map<string, Point>;
+  previewPlan: PlanResult | null;
+  planning: boolean;
+  applyingPreview: boolean;
+  runningReady: boolean;
+  onPlan: (instruction: string, harness: HarnessKind, apply: boolean) => Promise<void>;
+  onApplyPreview: (plan: PlanResult) => Promise<void>;
+  onDismissPreview: () => void;
+  onOpenCreatePoint: () => void;
+  onRunReady: (includeStale: boolean) => Promise<void>;
+}
+
+export function CommandBar({
+  disabled,
+  defaultHarness,
+  readyCount,
+  staleCount,
+  pointsById,
+  previewPlan,
+  planning,
+  applyingPreview,
+  runningReady,
+  onPlan,
+  onApplyPreview,
+  onDismissPreview,
+  onOpenCreatePoint,
+  onRunReady,
+}: CommandBarProps) {
+  const [instruction, setInstruction] = useState('');
+  const [harness, setHarness] = useState<HarnessKind>(defaultHarness);
+  const [harnessTouched, setHarnessTouched] = useState(false);
+
+  useEffect(() => {
+    if (!harnessTouched) {
+      setHarness(defaultHarness);
+    }
+  }, [defaultHarness, harnessTouched]);
+
+  const canSubmit = !disabled && !planning && instruction.trim().length > 0;
+
+  const handlePlan = async (apply: boolean) => {
+    const text = instruction.trim();
+    if (!text || disabled || planning) return;
+    await onPlan(text, harness, apply);
+    if (apply) {
+      setInstruction('');
+    }
+  };
+
+  return (
+    <div className="tf-commandbar-wrap">
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          gap: 8,
+        }}
+      >
+        {/* Natural Language Steering Bar */}
+        <form
+          className="tf-command-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handlePlan(false);
+          }}
+        >
+          <div className="tf-command-input-wrap">
+            <Sparkles
+              size={14}
+              aria-hidden="true"
+              style={{
+                position: 'absolute',
+                left: 10,
+                top: '50%',
+                transform: 'translateY(-50%)',
+                color: 'var(--color-muted)',
+                pointerEvents: 'none',
+              }}
+            />
+            <input
+              className="tf-input"
+              style={{ paddingLeft: 32 }}
+              disabled={disabled || planning}
+              value={instruction}
+              onChange={(e) => setInstruction(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  void handlePlan(true);
+                }
+              }}
+              placeholder="一句话调整图谱：拆解新点、修改要求、调整前置关系…"
+              aria-label="自然语言图谱调度指令"
+            />
+          </div>
+
+          <select
+            className="tf-select tf-mono"
+            style={{ width: 92, flexShrink: 0, fontSize: 'var(--text-caption)' }}
+            value={harness}
+            onChange={(e) => {
+              setHarness(e.target.value as HarnessKind);
+              setHarnessTouched(true);
+            }}
+            disabled={disabled || planning}
+            aria-label="规划执行器"
+          >
+            <option value="codex">Codex</option>
+            <option value="agy">AGY</option>
+          </select>
+
+          <button
+            type="submit"
+            className="tf-btn"
+            disabled={!canSubmit}
+            title="生成结构化改动预览，不立即写入"
+          >
+            {planning ? <Loader2 size={14} className="animate-spin" /> : null}
+            <span>生成改动预览</span>
+          </button>
+
+          <button
+            type="button"
+            className="tf-btn tf-btn-primary"
+            disabled={!canSubmit}
+            onClick={() => void handlePlan(true)}
+            title="直接生成并应用到当前图谱 (⌘/Ctrl + Enter)"
+          >
+            <span>直接应用</span>
+          </button>
+        </form>
+
+        {/* Primary Graph Actions */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            flexWrap: 'wrap',
+          }}
+        >
+          <button
+            type="button"
+            className="tf-btn"
+            disabled={disabled}
+            onClick={onOpenCreatePoint}
+          >
+            <Plus size={14} />
+            <span>新建点</span>
+          </button>
+
+          <button
+            type="button"
+            className="tf-btn"
+            disabled={disabled || runningReady || readyCount === 0}
+            onClick={() => void onRunReady(false)}
+            title={
+              readyCount === 0
+                ? '当前没有前置依赖已完成的就绪点'
+                : `并发启动 ${readyCount} 个就绪探索点`
+            }
+          >
+            {runningReady ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : (
+              <Play size={13} />
+            )}
+            <span>
+              推进就绪点
+              {readyCount > 0 ? ` (${readyCount})` : ''}
+            </span>
+          </button>
+
+          {staleCount > 0 && (
+            <button
+              type="button"
+              className="tf-btn tf-btn-stale"
+              disabled={disabled || runningReady}
+              onClick={() => void onRunReady(true)}
+              title="包含已过期节点，重算受影响的下游"
+            >
+              <RefreshCw size={13} />
+              <span className="tf-tabular">重算过期点 ({staleCount})</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Plan Preview Drawer — Appears ONLY when a preview plan exists */}
+      {previewPlan && (
+        <div
+          role="region"
+          aria-label="图谱改动预览"
+          style={{
+            marginTop: 10,
+            padding: '12px 14px',
+            borderRadius: 'var(--radius-card)',
+            border: '1px solid var(--color-border-strong)',
+            background: 'var(--color-canvas)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              justifyContent: 'space-between',
+              gap: 12,
+            }}
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontWeight: 600 }}>图谱改动预览</span>
+                <span className="tf-badge tf-mono">
+                  {getHarnessShortName(previewPlan.plannerHarness)}
+                </span>
+                <span
+                  className="tf-mono tf-tabular"
+                  style={{
+                    fontSize: 'var(--text-caption)',
+                    color: 'var(--color-muted)',
+                  }}
+                >
+                  {previewPlan.ops.length} 项操作
+                </span>
+              </div>
+              {previewPlan.summary && (
+                <p
+                  style={{
+                    margin: 0,
+                    color: 'var(--color-body)',
+                    lineHeight: 'var(--leading-prose)',
+                  }}
+                >
+                  {previewPlan.summary}
+                </p>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="tf-btn tf-btn-sm tf-btn-ghost"
+                onClick={onDismissPreview}
+                disabled={applyingPreview}
+              >
+                <X size={14} />
+                <span>取消</span>
+              </button>
+              <button
+                type="button"
+                className="tf-btn tf-btn-sm tf-btn-primary"
+                disabled={applyingPreview || previewPlan.ops.length === 0}
+                onClick={async () => {
+                  await onApplyPreview(previewPlan);
+                  setInstruction('');
+                }}
+              >
+                {applyingPreview ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <Check size={13} />
+                )}
+                <span>应用改动</span>
+              </button>
+            </div>
+          </div>
+
+          {previewPlan.ops.length === 0 ? (
+            <div
+              style={{
+                fontSize: 'var(--text-caption)',
+                color: 'var(--color-muted)',
+              }}
+            >
+              该指令未产生需要修改图谱的操作。
+            </div>
+          ) : (
+            <ul
+              style={{
+                margin: 0,
+                padding: 0,
+                listStyle: 'none',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                maxHeight: 220,
+                overflowY: 'auto',
+              }}
+            >
+              {previewPlan.ops.map((op, idx) => (
+                <li
+                  key={idx}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'baseline',
+                    gap: 8,
+                    padding: '6px 10px',
+                    borderRadius: 'var(--radius-tight)',
+                    border: '1px solid var(--color-border)',
+                    background: 'var(--color-surface)',
+                    fontSize: 'var(--text-caption)',
+                  }}
+                >
+                  <PlanOpSummary op={op} pointsById={pointsById} />
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {previewPlan.staledPointIds.length > 0 && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: 'var(--text-caption)',
+                color: 'var(--color-stale)',
+              }}
+            >
+              <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+              <span>
+                应用后预计会将 {previewPlan.staledPointIds.length}{' '}
+                个下游探索点标记为已过期 (stale)。
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PlanOpSummary({
+  op,
+  pointsById,
+}: {
+  op: GraphPatchOp;
+  pointsById: Map<string, Point>;
+}) {
+  switch (op.op) {
+    case 'create_task':
+      return (
+        <>
+          <span className="tf-badge tf-mono">+ 任务</span>
+          <span style={{ fontWeight: 500, color: 'var(--color-ink)' }}>
+            {op.title}
+          </span>
+          {op.description && (
+            <span className="tf-clamp-1" style={{ color: 'var(--color-muted)' }}>
+              {op.description}
+            </span>
+          )}
+        </>
+      );
+
+    case 'create_point':
+      return (
+        <>
+          <span className="tf-badge tf-mono">+ 探索点</span>
+          <span style={{ fontWeight: 500, color: 'var(--color-ink)' }}>
+            {op.title}
+          </span>
+          {op.harness && (
+            <span className="tf-mono" style={{ color: 'var(--color-muted)' }}>
+              [{getHarnessShortName(op.harness)}]
+            </span>
+          )}
+          {op.dependsOn && op.dependsOn.length > 0 && (
+            <span style={{ color: 'var(--color-muted)' }}>
+              前置 {op.dependsOn.length} 项
+            </span>
+          )}
+        </>
+      );
+
+    case 'update_point': {
+      const target = pointsById.get(op.pointId);
+      const changes: string[] = [];
+      if (op.title) changes.push(`标题 → ${op.title}`);
+      if (op.prompt) changes.push('更新意图与要求');
+      if (op.harness) changes.push(`执行器 → ${getHarnessShortName(op.harness)}`);
+      if (op.model) changes.push(`模型 → ${op.model}`);
+      return (
+        <>
+          <span className="tf-badge tf-badge-stale tf-mono">~ 更新点</span>
+          <span style={{ fontWeight: 500, color: 'var(--color-ink)' }}>
+            {target?.title ?? op.pointId}
+          </span>
+          <span style={{ color: 'var(--color-body)' }}>{changes.join(' · ')}</span>
+        </>
+      );
+    }
+
+    case 'add_edge': {
+      const fromTitle = pointsById.get(op.fromPointId)?.title ?? op.fromPointId;
+      const toTitle = pointsById.get(op.toPointId)?.title ?? op.toPointId;
+      return (
+        <>
+          <span className="tf-badge tf-mono">→ 关联</span>
+          <span style={{ color: 'var(--color-ink)' }}>{fromTitle}</span>
+          <ArrowRight size={12} style={{ color: 'var(--color-muted)', flexShrink: 0 }} />
+          <span style={{ color: 'var(--color-ink)' }}>{toTitle}</span>
+        </>
+      );
+    }
+  }
+}

@@ -1,0 +1,572 @@
+import assert from 'node:assert/strict';
+import { appendFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { ServerResponse, IncomingMessage } from 'node:http';
+import { Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { Worker } from 'node:worker_threads';
+import type { Point, PointConclusion, SessionEvent } from '../shared/types.ts';
+import { createRequestHandler } from '../server/src/api/router.ts';
+import { ensureStarterGoal } from '../server/src/api/seed.ts';
+import { HarnessRunner } from '../server/src/harnesses/runner.ts';
+import { TrifoldStore } from '../server/src/core/store.ts';
+import {
+  applyGraphPatch, forkPoint, getDownstreamPointIds, getReadyPoints,
+  propagateGoalStale, propagateStale, wouldCreateCycle,
+} from '../server/src/core/graph.ts';
+import { compilePointPrompt, planPointContext } from '../server/src/core/context-compiler.ts';
+import { TrifoldEventBus } from '../server/src/core/events.ts';
+
+const conclusion: PointConclusion = {
+  summary: 'Validated the data', artifacts: ['report.csv'], highlights: ['OK'],
+  updatedAt: new Date().toISOString(), source: 'agent_commit',
+};
+
+function fixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-core-'));
+  const store = new TrifoldStore(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const goal = store.createGoal({ title: 'Market study', description: 'No network', cwd: dir });
+  const goalId = goal.id;
+  const task = store.createTask({ goalId, title: 'Analysis' });
+  const point = (title: string, ...parents: Point[]) => store.createPoint({
+    goalId, taskId: task.id, title, prompt: 'Study ' + title, dependsOn: parents.map(p => p.id),
+  }).point;
+  const run = (p: Point) => store.createRun({
+    goalId, pointId: p.id, model: 'test', harness: p.harness, mode: 'fresh',
+    eventsPath: join(store.runsDir, p.id, 'events.jsonl'), compiledPrompt: 'Analyze',
+  });
+  return { store, goal, goalId, task, point, run };
+}
+
+test('CRUD round-trips structured data, hydrates snapshots and cascades deletions', t => {
+  const { store, goalId, task, point, run } = fixture(t);
+  assert.ok(existsSync(store.runsDir));
+  assert.match(goalId, /^g_[a-f0-9]{8}$/);
+  assert.deepEqual(store.listGoals(), [store.getGoal(goalId)]);
+  const goal = store.updateGoal(goalId, { description: 'Details' })!;
+  assert.ok(!('constraints' in goal));
+  assert.equal(store.getGoal(goalId)?.description, 'Details');
+  const updated = store.updateTask(task.id, { title: 'Changed' })!;
+  assert.equal(updated.title, 'Changed');
+  assert.deepEqual(store.listTasks(goalId), [updated]);
+  const a = point('A');
+  const b = point('B', a);
+  const edge = store.listEdges(goalId)[0];
+  assert.equal(a.lockedByHuman, false);
+  assert.deepEqual(Object.keys(edge).sort(), ['createdAt', 'fromPointId', 'goalId', 'id', 'toPointId']);
+  assert.equal(edge.fromPointId, a.id);
+  assert.equal(edge.toPointId, b.id);
+  assert.equal(store.deleteEdge(edge.id), true);
+  assert.equal(store.deleteEdge(edge.id), false);
+  const r1 = run(a);
+  const finished = store.updateRun(r1.id, { status: 'done', usage: { inputTokens: 12 }, pid: 35 })!;
+  assert.deepEqual(store.getRun(r1.id)?.usage, { inputTokens: 12 });
+  const r2 = run(a);
+  const active = store.updatePointRuntime(a.id, {
+    status: 'running', activeRunId: r2.id, lastRunId: r1.id, nativeSessionId: 'session',
+    nativeSessionPath: 'session.jsonl', conclusion, bumpVersion: true,
+  })!;
+  assert.equal(active.version, a.version + 1);
+  assert.equal(active.activeRunId, r2.id);
+  assert.equal(active.nativeSessionPath, 'session.jsonl');
+  assert.deepEqual(store.getPoint(a.id)?.conclusion, conclusion);
+  const read = store.recordCrossRead({ callerPointId: b.id, targetPointId: a.id, level: 'slice', query: 'why' });
+  store.updatePoint(a.id, { title: 'Renamed' });
+  const snapshot = store.getGoalGraphSnapshot(goalId, [r2.id])!;
+  assert.deepEqual(snapshot.goal, goal);
+  assert.deepEqual(snapshot.tasks, [updated]);
+  assert.equal(snapshot.points.length, 2);
+  assert.deepEqual(snapshot.runsByPoint[a.id], [r2, finished]);
+  assert.deepEqual(snapshot.liveRunIds, [r2.id]);
+  assert.deepEqual(store.listRunsForPoint(a.id), [r2, finished]);
+  assert.deepEqual(snapshot.crossReads, [{ ...read, targetTitle: 'Renamed' }]);
+  assert.deepEqual(store.listCrossReadsForPoint(b.id), snapshot.crossReads);
+  assert.ok(store.deletePoint(a.id));
+  assert.equal(store.getRun(r2.id), null);
+  assert.deepEqual(store.listCrossReadsForGoal(goalId), []);
+  assert.ok(store.deleteTask(task.id));
+  assert.equal(store.getPoint(b.id), null);
+  assert.ok(store.deleteGoal(goalId));
+  assert.equal(store.getGoalGraphSnapshot(goalId, []), null);
+});
+
+test('edges are unique and acyclic; invalid dependencies roll back', t => {
+  const { store, goalId, point } = fixture(t);
+  const a = point('A'), b = point('B', a), c = point('C', b);
+  const reverse = { goalId, fromPointId: c.id, toPointId: a.id };
+  const edges = store.listEdges(goalId);
+  assert.ok(wouldCreateCycle(edges, a.id, a.id));
+  assert.ok(wouldCreateCycle(edges, c.id, a.id));
+  assert.throws(() => store.createEdge(reverse), /cycle/i);
+  assert.throws(() => store.createEdge({ goalId, fromPointId: a.id, toPointId: b.id }), /unique|duplicate/i);
+  assert.ok(!wouldCreateCycle(store.listEdges(goalId), a.id, c.id));
+  assert.deepEqual(getDownstreamPointIds(store.listEdges(goalId), a.id), [b.id, c.id]);
+  assert.throws(() => point('Invalid', a, { ...b, id: 'missing' }));
+  assert.equal(store.listPoints(goalId).length, 3);
+  const other = store.createGoal({ title: 'Other' });
+  assert.throws(() => store.createEdge({ ...reverse, goalId: other.id }));
+});
+
+test('staleness crosses pending nodes; goal changes cover all branches', t => {
+  const { store, goalId, point } = fixture(t);
+  const a = point('A'), b = point('B', a), c = point('C', b), d = point('D'), e = point('E');
+  store.createEdge({ goalId, fromPointId: c.id, toPointId: d.id });
+  for (const p of [a, c, e]) store.updatePoint(p.id, { status: 'done', conclusion });
+  store.updatePoint(d.id, { status: 'needs_human', lockedByHuman: true, pendingQuestion: {
+    question: 'Proceed?', options: [], askedAt: 'today',
+  } });
+  assert.deepEqual(propagateStale(store, a.id, 'Changed input'), [c.id, d.id]);
+  assert.equal(store.getPoint(a.id)?.status, 'done');
+  assert.equal(store.getPoint(b.id)?.status, 'pending');
+  assert.equal(store.getPoint(c.id)?.status, 'stale');
+  assert.deepEqual(store.getPoint(c.id)?.conclusion, conclusion);
+  assert.equal(store.getPoint(d.id)?.staleReason, 'Changed input');
+  assert.equal(store.getPoint(d.id)?.lockedByHuman, true);
+  assert.equal(store.getPoint(e.id)?.status, 'done');
+  assert.deepEqual(propagateStale(store, a.id, 'Again'), []);
+  assert.deepEqual(propagateGoalStale(store, goalId, 'Policy'), [a.id, e.id]);
+  assert.equal(store.getPoint(d.id)?.staleReason, 'Changed input');
+});
+
+test('readiness requires every dependency done; stale is opt-in', t => {
+  const { store, goalId, point } = fixture(t);
+  const a = point('A'), b = point('B'), c = point('C', a, b), d = point('D');
+  store.createEdge({ goalId, fromPointId: d.id, toPointId: c.id });
+  const ready = (includeStale?: boolean) =>
+    getReadyPoints(store.listPoints(goalId), store.listEdges(goalId), includeStale).map(p => p.id);
+  store.updatePoint(a.id, { status: 'done' });
+  store.updatePoint(d.id, { status: 'failed' });
+  assert.deepEqual(ready(), [b.id]);
+  store.updatePoint(b.id, { status: 'done' });
+  assert.deepEqual(ready(), []);
+  store.updatePoint(d.id, { status: 'done' });
+  assert.deepEqual(ready(), [c.id]);
+  store.updatePoint(c.id, { status: 'stale' });
+  assert.deepEqual(ready(), []);
+  assert.deepEqual(ready(true), [c.id]);
+});
+
+test('fork copies the locked brief and incoming edges but not descendants or runtime state', t => {
+  const { store, point } = fixture(t);
+  const a = point('A'), b = point('B'), c = point('C', a, b);
+  point('D', c);
+  const source = store.updatePoint(c.id, { lockedByHuman: true, status: 'done', conclusion, model: 'x' })!;
+  const { point: fork, edges } = forkPoint(store, c.id, { harness: 'agy', model: null });
+  assert.equal(fork.taskId, c.taskId);
+  assert.equal(fork.prompt, c.prompt);
+  assert.equal(fork.harness, 'agy');
+  assert.equal(fork.model, null);
+  assert.equal(fork.status, 'pending');
+  assert.equal(fork.conclusion, null);
+  assert.equal(fork.lockedByHuman, true);
+  assert.deepEqual(edges.map(e => [e.fromPointId, e.toPointId]), [[a.id, fork.id], [b.id, fork.id]]);
+  store.updatePoint(fork.id, { lockedByHuman: false });
+  assert.deepEqual(store.getPoint(c.id), source);
+});
+
+test('patch resolves temp IDs and propagates edits across both ways of linking points', t => {
+  const { store, goalId } = fixture(t);
+  const result = applyGraphPatch(store, goalId, [
+    { op: 'create_task', tempId: 'T', title: 'Trial' },
+    { op: 'create_point', taskId: 'T', tempId: 'A', title: 'A', prompt: 'First' },
+    { op: 'create_point', taskId: 'T', tempId: 'B', title: 'B', prompt: 'Second', dependsOn: ['A'] },
+    { op: 'create_point', taskId: 'T', tempId: 'C', title: 'C', prompt: 'Third' },
+    { op: 'add_edge', fromPointId: 'B', toPointId: 'C' },
+  ]);
+  const [a, b, c] = result.createdPointIds;
+  assert.equal(store.getPoint(a)?.taskId, result.createdTaskIds[0]);
+  assert.deepEqual(store.listEdges(goalId).map(e => [e.fromPointId, e.toPointId]), [[a, b], [b, c]]);
+  for (const id of [b, c]) store.updatePoint(id, { status: 'done' });
+  const before = store.getPoint(a)!;
+  const patch = applyGraphPatch(store, goalId, [{ op: 'update_point', pointId: a, prompt: 'New' }], 'Revised');
+  assert.deepEqual(patch.staledPointIds, [b, c]);
+  assert.equal(store.getPoint(b)?.staleReason, 'Revised');
+  assert.equal(store.getPoint(a)?.version, before.version + 1);
+  assert.equal(store.getPoint(a)?.prompt, 'New');
+});
+
+test('a bad patch cannot leak changes across goals or leave partial writes', t => {
+  const { store, goalId, point } = fixture(t);
+  const a = point('A');
+  const other = store.createGoal({ title: 'Other' });
+  assert.throws(() => applyGraphPatch(store, other.id, [
+    { op: 'create_task', title: 'Should roll back' },
+    { op: 'update_point', pointId: a.id, title: 'Wrong goal' },
+  ]));
+  assert.deepEqual(store.listTasks(other.id), []);
+  assert.equal(store.getPoint(a.id)?.title, a.title);
+});
+
+test('planner skips locked title and prompt without invalidating work or blocking other ops', t => {
+  const { store, goalId, point } = fixture(t);
+  const a = point('A'), b = point('B', a);
+  const locked = store.updatePoint(a.id, { lockedByHuman: true, status: 'done' })!;
+  store.updatePoint(b.id, { status: 'done' });
+  const patch = applyGraphPatch(store, goalId, [
+    { op: 'update_point', pointId: a.id, prompt: 'Overwrite', title: 'Rename' },
+    { op: 'update_point', pointId: b.id, title: 'Valid edit' },
+  ]);
+  assert.deepEqual(patch.staledPointIds, []);
+  assert.deepEqual(store.getPoint(a.id), locked);
+  assert.equal(store.getPoint(b.id)?.title, 'Valid edit');
+  const runtime = { status: 'done' as const, lockedByHuman: false, prompt: 'Replace', conclusion };
+  store.updatePointRuntime(a.id, runtime);
+  assert.equal(store.getPoint(a.id)?.lockedByHuman, true);
+  assert.equal(store.getPoint(a.id)?.prompt, a.prompt);
+  applyGraphPatch(store, goalId, [{ op: 'update_point', pointId: a.id, model: 'new', title: 'Wrong' }]);
+  assert.equal(store.getPoint(a.id)?.model, 'new');
+  assert.equal(store.getPoint(a.id)?.title, a.title);
+});
+
+test('startup recovery persists interruptions, preserves finished runs and is idempotent', t => {
+  const { store, point, run } = fixture(t);
+  const a = point('A'), b = point('B');
+  const completed = run(a);
+  store.updateRun(completed.id, { status: 'done' });
+  const first = run(a), second = run(b);
+  store.updatePointRuntime(a.id, { activeRunId: first.id, status: 'running' });
+  store.updatePointRuntime(b.id, { activeRunId: second.id, status: 'needs_human' });
+  store.close();
+  const reopened = new TrifoldStore(store.dataDir);
+  t.after(() => reopened.close());
+  assert.deepEqual(new Set(reopened.reconcileOrphanedRuns()), new Set([first.id, second.id]));
+  assert.equal(reopened.getRun(completed.id)?.status, 'done');
+  assert.equal(reopened.getRun(first.id)?.status, 'interrupted');
+  assert.equal(reopened.getRun(first.id)?.error, 'Process terminated before completion (recovered on startup)');
+  assert.ok(reopened.getRun(first.id)?.endedAt);
+  assert.equal(reopened.getPoint(a.id)?.status, 'failed');
+  assert.equal(reopened.getPoint(a.id)?.activeRunId, null);
+  assert.equal(reopened.getPoint(b.id)?.status, 'needs_human');
+  assert.equal(reopened.getPoint(b.id)?.activeRunId, null);
+  assert.deepEqual(reopened.reconcileOrphanedRuns(), []);
+});
+
+test('prompt includes locked brief, only direct upstream cards, recovery and CLI protocol', t => {
+  const { store, goal, goalId, task, point, run } = fixture(t);
+  const a = point('Collect', point('Indirect')), b = point('Analyze', a);
+  point('Downstream', b);
+  point('Unrelated');
+  store.updatePointRuntime(a.id, { conclusion, status: 'done', nativeSessionId: 'session-A' });
+  const current = store.updatePoint(b.id, { prompt: b.prompt + ' Use UTC', lockedByHuman: true })!;
+  const failed = store.updateRun(run(b).id, { status: 'failed', error: 'CSV missing' })!;
+  const prompt = compilePointPrompt({
+    goal, task, point: current, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+    previousRuns: [failed], cliPath: '/tmp/trifold.mjs', apiUrl: 'http://localhost:6123',
+    extraInstruction: 'Check prices',
+  });
+  for (const token of [goal.title, goal.cwd, 'No network', task.title, b.id, b.prompt, 'Use UTC',
+    '[Human-locked]', a.id, a.title, 'session-A', conclusion.summary, 'report.csv', failed.id,
+    'CSV missing', 'Check prices', 'graph', 'read-session <pointId> --level card|index|slice --from 0 --limit 30',
+    'spawn-point', 'link', 'ask-human', 'commit', '/tmp/trifold.mjs', 'http://localhost:6123']) {
+    assert.ok(prompt.includes(token), token);
+  }
+  assert.doesNotMatch(prompt, /Unrelated|Indirect|Downstream|--kind|--pin/);
+});
+
+function event(kind: SessionEvent['kind'], text: string): Omit<SessionEvent, 'index'> {
+  return { kind, text, title: kind, timestamp: new Date().toISOString() };
+}
+
+test('views keep cards small, index only signals, slice full matches and recover torn JSONL', t => {
+  const { point, run } = fixture(t);
+  const p = point('A'), r = run(p);
+  const bus = new TrifoldEventBus();
+  const args = { point: p, run: r, crossReads: [] };
+  assert.deepEqual(bus.readSessionEvents(r.eventsPath), []);
+  const first = bus.appendSessionEvent(r.eventsPath, event('thinking', 'internal'));
+  assert.equal(first.index, 0);
+  const tool = bus.appendSessionEvent(r.eventsPath, {
+    ...event('tool_call', 'x'.repeat(500)), toolName: 'ReadFile', raw: { full: 'payload' },
+  });
+  appendFileSync(r.eventsPath, '{"index":2,"text":');
+  assert.deepEqual(bus.readSessionEvents(r.eventsPath), [first, tool]);
+  const next = new TrifoldEventBus().appendSessionEvent(r.eventsPath, event('message', 'ReadFile done'));
+  assert.equal(next.index, 2);
+  assert.deepEqual(bus.readSessionEvents(r.eventsPath), [first, tool, next]);
+  const card = bus.buildSessionView({ ...args, level: 'card' });
+  assert.deepEqual(card.events, []);
+  assert.equal(card.totalEvents, 3);
+  assert.equal(card.card.title, p.title);
+  assert.equal(card.card.pointId, p.id);
+  assert.equal(card.card.lockedByHuman, false);
+  const index = bus.buildSessionView({ ...args, level: 'index' });
+  assert.deepEqual(index.events.map(e => e.index), [1, 2]);
+  assert.ok(index.events[0].text.length <= 220);
+  assert.equal(index.events[0].raw, undefined);
+  const slice = bus.buildSessionView({ ...args, level: 'slice', from: 0, limit: 1, query: 'readFILE' });
+  assert.deepEqual(slice.events, [tool]);
+  assert.deepEqual(bus.buildSessionView({ ...args, level: 'slice', from: 1, limit: 1 }).events, [tool]);
+  assert.deepEqual(bus.buildSessionView({ ...args, run: null, level: 'slice' }).events, []);
+});
+
+test('large UTF-8 records survive chunk boundaries; preview search uses full text and paginates matches', t => {
+  const { point, run } = fixture(t);
+  const p = point('A'), r = run(p);
+  const bus = new TrifoldEventBus();
+  const large = bus.appendSessionEvent(r.eventsPath, event('message', '测'.repeat(50000) + ' end'));
+  const titleMatch = bus.appendSessionEvent(r.eventsPath, { ...event('usage', 'small'), title: 'END' });
+  appendFileSync(r.eventsPath, '\nnull\n{}\n{invalid}\n');
+  assert.deepEqual(bus.readSessionEvents(r.eventsPath), [large, titleMatch]);
+  const args = { point: p, run: r, crossReads: [], level: 'index' as const, query: 'end', limit: 1 };
+  const first = bus.buildSessionView(args);
+  assert.equal(first.totalEvents, 2);
+  assert.equal(first.events[0].text, '测'.repeat(220));
+  assert.deepEqual(bus.buildSessionView({ ...args, from: 1 }).events, [titleMatch]);
+});
+
+test('concurrent writers allocate unique contiguous session indices', async t => {
+  const { point, run } = fixture(t);
+  const { eventsPath } = run(point('A'));
+  const moduleUrl = new URL('../server/src/core/events.ts', import.meta.url);
+  const code = `
+    import { TrifoldEventBus } from '${moduleUrl}';
+    import { workerData } from 'node:worker_threads';
+    const bus = new TrifoldEventBus();
+    for (let i = 0; i < 30; i++) bus.appendSessionEvent(workerData.path, workerData.event);
+  `;
+  await Promise.all([1, 2, 3].map(n => new Promise<void>((resolve, reject) => {
+    const worker = new Worker(code, { eval: true, workerData: { path: eventsPath, event: event('message', String(n)) } });
+    worker.once('error', reject);
+    worker.once('exit', code => code === 0 ? resolve() : reject(new Error('Worker exited ' + code)));
+  })));
+  const events = new TrifoldEventBus().readSessionEvents(eventsPath);
+  assert.deepEqual(events.map(e => e.index), Array.from({ length: 90 }, (_, i) => i));
+});
+
+test('SSE routes by goal, supports global subscribers and cleans up on close/error', () => {
+  const bus = new TrifoldEventBus();
+  function listen(goalId: string | null) {
+    const res = new ServerResponse(new IncomingMessage(new Socket()));
+    const frames: string[] = [];
+    res.write = (chunk: string) => { frames.push(chunk); return true; };
+    const unsubscribe = bus.subscribe(goalId, res);
+    return { res, frames, unsubscribe };
+  }
+  const a = listen('a'), b = listen('b'), all = listen(null);
+  const publish = () => bus.publish({ type: 'graph.changed', goalId: 'a' });
+  publish();
+  assert.match(a.frames.join(''), /graph.changed/);
+  assert.doesNotMatch(b.frames.join(''), /graph.changed/);
+  assert.match(all.frames.join(''), /graph.changed/);
+  a.res.emit('close');
+  all.res.emit('error', new Error('closed'));
+  b.unsubscribe();
+  const lengths = [a.frames.length, all.frames.length];
+  publish();
+  assert.deepEqual([a.frames.length, all.frames.length], lengths);
+});
+
+function legacyDatabase(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-legacy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'trifold.sqlite');
+  const db = new DatabaseSync(path);
+  db.exec(`
+    CREATE TABLE goals (id TEXT PRIMARY KEY, title TEXT, description TEXT, cwd TEXT,
+      constraints_json TEXT NOT NULL, created_at TEXT, updated_at TEXT);
+    CREATE TABLE tasks (id TEXT PRIMARY KEY, goal_id TEXT REFERENCES goals, title TEXT, description TEXT,
+      position INTEGER, created_at TEXT, updated_at TEXT, UNIQUE(goal_id, id));
+    CREATE TABLE points (id TEXT PRIMARY KEY, goal_id TEXT, task_id TEXT REFERENCES tasks, title TEXT, prompt TEXT,
+      harness TEXT, model TEXT, pins_json TEXT NOT NULL, status TEXT DEFAULT 'pending', conclusion_json TEXT,
+      pending_question_json TEXT, stale_reason TEXT, version INTEGER DEFAULT 1, active_run_id TEXT, last_run_id TEXT,
+      native_session_id TEXT, native_session_path TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE edges (id TEXT PRIMARY KEY, goal_id TEXT, from_point_id TEXT REFERENCES points,
+      to_point_id TEXT REFERENCES points, kind TEXT NOT NULL, note TEXT, created_at TEXT,
+      UNIQUE(goal_id, from_point_id, to_point_id, kind));
+    CREATE TABLE runs (id TEXT PRIMARY KEY, point_id TEXT REFERENCES points ON DELETE CASCADE, goal_id TEXT,
+      harness TEXT, model TEXT, mode TEXT, status TEXT, pid INTEGER, native_session_id TEXT, native_session_path TEXT,
+      events_path TEXT, compiled_prompt TEXT, error TEXT, usage_json TEXT, started_at TEXT, ended_at TEXT);
+    CREATE TABLE cross_reads (id TEXT PRIMARY KEY, caller_point_id TEXT REFERENCES points ON DELETE CASCADE,
+      target_point_id TEXT REFERENCES points ON DELETE CASCADE, level TEXT, query TEXT, created_at TEXT);
+    INSERT INTO goals VALUES ('g','Study','Plan','/tmp','["No network"]','1','2');
+    INSERT INTO tasks VALUES ('t','g','Test','',0,'1','2');
+    INSERT INTO points (id, goal_id, task_id, title, prompt, pins_json, harness, last_run_id) VALUES
+      ('a','g','t','A','Read','["UTC","No writes"]','codex','r1'),
+      ('b','g','t','B','Analyze\n\n要求：\n- Evidence','["Evidence"]','agy','r2'),
+      ('c','g','t','C','Publish','[]','codex',NULL);
+    INSERT INTO edges VALUES ('e1','g','a','b','depends_on',NULL,'1'), ('e2','g','a','b','informs','old','2');
+    INSERT INTO runs (id, point_id, goal_id, harness, status, native_session_id, events_path, usage_json, started_at)
+      VALUES ('r1','a','g','codex','done','sid1','a.jsonl','{"inputTokens":12}','1'),
+             ('r2','b','g','agy','done','sid2','b.jsonl',NULL,'2');
+    INSERT INTO cross_reads VALUES ('cr','b','a','slice','why','2');
+  `);
+  db.close();
+  return { dir, path };
+}
+
+test('V0.1 migration folds briefs once, deduplicates edges and preserves runs and cross-reads', t => {
+  const { dir, path } = legacyDatabase(t);
+  const store = new TrifoldStore(dir);
+  const snapshot = store.getGoalGraphSnapshot('g', [])!;
+  store.close();
+  assert.equal(snapshot.goal.description, 'Plan\n\n核心原则：\n- No network');
+  assert.ok(!('constraints_json' in snapshot.goal));
+  const [a, b, c] = snapshot.points;
+  assert.equal(a.prompt, 'Read\n\n要求：\n- UTC\n- No writes');
+  assert.equal(b.prompt, 'Analyze\n\n要求：\n- Evidence');
+  assert.ok(!('pins_json' in a));
+  assert.deepEqual([a.lockedByHuman, b.lockedByHuman, c.lockedByHuman], [true, true, false]);
+  assert.deepEqual(snapshot.edges, [{ id: 'e1', goalId: 'g', fromPointId: 'a', toPointId: 'b', createdAt: '1' }]);
+  assert.equal(snapshot.runsByPoint.a[0].nativeSessionId, 'sid1');
+  assert.equal(snapshot.runsByPoint.a[0].usage?.inputTokens, 12);
+  assert.equal(snapshot.runsByPoint.b[0].eventsPath, 'b.jsonl');
+  assert.equal(snapshot.runsByPoint.b[0].id, b.lastRunId);
+  assert.deepEqual(snapshot.crossReads, [{
+    id: 'cr', callerPointId: 'b', targetPointId: 'a', targetTitle: 'A', level: 'slice', query: 'why', createdAt: '2',
+  }]);
+
+  const db = new DatabaseSync(path);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM points WHERE pins_json <> '[]'").get()!.n, 0);
+  assert.equal(db.prepare('SELECT constraints_json FROM goals').get()!.constraints_json, '[]');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  assert.throws(() => db.exec("INSERT INTO edges VALUES ('dup','g','a','b','3')"), /unique/i);
+  db.close();
+
+  const reopened = new TrifoldStore(dir);
+  try {
+    assert.deepEqual(reopened.getGoalGraphSnapshot('g', []), snapshot);
+    reopened.createGoal({ title: 'New' });
+    const { point } = reopened.createPoint({ goalId: 'g', taskId: 't', title: 'New', prompt: 'Go', dependsOn: ['b'] });
+    assert.equal(point.lockedByHuman, false);
+    assert.equal(reopened.listEdges('g').length, 2);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('migration rolls back schema and data changes on malformed legacy input', t => {
+  const { dir, path } = legacyDatabase(t);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("UPDATE points SET pins_json = 'invalid' WHERE id = 'b'");
+    assert.throws(() => new TrifoldStore(dir));
+    assert.ok(!db.prepare('PRAGMA table_info(points)').all().some(col => col.name === 'locked_by_human'));
+    assert.equal(db.prepare("SELECT prompt FROM points WHERE id = 'a'").get()!.prompt, 'Read');
+    assert.equal(db.prepare('SELECT constraints_json FROM goals').get()!.constraints_json, '["No network"]');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM edges').get()!.n, 2);
+  } finally {
+    db.close();
+  }
+});
+
+test('starter graph has locked briefs and distinct dependencies', t => {
+  const { store, goalId } = fixture(t);
+  store.deleteGoal(goalId);
+  ensureStarterGoal(store, new TrifoldEventBus(), store.dataDir);
+  const [goal] = store.listGoals();
+  const points = store.listPoints(goal.id);
+  assert.ok(points.length && points.every(p => p.lockedByHuman));
+  assert.equal(store.listEdges(goal.id).length, 3);
+});
+
+test('API locks prompt edits and decisions, supports explicit unlock and stales on brief changes', async t => {
+  const { store, goalId, point } = fixture(t);
+  const eventBus = new TrifoldEventBus();
+  const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl: 'http://localhost' });
+  const handle = createRequestHandler({ store, eventBus, runner, staticDir: store.dataDir });
+  async function request(method: string, path: string, body: object, status = 200) {
+    const req = new IncomingMessage(new Socket());
+    req.method = method;
+    req.url = '/api/' + path;
+    req.push(Buffer.from(JSON.stringify(body)));
+    req.push(null);
+    const res = new ServerResponse(req);
+    const end = t.mock.method(res, 'end', () => res);
+    await handle(req, res);
+    const json = JSON.parse(String(end.mock.calls[0].arguments[0]));
+    assert.equal(res.statusCode, status, JSON.stringify(json));
+    return json;
+  }
+  const a = point('A'), b = point('B');
+  const path = 'points/' + a.id;
+  const goalPath = 'goals/' + goalId;
+  const edge = { fromPointId: a.id, toPointId: b.id };
+  await request('POST', goalPath + '/edges', edge, 201);
+  await request('POST', goalPath + '/edges', edge, 409);
+  await request('POST', goalPath + '/edges', { fromPointId: b.id, toPointId: a.id }, 409);
+  for (const p of [a, b]) store.updatePoint(p.id, { status: 'done', conclusion });
+  const edit = await request('PATCH', path, { prompt: 'New' });
+  assert.equal(edit.point.lockedByHuman, true);
+  assert.equal(edit.point.status, 'stale');
+  assert.deepEqual(edit.staledPointIds, [b.id]);
+  const unlock = await request('PATCH', path, { prompt: 'Revised', lockedByHuman: false });
+  assert.equal(unlock.point.lockedByHuman, false);
+  await request('POST', path + '/agent/ask-human', { question: 'Which zone?' });
+  const { point: answered } = await request('POST', path + '/answer', { answer: 'UTC' });
+  assert.equal(answered.lockedByHuman, true);
+  assert.match(answered.prompt, /^Revised[\s\S]*Which zone\?[\s\S]*UTC/);
+  assert.match(answered.conclusion.summary, /Validated the data[\s\S]*UTC/);
+  assert.deepEqual(answered.conclusion.artifacts, conclusion.artifacts);
+  assert.equal(answered.pendingQuestion, null);
+  const ops = [{ op: 'update_point', pointId: a.id, title: 'AI', prompt: 'AI' }];
+  await request('POST', goalPath + '/apply-patch', { ops });
+  assert.deepEqual(store.getPoint(a.id), answered);
+  await request('POST', goalPath + '/apply-patch', { ops: [{ ...ops[0], lockedByHuman: false }] }, 400);
+  assert.deepEqual((await request('PATCH', goalPath, { description: 'No network' })).staledPointIds, []);
+  assert.deepEqual((await request('PATCH', goalPath, { description: '' })).staledPointIds, [a.id]);
+  await request('PATCH', path, { lockedByHuman: false });
+  t.mock.method(runner, 'startPointRun', async () => ({ point: store.getPoint(a.id)!, run: null }));
+  const rerun = await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true });
+  assert.equal(rerun.point.lockedByHuman, true);
+  assert.match(rerun.point.prompt, /UTC[\s\S]*No weekends/);
+  assert.match(rerun.point.conclusion.summary, /UTC[\s\S]*No weekends/);
+  await Promise.all(['First', 'Second'].map(answer => request('POST', path + '/answer', { answer })));
+  for (const answer of ['First', 'Second']) assert.ok(store.getPoint(a.id)?.prompt.includes(answer));
+});
+
+test('planPointContext distinguishes KV-cache fork/append, inline human decision, and cross-harness read', t => {
+  const { store, goalId, task } = fixture(t);
+  const taskId = task.id;
+  const task2 = store.createTask({ goalId, title: 'Ship' });
+  const uCodex = store.createPoint({ goalId, taskId, title: 'Codex Arch', prompt: 'Audit', harness: 'codex' }).point;
+  store.updatePointRuntime(uCodex.id, { status: 'done', nativeSessionId: 'thread-codex-1', conclusion });
+  const uAgy = store.createPoint({ goalId, taskId, title: 'AGY Protocol', prompt: 'Check', harness: 'agy' }).point;
+  store.updatePointRuntime(uAgy.id, { status: 'done', nativeSessionId: 'conv-agy-1', conclusion });
+  const uGate = store.createPoint({ goalId, taskId: task2.id, title: 'Human Gate', prompt: 'Choose', harness: 'codex' }).point;
+  store.updatePoint(uGate.id, { status: 'done', conclusion: { ...conclusion, summary: 'Option A', source: 'human_edit' } });
+  const synth = store.createPoint({
+    goalId, taskId: task2.id, title: 'Synthesize', prompt: 'Merge', harness: 'codex',
+    dependsOn: [uCodex.id, uAgy.id, uGate.id],
+  }).point;
+
+  const autoPlan = planPointContext({
+    goal: store.getGoal(goalId)!, task: task2, point: synth,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+    previousRuns: [], apiUrl: 'http://127.0.0.1:4319', cliPath: '/bin/trifold.mjs', mode: 'auto',
+  });
+  assert.equal(autoPlan.sessionStrategy, 'fork_upstream');
+  assert.equal(autoPlan.inheritFromPointId, uCodex.id);
+  assert.equal(autoPlan.kvCacheReuse, true);
+  assert.equal(autoPlan.upstreams.find(u => u.pointId === uCodex.id)?.delivery, 'inherited_prefix');
+  assert.equal(autoPlan.upstreams.find(u => u.pointId === uGate.id)?.delivery, 'inline_text');
+  assert.equal(autoPlan.upstreams.find(u => u.pointId === uAgy.id)?.delivery, 'card_and_read');
+  assert.match(autoPlan.compiledPrompt, /Continuing from upstream session "Codex Arch"/);
+
+  const freshPlan = planPointContext({
+    goal: store.getGoal(goalId)!, task: task2, point: synth,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+    previousRuns: [], apiUrl: 'http://127.0.0.1:4319', cliPath: '/bin/trifold.mjs', mode: 'fresh',
+  });
+  assert.equal(freshPlan.sessionStrategy, 'fresh');
+  assert.equal(freshPlan.kvCacheReuse, false);
+  assert.equal(freshPlan.upstreams.find(u => u.pointId === uCodex.id)?.delivery, 'card_and_read');
+
+  // Same-task AGY continuation appends for KV cache; cross-task AGY stays fresh
+  const agySameTask = store.createPoint({
+    goalId, taskId, title: 'AGY Followup', prompt: 'Continue', harness: 'agy', dependsOn: [uAgy.id],
+  }).point;
+  const agySamePlan = planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: agySameTask,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+    previousRuns: [], apiUrl: 'http://127.0.0.1:4319', cliPath: '/bin/trifold.mjs', mode: 'auto',
+  });
+  assert.equal(agySamePlan.sessionStrategy, 'append_upstream');
+  assert.equal(agySamePlan.kvCacheReuse, true);
+});

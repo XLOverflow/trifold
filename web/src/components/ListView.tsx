@@ -1,0 +1,500 @@
+import { useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  Lock,
+  Play,
+  Search,
+  Square,
+} from 'lucide-react';
+import type {
+  CrossReadRecord,
+  Edge,
+  Point,
+  PointStatus,
+  Task,
+} from '../../../shared/types.ts';
+import {
+  getHarnessShortName,
+  getStatusPresentation,
+  isPointLive,
+} from '../lib/layout.ts';
+
+interface ListViewProps {
+  tasks: Task[];
+  points: Point[];
+  edges: Edge[];
+  crossReads: CrossReadRecord[];
+  liveRunIds: string[];
+  selectedPointId: string | null;
+  focusedTaskId: string | null;
+  onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
+  onRunPoint: (pointId: string, mode?: 'fresh' | 'resume') => Promise<void>;
+  onStopPoint: (pointId: string) => Promise<void>;
+}
+
+const STATUS_FILTERS: { key: 'all' | PointStatus; label: string }[] = [
+  { key: 'all', label: '全部' },
+  { key: 'running', label: '运行中' },
+  { key: 'needs_human', label: '待拍板' },
+  { key: 'stale', label: '已过期' },
+  { key: 'failed', label: '失败' },
+  { key: 'pending', label: '待执行' },
+  { key: 'done', label: '已完成' },
+];
+
+export function ListView({
+  tasks,
+  points,
+  edges,
+  crossReads,
+  liveRunIds,
+  selectedPointId,
+  focusedTaskId,
+  onSelectPoint,
+  onRunPoint,
+  onStopPoint,
+}: ListViewProps) {
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | PointStatus>('all');
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
+
+  const depCounts = useMemo(() => {
+    const incoming = new Map<string, number>();
+    const outgoing = new Map<string, number>();
+    for (const e of edges) {
+      incoming.set(e.toPointId, (incoming.get(e.toPointId) ?? 0) + 1);
+      outgoing.set(e.fromPointId, (outgoing.get(e.fromPointId) ?? 0) + 1);
+    }
+    return { incoming, outgoing };
+  }, [edges]);
+
+  const xReadCounts = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const cr of crossReads) {
+      let set = map.get(cr.callerPointId);
+      if (!set) {
+        set = new Set();
+        map.set(cr.callerPointId, set);
+      }
+      set.add(cr.targetPointId);
+    }
+    return map;
+  }, [crossReads]);
+
+  const statusCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: points.length };
+    for (const p of points) {
+      counts[p.status] = (counts[p.status] ?? 0) + 1;
+    }
+    return counts;
+  }, [points]);
+
+  const filteredPoints = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return points.filter((p) => {
+      if (focusedTaskId && p.taskId !== focusedTaskId) return false;
+      if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        p.title.toLowerCase().includes(q) ||
+        p.prompt.toLowerCase().includes(q) ||
+        (p.conclusion?.summary ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [points, focusedTaskId, statusFilter, search]);
+
+  const grouped = useMemo(() => {
+    const sortedTasks = [...tasks].sort((a, b) => {
+      if (a.position !== b.position) return a.position - b.position;
+      return a.createdAt.localeCompare(b.createdAt);
+    });
+
+    const groups: { taskId: string; title: string; items: Point[] }[] = [];
+    const knownIds = new Set(sortedTasks.map((t) => t.id));
+
+    for (const t of sortedTasks) {
+      const items = filteredPoints.filter((p) => p.taskId === t.id);
+      if (items.length > 0) {
+        groups.push({ taskId: t.id, title: t.title, items });
+      }
+    }
+
+    const orphans = filteredPoints.filter((p) => !knownIds.has(p.taskId));
+    if (orphans.length > 0) {
+      groups.push({
+        taskId: '__unassigned__',
+        title: '未分组探索点',
+        items: orphans,
+      });
+    }
+
+    return groups;
+  }, [tasks, filteredPoints]);
+
+  const flatOrder = useMemo(
+    () => grouped.flatMap((g) => g.items.map((p) => p.id)),
+    [grouped],
+  );
+
+  const handleRowKeyDown = (
+    e: React.KeyboardEvent<HTMLTableRowElement>,
+    pointId: string,
+  ) => {
+    const idx = flatOrder.indexOf(pointId);
+    if (e.key === 'ArrowDown' && idx >= 0 && idx < flatOrder.length - 1) {
+      e.preventDefault();
+      const nextId = flatOrder[idx + 1]!;
+      rowRefs.current.get(nextId)?.focus();
+    } else if (e.key === 'ArrowUp' && idx > 0) {
+      e.preventDefault();
+      const prevId = flatOrder[idx - 1]!;
+      rowRefs.current.get(prevId)?.focus();
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onSelectPoint(pointId);
+    }
+  };
+
+  return (
+    <div
+      style={{
+        flex: 1,
+        overflowY: 'auto',
+        padding: '20px 24px 48px',
+      }}
+    >
+      <div
+        style={{
+          maxWidth: 1120,
+          margin: '0 auto',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 16,
+        }}
+      >
+        {/* Compact Filter Bar */}
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {STATUS_FILTERS.filter(
+              (f) => f.key === 'all' || (statusCounts[f.key] ?? 0) > 0,
+            ).map((f) => {
+              const active = statusFilter === f.key;
+              return (
+                <button
+                  key={f.key}
+                  type="button"
+                  className={`tf-btn tf-btn-sm ${active ? 'tf-btn-primary' : ''}`}
+                  onClick={() => setStatusFilter(f.key)}
+                >
+                  <span>{f.label}</span>
+                  <span className="tf-mono tf-tabular" style={{ opacity: 0.78 }}>
+                    {statusCounts[f.key] ?? 0}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div style={{ position: 'relative', width: 240, maxWidth: '100%' }}>
+            <Search
+              size={14}
+              aria-hidden="true"
+              style={{
+                position: 'absolute',
+                left: 10,
+                top: '50%',
+                transform: 'translateY(-50%)',
+                color: 'var(--color-muted)',
+                pointerEvents: 'none',
+              }}
+            />
+            <input
+              className="tf-input"
+              style={{ paddingLeft: 32, height: 30 }}
+              placeholder="筛选标题、要求或结论…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label="筛选探索点"
+            />
+          </div>
+        </div>
+
+        {/* Grouped Tables */}
+        {grouped.length === 0 ? (
+          <div
+            style={{
+              padding: '40px 16px',
+              textAlign: 'center',
+              color: 'var(--color-muted)',
+              border: '1px solid var(--color-border)',
+              borderRadius: 'var(--radius-card)',
+              background: 'var(--color-surface)',
+            }}
+          >
+            没有符合当前条件的探索点。
+          </div>
+        ) : (
+          grouped.map((group) => (
+            <div
+              key={group.taskId}
+              style={{
+                borderRadius: 'var(--radius-card)',
+                border: '1px solid var(--color-border)',
+                background: 'var(--color-surface)',
+                overflow: 'hidden',
+              }}
+            >
+              <div
+                style={{
+                  padding: '10px 14px',
+                  borderBottom: '1px solid var(--color-border)',
+                  background: 'var(--color-canvas)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                }}
+              >
+                <span style={{ fontWeight: 600, fontSize: 'var(--text-body)' }}>
+                  {group.title}
+                </span>
+                <span
+                  className="tf-mono tf-tabular"
+                  style={{
+                    fontSize: 'var(--text-caption)',
+                    color: 'var(--color-muted)',
+                  }}
+                >
+                  {group.items.length} 个探索点
+                </span>
+              </div>
+
+              <div style={{ overflowX: 'auto' }}>
+                <table
+                  style={{
+                    width: '100%',
+                    borderCollapse: 'collapse',
+                    textAlign: 'left',
+                  }}
+                >
+                  <thead>
+                    <tr
+                      style={{
+                        borderBottom: '1px solid var(--color-border)',
+                        fontSize: 'var(--text-caption)',
+                        color: 'var(--color-muted)',
+                      }}
+                    >
+                      <th style={{ padding: '8px 14px', fontWeight: 500, width: 112 }}>
+                        状态
+                      </th>
+                      <th style={{ padding: '8px 14px', fontWeight: 500 }}>
+                        探索点与结论摘要
+                      </th>
+                      <th style={{ padding: '8px 14px', fontWeight: 500, width: 112 }}>
+                        执行器
+                      </th>
+                      <th style={{ padding: '8px 14px', fontWeight: 500, width: 100 }}>
+                        锁定 / 跨读
+                      </th>
+                      <th style={{ padding: '8px 14px', fontWeight: 500, width: 92 }}>
+                        依赖 / 版本
+                      </th>
+                      <th
+                        style={{
+                          padding: '8px 14px',
+                          fontWeight: 500,
+                          width: 96,
+                          textAlign: 'right',
+                        }}
+                      >
+                        操作
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {group.items.map((point) => {
+                      const live = isPointLive(point, liveRunIds);
+                      const statusMeta = getStatusPresentation(point.status, live);
+                      const selected = selectedPointId === point.id;
+                      const inCount = depCounts.incoming.get(point.id) ?? 0;
+                      const outCount = depCounts.outgoing.get(point.id) ?? 0;
+                      const xCount = xReadCounts.get(point.id)?.size ?? 0;
+                      const isBusy = busyId === point.id;
+
+                      const snippet =
+                        point.status === 'needs_human' &&
+                        point.pendingQuestion?.question
+                          ? point.pendingQuestion.question
+                          : point.status === 'stale' && point.staleReason
+                            ? point.staleReason
+                            : point.conclusion?.summary || point.prompt;
+
+                      return (
+                        <tr
+                          key={point.id}
+                          ref={(el) => {
+                            if (el) rowRefs.current.set(point.id, el);
+                            else rowRefs.current.delete(point.id);
+                          }}
+                          tabIndex={0}
+                          onClick={() => onSelectPoint(point.id)}
+                          onKeyDown={(e) => handleRowKeyDown(e, point.id)}
+                          style={{
+                            borderBottom: '1px solid var(--color-border)',
+                            cursor: 'pointer',
+                            background: selected
+                              ? 'var(--color-surface-soft)'
+                              : 'transparent',
+                          }}
+                        >
+                          <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                fontSize: 'var(--text-caption)',
+                              }}
+                            >
+                              <span className={`tf-dot ${statusMeta.dotClass}`} />
+                              <span>{statusMeta.label}</span>
+                            </span>
+                          </td>
+
+                          <td style={{ padding: '10px 14px', maxWidth: 420 }}>
+                            <div
+                              className="tf-clamp-1"
+                              style={{ fontWeight: 500, color: 'var(--color-ink)' }}
+                            >
+                              {point.title}
+                            </div>
+                            <div
+                              className="tf-clamp-1"
+                              style={{
+                                fontSize: 'var(--text-caption)',
+                                color:
+                                  point.status === 'needs_human' ||
+                                  point.status === 'stale'
+                                    ? 'var(--color-stale)'
+                                    : 'var(--color-muted)',
+                                marginTop: 2,
+                              }}
+                            >
+                              {snippet}
+                            </div>
+                          </td>
+
+                          <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
+                            <span className="tf-badge tf-mono">
+                              {getHarnessShortName(point.harness)}
+                            </span>
+                          </td>
+
+                          <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              {point.lockedByHuman && (
+                                <span
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    color: 'var(--color-muted)',
+                                  }}
+                                  title="人工已锁定"
+                                  aria-label="人工已锁定"
+                                >
+                                  <Lock size={12} />
+                                </span>
+                              )}
+                              {xCount > 0 && (
+                                <span
+                                  className="tf-badge tf-badge-xread tf-mono"
+                                  title={`已读取 ${xCount} 个上游 Session`}
+                                >
+                                  <BookOpen size={11} />
+                                  {xCount}
+                                </span>
+                              )}
+                              {!point.lockedByHuman && xCount === 0 && (
+                                <span style={{ color: 'var(--color-faint)' }}>—</span>
+                              )}
+                            </div>
+                          </td>
+
+                          <td
+                            className="tf-mono tf-tabular"
+                            style={{
+                              padding: '10px 14px',
+                              whiteSpace: 'nowrap',
+                              fontSize: 'var(--text-caption)',
+                              color: 'var(--color-muted)',
+                            }}
+                          >
+                            {inCount}→{outCount} · v{point.version}
+                          </td>
+
+                          <td
+                            style={{
+                              padding: '10px 14px',
+                              textAlign: 'right',
+                              whiteSpace: 'nowrap',
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {live ? (
+                              <button
+                                type="button"
+                                className="tf-btn tf-btn-sm tf-btn-danger"
+                                disabled={isBusy}
+                                onClick={async () => {
+                                  setBusyId(point.id);
+                                  try {
+                                    await onStopPoint(point.id);
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                              >
+                                <Square size={11} />
+                                <span>停止</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="tf-btn tf-btn-sm"
+                                disabled={isBusy}
+                                onClick={async () => {
+                                  setBusyId(point.id);
+                                  try {
+                                    await onRunPoint(point.id, 'fresh');
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                              >
+                                <Play size={11} />
+                                <span>运行</span>
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}

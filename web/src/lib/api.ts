@@ -1,0 +1,535 @@
+import { useEffect, useRef, useState } from 'react';
+import type {
+  Edge,
+  Goal,
+  GoalGraphSnapshot,
+  GraphPatchOp,
+  HarnessKind,
+  HarnessStatus,
+  NativeSessionSummary,
+  PlanResult,
+  Point,
+  PointConclusion,
+  PointContextPlan,
+  PointStatus,
+  Run,
+  SessionView,
+  Task,
+  TrifoldSseEvent,
+} from '../../../shared/types.ts';
+
+export interface HealthResponse {
+  ok: boolean;
+  harnesses: HarnessStatus[];
+  dataDir: string;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail?: unknown;
+
+  constructor(message: string, status: number, detail?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(path, {
+    ...init,
+    headers,
+  });
+
+  const contentType = res.headers.get('content-type') ?? '';
+  let payload: unknown = null;
+  if (contentType.includes('application/json')) {
+    payload = await res.json().catch(() => null);
+  } else {
+    const text = await res.text().catch(() => '');
+    payload = text || null;
+  }
+
+  if (!res.ok) {
+    const errObj =
+      payload && typeof payload === 'object'
+        ? (payload as Record<string, unknown>)
+        : null;
+    const message =
+      (typeof errObj?.error === 'string' && errObj.error) ||
+      (typeof errObj?.message === 'string' && errObj.message) ||
+      (typeof payload === 'string' && payload.trim()) ||
+      `请求失败 (${res.status})`;
+    throw new ApiError(message, res.status, payload);
+  }
+
+  return payload as T;
+}
+
+export function fetchHealth(): Promise<HealthResponse> {
+  return requestJson<HealthResponse>('/api/health');
+}
+
+export function fetchGoals(): Promise<{ goals: Goal[] }> {
+  return requestJson<{ goals: Goal[] }>('/api/goals');
+}
+
+export function createGoal(body: {
+  title: string;
+  description?: string;
+  cwd?: string;
+}): Promise<{ goal: Goal }> {
+  return requestJson<{ goal: Goal }>('/api/goals', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export function updateGoal(
+  goalId: string,
+  body: {
+    title?: string;
+    description?: string;
+    cwd?: string;
+  },
+): Promise<{ goal: Goal; staledPointIds?: string[] }> {
+  return requestJson<{ goal: Goal; staledPointIds?: string[] }>(
+    `/api/goals/${encodeURIComponent(goalId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function deleteGoal(goalId: string): Promise<{ ok: true }> {
+  return requestJson<{ ok: true }>(`/api/goals/${encodeURIComponent(goalId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function fetchGoalGraph(goalId: string): Promise<GoalGraphSnapshot> {
+  return requestJson<GoalGraphSnapshot>(
+    `/api/goals/${encodeURIComponent(goalId)}/graph`,
+  );
+}
+
+export function createTask(
+  goalId: string,
+  body: { title: string; description?: string },
+): Promise<{ task: Task }> {
+  return requestJson<{ task: Task }>(
+    `/api/goals/${encodeURIComponent(goalId)}/tasks`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function createPoint(
+  goalId: string,
+  body: {
+    taskId: string;
+    title: string;
+    prompt: string;
+    lockedByHuman?: boolean;
+    harness?: HarnessKind;
+    model?: string | null;
+    dependsOn?: string[];
+  },
+): Promise<{ point: Point; edges: Edge[] }> {
+  return requestJson<{ point: Point; edges: Edge[] }>(
+    `/api/goals/${encodeURIComponent(goalId)}/points`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function updatePoint(
+  pointId: string,
+  body: {
+    title?: string;
+    prompt?: string;
+    lockedByHuman?: boolean;
+    harness?: HarnessKind;
+    model?: string | null;
+    status?: PointStatus;
+    conclusion?: PointConclusion | null;
+    taskId?: string;
+  },
+): Promise<{ point: Point; staledPointIds: string[] }> {
+  return requestJson<{ point: Point; staledPointIds: string[] }>(
+    `/api/points/${encodeURIComponent(pointId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function deletePoint(pointId: string): Promise<{ ok: true }> {
+  return requestJson<{ ok: true }>(
+    `/api/points/${encodeURIComponent(pointId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
+export function answerPoint(
+  pointId: string,
+  body: {
+    answer: string;
+    rerunPoint?: boolean;
+  },
+): Promise<{ point: Point; staledPointIds: string[]; run?: Run }> {
+  return requestJson<{ point: Point; staledPointIds: string[]; run?: Run }>(
+    `/api/points/${encodeURIComponent(pointId)}/answer`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function forkPoint(
+  pointId: string,
+  body?: {
+    title?: string;
+    prompt?: string;
+    harness?: HarnessKind;
+    model?: string | null;
+  },
+): Promise<{ point: Point; edges: Edge[] }> {
+  return requestJson<{ point: Point; edges: Edge[] }>(
+    `/api/points/${encodeURIComponent(pointId)}/fork`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    },
+  );
+}
+
+export function createEdge(
+  goalId: string,
+  body: {
+    fromPointId: string;
+    toPointId: string;
+  },
+): Promise<{ edge: Edge }> {
+  return requestJson<{ edge: Edge }>(
+    `/api/goals/${encodeURIComponent(goalId)}/edges`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function deleteEdge(edgeId: string): Promise<{ ok: true }> {
+  return requestJson<{ ok: true }>(`/api/edges/${encodeURIComponent(edgeId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function runPoint(
+  pointId: string,
+  body?: {
+    mode?: 'auto' | 'fresh' | 'resume';
+    harness?: HarnessKind;
+    model?: string;
+    inheritFromPointId?: string | null;
+    extraInstruction?: string;
+  },
+): Promise<{ run: Run; point: Point }> {
+  return requestJson<{ run: Run; point: Point }>(
+    `/api/points/${encodeURIComponent(pointId)}/run`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    },
+  );
+}
+
+export function fetchPointContext(
+  pointId: string,
+  params?: {
+    mode?: 'auto' | 'fresh' | 'resume';
+    harness?: HarnessKind;
+    inheritFromPointId?: string | null;
+  },
+): Promise<PointContextPlan> {
+  const sp = new URLSearchParams();
+  if (params?.mode) sp.set('mode', params.mode);
+  if (params?.harness) sp.set('harness', params.harness);
+  if (params?.inheritFromPointId) sp.set('inheritFromPointId', params.inheritFromPointId);
+  const qs = sp.toString();
+  return requestJson<PointContextPlan>(
+    `/api/points/${encodeURIComponent(pointId)}/context${qs ? `?${qs}` : ''}`,
+  );
+}
+
+export function stopPoint(
+  pointId: string,
+): Promise<{ ok: true; point: Point }> {
+  return requestJson<{ ok: true; point: Point }>(
+    `/api/points/${encodeURIComponent(pointId)}/stop`,
+    {
+      method: 'POST',
+    },
+  );
+}
+
+export function runReadyPoints(
+  goalId: string,
+  body?: { includeStale?: boolean },
+): Promise<{ startedRuns: Run[]; skippedPointIds: string[] }> {
+  return requestJson<{ startedRuns: Run[]; skippedPointIds: string[] }>(
+    `/api/goals/${encodeURIComponent(goalId)}/run-ready`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    },
+  );
+}
+
+export function fetchPointSession(
+  pointId: string,
+  params?: {
+    level?: 'card' | 'index' | 'slice';
+    from?: number;
+    limit?: number;
+    query?: string;
+    runId?: string;
+  },
+): Promise<SessionView> {
+  const sp = new URLSearchParams();
+  if (params?.level) sp.set('level', params.level);
+  if (params?.from !== undefined) sp.set('from', String(params.from));
+  if (params?.limit !== undefined) sp.set('limit', String(params.limit));
+  if (params?.query) sp.set('query', params.query);
+  if (params?.runId) sp.set('runId', params.runId);
+  const qs = sp.toString();
+  return requestJson<SessionView>(
+    `/api/points/${encodeURIComponent(pointId)}/session${qs ? `?${qs}` : ''}`,
+  );
+}
+
+export function applyGoalPatch(
+  goalId: string,
+  body: { ops: GraphPatchOp[]; reason?: string },
+): Promise<{
+  createdTaskIds: string[];
+  createdPointIds: string[];
+  staledPointIds: string[];
+  snapshot?: GoalGraphSnapshot;
+}> {
+  return requestJson(`/api/goals/${encodeURIComponent(goalId)}/apply-patch`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export function planGoal(
+  goalId: string,
+  body: { instruction: string; harness?: HarnessKind; apply?: boolean },
+): Promise<PlanResult> {
+  return requestJson<PlanResult>(
+    `/api/goals/${encodeURIComponent(goalId)}/plan`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function fetchNativeSessions(params?: {
+  harness?: 'all' | HarnessKind;
+  limit?: number;
+}): Promise<{ sessions: NativeSessionSummary[] }> {
+  const sp = new URLSearchParams();
+  if (params?.harness) sp.set('harness', params.harness);
+  if (params?.limit !== undefined) sp.set('limit', String(params.limit));
+  const qs = sp.toString();
+  return requestJson<{ sessions: NativeSessionSummary[] }>(
+    `/api/native-sessions${qs ? `?${qs}` : ''}`,
+  );
+}
+
+export function importNativeSession(
+  goalId: string,
+  body: {
+    taskId: string;
+    harness: HarnessKind;
+    sessionId: string;
+    path: string;
+    title?: string;
+  },
+): Promise<{ point: Point; run: Run }> {
+  return requestJson<{ point: Point; run: Run }>(
+    `/api/goals/${encodeURIComponent(goalId)}/import-native-session`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export interface SseConnectionState {
+  connected: boolean;
+  reconnecting: boolean;
+}
+
+const NAMED_SSE_EVENTS: TrifoldSseEvent['type'][] = [
+  'graph.changed',
+  'run.started',
+  'run.event',
+  'run.completed',
+  'session.cross_read',
+  'heartbeat',
+];
+
+export function useTrifoldEvents(
+  goalId: string | null,
+  onEvent: (event: TrifoldSseEvent) => void,
+): SseConnectionState {
+  const [state, setState] = useState<SseConnectionState>({
+    connected: false,
+    reconnecting: false,
+  });
+  const onEventRef = useRef(onEvent);
+  onEventRef.current = onEvent;
+
+  useEffect(() => {
+    let closed = false;
+    let source: EventSource | null = null;
+    let retryTimer: number | null = null;
+    let backoffMs = 1000;
+
+    const url = goalId
+      ? `/api/events?goalId=${encodeURIComponent(goalId)}`
+      : '/api/events';
+
+    const dispatchRaw = (rawData: string, fallbackType?: TrifoldSseEvent['type']) => {
+      if (!rawData) return;
+      try {
+        const parsed = JSON.parse(rawData) as Partial<TrifoldSseEvent>;
+        const type = parsed.type ?? fallbackType;
+        if (!type) return;
+        onEventRef.current({
+          type,
+          goalId: parsed.goalId,
+          pointId: parsed.pointId,
+          runId: parsed.runId,
+          timestamp: parsed.timestamp ?? new Date().toISOString(),
+          payload: parsed.payload,
+        });
+      } catch {
+        // Ignore malformed SSE frames without crashing the stream
+      }
+    };
+
+    const connect = () => {
+      if (closed) return;
+      if (source) {
+        source.close();
+        source = null;
+      }
+
+      const es = new EventSource(url);
+      source = es;
+
+      es.onopen = () => {
+        if (closed) return;
+        backoffMs = 1000;
+        setState({ connected: true, reconnecting: false });
+      };
+
+      es.onmessage = (ev) => {
+        dispatchRaw(ev.data);
+      };
+
+      for (const evtName of NAMED_SSE_EVENTS) {
+        es.addEventListener(evtName, (ev) => {
+          const messageEvent = ev as MessageEvent<string>;
+          dispatchRaw(messageEvent.data, evtName);
+        });
+      }
+
+      es.onerror = () => {
+        if (closed) return;
+        es.close();
+        source = null;
+        setState({ connected: false, reconnecting: true });
+        const delay = backoffMs;
+        backoffMs = Math.min(backoffMs * 2, 10000);
+        retryTimer = window.setTimeout(connect, delay);
+      };
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
+      if (source) {
+        source.close();
+      }
+    };
+  }, [goalId]);
+
+  return state;
+}
+
+export function getErrorMessage(err: unknown): string {
+  if (err instanceof ApiError) return err.message;
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+export function formatRelativeTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const time = Date.parse(iso);
+  if (Number.isNaN(time)) return '—';
+  const diffSec = Math.round((Date.now() - time) / 1000);
+  if (diffSec < 15) return '刚刚';
+  if (diffSec < 60) return `${diffSec} 秒前`;
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} 小时前`;
+  const d = new Date(time);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+export function formatBytes(bytes: number | undefined): string {
+  if (bytes === undefined || !Number.isFinite(bytes)) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function formatDuration(ms: number | undefined): string {
+  if (ms === undefined || !Number.isFinite(ms)) return '—';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}m ${s}s`;
+}
