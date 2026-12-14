@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
+import { promisify } from 'node:util';
+import { createRequestHandler } from '../server/src/api/router.ts';
+import { getReadyPoints } from '../server/src/core/graph.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { detectHarnesses, parseAgyModelsOutput, pickDefaultModelForEffort } from '../server/src/harnesses/detect.ts';
 import {
   extractJsonFromText, parseAgyNativeTranscript, parseAgyStreamLine,
-  parseCodexNativeRollout, parseCodexStreamLine,
+  parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from '../server/src/harnesses/parsers.ts';
 
 const now = '2026-12-14T00:00:00Z';
@@ -31,8 +37,31 @@ test('Codex 0.177.4: thread, reasoning, command lifecycle, answer and usage', ()
   assert.equal(answer.events[0].timestamp, now);
   assert.equal(answer.finalMessage, 'Done');
   assert.deepEqual(parse({ type: 'turn.completed', usage: { input_tokens: 20, cached_input_tokens: 5, output_tokens: 7 } }).usage,
-    { inputTokens: 20, outputTokens: 7 });
+    { inputTokens: 20, cachedInputTokens: 5, outputTokens: 7 });
   assert.equal(parse({ type: 'turn.failed', error: { message: 'failed' } }).events[0].kind, 'error');
+});
+
+function tokenCount(total: object) {
+  return JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: {
+    total_token_usage: total, last_token_usage: { input_tokens: 1 },
+  } } });
+}
+
+test('Codex baseline uses the last complete cumulative record, not the last turn or a torn tail', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-usage-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'rollout.jsonl');
+  assert.equal(readCodexCumulativeUsage(file), null);
+  writeFileSync(file, JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: null } }));
+  assert.equal(readCodexCumulativeUsage(file), null);
+  writeFileSync(file, [
+    tokenCount({ input_tokens: 100 }),
+    tokenCount({ input_tokens: 500, cached_input_tokens: 320, output_tokens: 50 }),
+    JSON.stringify({ type: 'response_item', payload: { text: '测'.repeat(10000) } }),
+    tokenCount({ input_tokens: 900 }).slice(0, -1),
+  ].join('\n'));
+  assert.deepEqual(readCodexCumulativeUsage(file),
+    { inputTokens: 500, cachedInputTokens: 320, cacheWriteTokens: 0, outputTokens: 50 });
 });
 
 test('agy: nested step updates preserve whitespace, result is authoritative', () => {
@@ -51,6 +80,11 @@ test('agy: nested step updates preserve whitespace, result is authoritative', ()
   assert.equal(result.sessionId, 'cid');
   assert.equal(result.finalMessage, 'Hi there');
   assert.deepEqual(result.usage, { durationMs: 1250, inputTokens: 101, outputTokens: 3 });
+  assert.deepEqual(parseAgyStreamLine(JSON.stringify({
+    event: 'result', result: { status: 'SUCCESS', usage: {
+      input_tokens: 80, cache_read_input_tokens: 0, cache_creation_input_tokens: 14, cost_usd: 0.003,
+    } },
+  })).usage, { inputTokens: 80, cachedInputTokens: 0, cacheWriteTokens: 14, costUsd: 0.003 });
   const failure = parseAgyStreamLine('{"event":"result","result":{"status":"ERROR","response":"timeout"}}');
   assert.equal(failure.events[0].kind, 'error');
   assert.equal(failure.finalMessage, undefined);
@@ -108,7 +142,7 @@ test('detection discovers harnesses dynamically without hardcoded private models
   }
 });
 
-function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN') {
+function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://localhost:4319') {
   const dir = mkdtempSync(join(tmpdir(), 'trifold-run-'));
   const store = new TrifoldStore(dir);
   const bus = new TrifoldEventBus();
@@ -123,7 +157,7 @@ function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN') {
   });
   const goalId = store.createGoal({ title: 'Goal', cwd: dir }).id;
   const taskId = store.createTask({ goalId, title: 'Task' }).id;
-  const runner = new HarnessRunner({ store, eventBus: bus, apiUrl: 'http://localhost:4319', cliPath: 'trifold' });
+  const runner = new HarnessRunner({ store, eventBus: bus, apiUrl, cliPath: 'trifold' });
   const completed = new Promise<void>(resolve => {
     const publish = bus.publish.bind(bus);
     bus.publish = event => {
@@ -132,6 +166,172 @@ function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN') {
     };
   });
   return { goalId, taskId, store, bus, bin, runner, completed };
+}
+
+function isolateHome(t: TestContext, home: string) {
+  const previous = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+  });
+}
+
+function seedCodexRollout(t: TestContext, home: string) {
+  isolateHome(t, home);
+  const dir = join(home, '.codex/sessions/2026/01/01');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'rollout-test-parent.jsonl');
+  writeFileSync(path, tokenCount({
+    input_tokens: 100000, cached_input_tokens: 90000, cache_write_tokens: 30, output_tokens: 500,
+  }) + '\n');
+  return path;
+}
+
+for (const strategy of ['fork', 'append', 'resume'] as const) {
+  test(`Codex ${strategy} subtracts the pre-spawn rollout once and preserves run-local telemetry`, async t => {
+    const { goalId, taskId, store, bin, runner, completed } = fixture(t);
+    const path = seedCodexRollout(t, store.dataDir);
+    const total = { input_tokens: 114632, cached_input_tokens: 104592, cache_write_tokens: 20, output_tokens: 525 };
+    const parent = store.createPoint({ goalId, taskId, title: 'Parent', prompt: 'Seed' }).point;
+    store.updatePointRuntime(parent.id, { status: 'done', nativeSessionId: 'parent' });
+    const target = strategy === 'resume' ? parent :
+      store.createPoint({ goalId, taskId, title: 'Child', prompt: 'Continue', dependsOn: [parent.id] }).point;
+    writeFileSync(bin, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[1] !== '${strategy === 'fork' ? 'fork' : 'resume'}' || args.at(-2) !== 'parent') process.exit(2);
+if (args[args.indexOf('-m') + 1] !== 'test-model') process.exit(3);
+if (args[1] === 'resume') require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(tokenCount(total))});
+const send = row => console.log(JSON.stringify(row));
+send({type:'thread.started',thread_id:args[1] === 'fork' ? 'child' : 'parent'});
+send({type:'item.completed',item:{type:'agent_message',text:'OK'}});
+send({type:'turn.completed',usage:{...${JSON.stringify(total)},cost_usd:0.12}});
+`, { mode: 0o755 });
+    const { run } = await runner.startPointRun({
+      pointId: target.id, model: 'test-model',
+      ...(strategy === 'resume' ? { mode: 'resume' } : { inheritStrategy: strategy }),
+    });
+    await completed;
+    const saved = store.getRun(run.id)!;
+    assert.equal(saved.status, 'done', saved.error ?? '');
+    const { ttftMs, durationMs, ...counts } = saved.usage!;
+    assert.ok(ttftMs !== undefined && durationMs !== undefined && durationMs >= ttftMs);
+    assert.deepEqual(counts, { inputTokens: 14632, cachedInputTokens: 14592, cacheWriteTokens: 0, outputTokens: 25, costUsd: 0.12 });
+    assert.equal((100 * counts.cachedInputTokens / counts.inputTokens).toFixed(1), '99.7');
+  });
+}
+
+test('Codex resume leaves smaller turn-local counters and missing fields untouched', async t => {
+  const { goalId, taskId, store, bin, runner, completed } = fixture(t);
+  seedCodexRollout(t, store.dataDir);
+  const { point } = store.createPoint({ goalId, taskId, title: 'Resume', prompt: 'Continue' });
+  store.updatePointRuntime(point.id, { nativeSessionId: 'parent' });
+  writeFileSync(bin, `#!/usr/bin/env node
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:40,output_tokens:3}}));
+`, { mode: 0o755 });
+  const { run } = await runner.startPointRun({ pointId: point.id, mode: 'resume' });
+  await completed;
+  const { ttftMs, durationMs, ...counts } = store.getRun(run.id)!.usage!;
+  assert.deepEqual(counts, { inputTokens: 40, outputTokens: 3 });
+});
+
+test('KV benchmark runs matching strategies through an isolated server and preserves missing telemetry', async t => {
+  const { bin, store } = fixture(t);
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const agy = args.includes('stream-json');
+const fork = args[1] === 'fork';
+const append = agy ? args.includes('--conversation') : args[1] === 'resume';
+const inherited = fork || append;
+const prompt = agy ? args.at(-1) : fs.readFileSync(0, 'utf8');
+const send = row => console.log(JSON.stringify(row));
+if (!process.env.TRIFOLD_API_URL.endsWith(':' + process.env.TRIFOLD_PORT)) process.exit(2);
+const seed = prompt.includes('Seed the lookup table');
+if (seed) fs.writeFileSync('table', prompt);
+if (inherited && (agy ? args[args.indexOf('--conversation') + 1] : args.at(-2)) !== 'seed') process.exit(3);
+if (inherited && prompt.includes('K017=')) process.exit(4);
+const source = inherited ? fs.readFileSync('table', 'utf8') : prompt;
+const lookup = key => source.split(key + '=')[1].split('\\n')[0];
+const answer = seed ? 'READY' : lookup('K017') + ':' + lookup('K143');
+if (agy) {
+  send({event:'init',conversation_id:seed || append ? 'seed' : 'fresh',init:{}});
+  send({event:'result',result:{status:'SUCCESS',response:answer}});
+} else {
+  send({type:'thread.started',thread_id:seed || append ? 'seed' : fork ? 'branch' : 'fresh'});
+  send({type:'item.completed',item:{type:'agent_message',text:answer}});
+  send({type:'turn.completed',usage:{input_tokens:100,cached_input_tokens:append ? 90 : fork ? 80 : 0}});
+}
+`, { mode: 0o755 });
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    'scripts/bench-kv-cache.mjs', '--harness', 'all', '--trials', '2', '--effort', 'low', '--json',
+  ], { env: { ...process.env, HOME: store.dataDir, TRIFOLD_AGY_BIN: bin }, timeout: 20_000 });
+  assert.ok(!stdout.includes(store.dataDir));
+  const report = JSON.parse(stdout);
+  assert.equal(report.warmups.length, 4);
+  assert.deepEqual(report.samples.map((s: { strategy: string }) => s.strategy),
+    ['fresh', 'fork_upstream', 'append_upstream', 'fresh', 'fork_upstream', 'append_upstream',
+      'fresh', 'append_upstream', 'fresh', 'append_upstream']);
+  assert.deepEqual(report.summary.map((s: { harness: string; strategy: string }) => [s.harness, s.strategy]), [
+    ['codex', 'fresh'], ['codex', 'fork_upstream'], ['codex', 'append_upstream'], ['agy', 'fresh'], ['agy', 'append_upstream'],
+  ]);
+  assert.deepEqual(report.summary.map((s: { means: { hitRate: number | null } }) => s.means.hitRate), [0, 0.8, 0.9, null, null]);
+  assert.deepEqual(report.summary.map((s: { observed: { hitRate: number } }) => s.observed.hitRate), [2, 2, 2, 0, 0]);
+  for (const group of report.summary) {
+    assert.equal(group.attempts, 2);
+    assert.equal(group.passRate, 1);
+  }
+});
+
+for (const source of ['stream_extract', 'agent_commit'] as const) {
+  for (const change of ['upstream version', 'upstream status', 'own prompt'] as const) {
+    test(`${source} retains the result but blocks C after B's ${change} changes`, async t => {
+      const server = createServer().listen(0, '127.0.0.1');
+      t.after(() => server.close());
+      await once(server, 'listening');
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const apiUrl = 'http://127.0.0.1:' + address.port;
+      const { goalId, taskId, store, bus, bin, runner, completed } = fixture(t, 'TRIFOLD_CODEX_BIN', apiUrl);
+      server.on('request', createRequestHandler({ store, runner, eventBus: bus, apiUrl, staticDir: store.dataDir }));
+      const create = (title: string, ...dependsOn: string[]) =>
+        store.createPoint({ goalId, taskId, title, prompt: title, dependsOn }).point.id;
+      const a = create('A'), b = create('B', a), c = create('C', b);
+      store.updatePoint(a, { status: 'done', bumpVersion: true });
+      writeFileSync(bin, `#!/usr/bin/env node
+const send = row => console.log(JSON.stringify(row));
+send({type:'thread.started',thread_id:'test-session'});
+async function finish() {
+  if (${source === 'agent_commit'}) {
+    const url = process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit';
+    const res = await fetch(url, {method:'POST',body:JSON.stringify({summary:'audit'})});
+    if (!res.ok || (await res.json()).point.status !== 'stale') process.exit(1);
+  }
+  send({type:'item.completed',item:{type:'agent_message',text:'stream'}});
+}
+finish();
+`, { mode: 0o755 });
+      const { run } = await runner.startPointRun({ pointId: b });
+      assert.deepEqual(run.upstreamVersions, { [a]: 2 });
+      assert.equal(run.pointVersion, 1);
+      // No await here: change the input before Node can process child stdout or the HTTP commit.
+      if (change === 'upstream version') store.updatePoint(a, { prompt: 'new', bumpVersion: true });
+      if (change === 'upstream status') store.updatePoint(a, { status: 'pending' });
+      if (change === 'own prompt') store.updatePoint(b, { prompt: 'revised', lockedByHuman: true, bumpVersion: true });
+      await completed;
+      const result = store.getPoint(b)!;
+      assert.equal(store.getRun(run.id)?.status, 'done');
+      assert.equal(result.status, 'stale');
+      assert.ok(result.staleReason);
+      assert.equal(result.conclusion?.source, source);
+      assert.equal(result.conclusion?.summary, source === 'agent_commit' ? 'audit' : 'stream');
+      assert.equal(result.prompt, change === 'own prompt' ? 'revised' : 'B');
+      assert.equal(result.sessionVersion, result.version);
+      const ready = getReadyPoints(store.listPoints(goalId), store.listEdges(goalId), true);
+      assert.ok(!ready.some(p => p.id === c));
+    });
+  }
 }
 
 test('runner coalesces interleaved AGY deltas, publishes indexed events and propagates staleness', async t => {
@@ -157,9 +357,32 @@ send({event:'result',result:{status:'SUCCESS',response:'Hi'}});
   assert.equal(publish.mock.calls.filter(c => c.arguments[0].type === 'run.event').length, events.length);
   assert.equal(store.getRun(run.id)?.status, 'done');
   assert.equal(store.getPoint(p.id)?.nativeSessionId, 'test-cid');
+  assert.equal(store.getPoint(p.id)?.sessionVersion, store.getPoint(p.id)?.version);
   assert.equal(store.getPoint(p.id)?.conclusion?.summary, 'Hi');
   assert.equal(store.getPoint(b.id)?.status, 'stale');
   assert.deepEqual(runner.getLiveRunIds(), []);
+});
+
+test('TTFT starts at spawn, ignores system frames and measures the first delta before AGY flush', async t => {
+  const { goalId, taskId, store, bus, bin, runner, completed } = fixture(t, 'TRIFOLD_AGY_BIN');
+  writeFileSync(bin, `#!/usr/bin/env node
+const send = row => console.log(JSON.stringify(row));
+send({event:'init',init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'ACTIVE',step_type:'agent_response',text_delta:'OK'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'system',text:'metadata'}});
+send({event:'result',result:{status:'SUCCESS',response:'OK',usage:{cached_input_tokens:8},duration_seconds:90}});
+`, { mode: 0o755 });
+  let clock = 100;
+  t.mock.method(performance, 'now', () => clock);
+  const publish = bus.publish.bind(bus);
+  t.mock.method(bus, 'publish', (e: Parameters<typeof bus.publish>[0]) => {
+    if (e.type === 'run.event') clock += 10;
+    publish(e);
+  });
+  const { point } = store.createPoint({ goalId, taskId, title: 'Timing', prompt: 'Test', harness: 'agy' });
+  const { run } = await runner.startPointRun({ pointId: point.id });
+  await completed;
+  assert.deepEqual(store.getRun(run.id)?.usage, { cachedInputTokens: 8, ttftMs: 10, durationMs: 30 });
 });
 
 test('Codex retries only a rejected --json resume and reads the prompt on stdin', async t => {
@@ -168,6 +391,7 @@ test('Codex retries only a rejected --json resume and reads the prompt on stdin'
   store.updatePointRuntime(point.id, { nativeSessionId: 'resume-id' });
   writeFileSync(bin, `#!/usr/bin/env node
 if (!process.argv.includes('sandbox_workspace_write.network_access=true')) process.exit(1);
+if (!process.argv.includes('--skip-git-repo-check')) process.exit(3);
 if (process.argv.at(-2) !== 'resume-id' || process.argv.at(-1) !== '-') process.exit(1);
 if (process.argv.includes('--json')) {
   console.error("error: unexpected argument '--json' found");
@@ -236,12 +460,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 
 test('native discovery and import expose a card and full events without accepting unrelated files', async t => {
   const { goalId, taskId, store, bus, runner } = fixture(t);
-  const previous = process.env.HOME;
-  process.env.HOME = store.dataDir;
-  t.after(() => {
-    if (previous === undefined) delete process.env.HOME;
-    else process.env.HOME = previous;
-  });
+  isolateHome(t, store.dataDir);
   assert.deepEqual(await runner.listNativeSessions(), []);
   const dir = join(store.dataDir, '.codex/sessions/2026/12/14');
   mkdirSync(dir, { recursive: true });
@@ -259,6 +478,7 @@ test('native discovery and import expose a card and full events without acceptin
   const { point, run } = await runner.importNativeSession({ ...session, goalId, taskId });
   assert.equal(point.prompt, 'Task input');
   assert.equal(point.lastRunId, run.id);
+  assert.equal(point.sessionVersion, point.version);
   const view = bus.buildSessionView({ point, run, crossReads: [], level: 'card' });
   assert.equal(view.card.lockedByHuman, false);
   assert.equal(view.card.conclusion?.source, 'native_import');

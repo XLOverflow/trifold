@@ -17,10 +17,25 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 ### Antifragility
 - **Human lock sovereignty**: When `Point.lockedByHuman === true`, `applyGraphPatch` (`server/src/core/graph.ts`) silently ignores `title`/`prompt` changes and `planGraph` instructs planners not to alter them. Human `PATCH /api/points/:id` changing `prompt` auto-sets `lockedByHuman: true`; `POST /api/points/:id/answer` always sets `lockedByHuman: true`.
 - **Transactional storage & crash safety**: SQLite (`server/src/core/store.ts`) runs `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;` with `STRICT` tables and `BEGIN IMMEDIATE` transactions. Cross-process JSONL session appends (`server/src/core/events.ts`) serialize index allocation via `.events-lock.sqlite` and recover from torn trailing lines.
-- **Causal stale propagation**:
-  - Changing `Goal.description` marks all `done`/`needs_human` points in that goal `stale` (`propagateGoalStale`).
-  - Changing `Point.prompt`/`conclusion`, committing (`agent/commit`), answering (`answer`), `update_point` semantic patch, or stream-extracted run completion bumps `Point.version` and marks all transitive `done`/`needs_human` descendants `stale` (`propagateStale`).
+- **Causal consistency** (V0.4):
+  - Changing `Goal.description` invalidates completed work goal-wide. Semantic point changes bump `Point.version` and invalidate completed descendants transitively, including across pending nodes. Preserve `needs_human` gates with unfinished inputs or no prior work (v1, no conclusion or active/last run).
+  - Capture `Run.pointVersion` and direct `upstreamVersions` from the compiled context. Both stream completion and agent commit validate the same snapshot in a SQLite write transaction. Changed point version, dependency set, upstream version or non-`done` input means `stale` with a reason and an auditable conclusion, **not** `done`. Check Point status, not just Run success.
+- **Session fidelity**: `Point.sessionVersion` tracks the native session, not later human edits. Preserve explicit sync deltas when inheriting or resuming. `kvCacheAttempted` is intent, not a hit. Use measured `Run.usage`; missing counters are not zeros.
+- **Bounded cross-reads**: use L0 card, L1 index, then `--event-index N` for one event. Limit text with `--max-chars N`; raw payloads are opt-in. See the [playbook](docs/agent-playbook.md) for paging and measurement rules.
 - **Truthful liveness**: `GoalGraphSnapshot.liveRunIds` reflects only live entries in `HarnessRunner.activeProcesses`. Startup calls `store.reconcileOrphanedRuns()` to mark crashed `running` runs `interrupted` and their points `failed`. Subprocesses spawn in detached process groups (`-pid` termination: `SIGTERM` -> 3s -> `SIGKILL`).
+
+### Native session selection
+`GET /api/points/:id/context` (query) and `POST /api/points/:id/run` (JSON) accept `inheritStrategy`: `auto` (default), `append`, or `fork`; invalid values return 400. In `mode=auto`, apply the first matching row:
+
+| Selected direct upstream | Codex | AGY |
+| --- | --- | --- |
+| No matching native session, or another Point besides the source and target shares its ID | `fresh` | `fresh` |
+| Explicit `append` | `append_upstream` | `append_upstream` |
+| Explicit `fork` | `fork_upstream` | `fresh` |
+| Same Task and exactly one outgoing edge | `append_upstream` | `append_upstream` |
+| Fan-out or cross-Task | `fork_upstream` | `fresh` |
+
+`mode=fresh` never inherits; `mode=resume` continues the Point's own matching session. Append mutates the upstream thread; fork creates an isolated branch. For Codex fork/resume, the runner snapshots cumulative usage **before spawn** and deducts it once when the returned input count covers the baseline. Aggregate persisted `Run.usage`, not raw stream totals. See [selection and accounting](docs/agent-playbook.md#12-context-compilation--kv-cache-reuse-get-apipointsidcontext).
 
 ### Canonical Enums & TypeScript Rules
 - `HarnessKind`: `'codex' | 'agy'` (default `'codex'`).
@@ -38,7 +53,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 | `server/src/index.ts` | Server bootstrap (`startServer`), env bindings (`TRIFOLD_HOST`, `TRIFOLD_PORT`/`PORT`), orphan reconciliation, starter seeding, static `dist/web` mount. |
 | `server/src/api/router.ts` | HTTP REST + SSE (`/api/events`) handler, static SPA fallback, stale triggers, human-answer and agent `commit`/`ask-human` endpoints. |
 | `server/src/api/seed.ts` | `ensureStarterGoal`: seeds one runnable starter goal only when DB has zero goals. |
-| `server/src/core/store.ts` | `TrifoldStore` over `node:sqlite` (`DatabaseSync`), V0.1->V0.2 migrations, transactions, snapshots. |
+| `server/src/core/store.ts` | `TrifoldStore` over `node:sqlite` (`DatabaseSync`), idempotent legacy and V0.4 snapshot migrations, transactions, snapshots. |
 | `server/src/core/graph.ts` | DAG cycle detection, downstream BFS, `propagateStale`, `propagateGoalStale`, `getReadyPoints`, `forkPoint`, `isGraphPatchOp`, transactional `applyGraphPatch`. |
 | `server/src/core/context-compiler.ts` | `planPointContext` / `compilePointPrompt`: session strategy (`fresh`, `fork_upstream`, `append_upstream`, `resume_self`) and upstream delivery (`inherited_prefix`, `inline_text`, `card_and_read`). |
 | `server/src/core/events.ts` | `TrifoldEventBus`: SSE fan-out + 15s heartbeat, locked JSONL event append, progressive L0/L1/L2 `buildSessionView`. |
@@ -60,6 +75,8 @@ npm run typecheck   # tsc --noEmit (strict, shared + server + web + tests)
 npm test            # node --experimental-strip-types --test tests/*.test.ts
 npm run build:web   # vite build --config web/vite.config.ts -> dist/web/
 ```
+
+The test suite verifies the benchmark with isolated stub executables. For an **authorized, billable** run, see [KV-cache comparison](docs/agent-playbook.md#14-kv-cache-comparison). Keep Codex in fresh → fork → append order and AGY in fresh → append order so a fork never copies an appended seed. Never use stub metrics as evidence.
 
 Runtime & dev:
 - `npm start` or `node bin/trifold.mjs serve` — serve API + `dist/web/` on `http://127.0.0.1:4319`.

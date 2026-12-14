@@ -119,20 +119,31 @@ test('staleness crosses pending nodes; goal changes cover all branches', t => {
   const a = point('A'), b = point('B', a), c = point('C', b), d = point('D'), e = point('E');
   store.createEdge({ goalId, fromPointId: c.id, toPointId: d.id });
   for (const p of [a, c, e]) store.updatePoint(p.id, { status: 'done', conclusion });
-  store.updatePoint(d.id, { status: 'needs_human', lockedByHuman: true, pendingQuestion: {
+  const gate = store.updatePoint(d.id, { status: 'needs_human', lockedByHuman: true, pendingQuestion: {
     question: 'Proceed?', options: [], askedAt: 'today',
   } });
-  assert.deepEqual(propagateStale(store, a.id, 'Changed input'), [c.id, d.id]);
+  assert.deepEqual(propagateStale(store, a.id, 'Changed input'), [c.id]);
   assert.equal(store.getPoint(a.id)?.status, 'done');
   assert.equal(store.getPoint(b.id)?.status, 'pending');
   assert.equal(store.getPoint(c.id)?.status, 'stale');
   assert.deepEqual(store.getPoint(c.id)?.conclusion, conclusion);
-  assert.equal(store.getPoint(d.id)?.staleReason, 'Changed input');
-  assert.equal(store.getPoint(d.id)?.lockedByHuman, true);
+  assert.deepEqual(store.getPoint(d.id), gate);
   assert.equal(store.getPoint(e.id)?.status, 'done');
   assert.deepEqual(propagateStale(store, a.id, 'Again'), []);
   assert.deepEqual(propagateGoalStale(store, goalId, 'Policy'), [a.id, e.id]);
-  assert.equal(store.getPoint(d.id)?.staleReason, 'Changed input');
+  assert.deepEqual(store.getPoint(d.id), gate);
+});
+
+test('a previously reached gate only goes stale when all its inputs were ready', t => {
+  const { store, point } = fixture(t);
+  const a = point('A'), b = point('B'), gate = point('Gate', a, b);
+  store.updatePoint(a.id, { status: 'done' });
+  const waiting = store.updatePoint(gate.id, { status: 'needs_human', conclusion, bumpVersion: true });
+  assert.deepEqual(propagateStale(store, a.id, 'First input'), []);
+  assert.deepEqual(store.getPoint(gate.id), waiting);
+  store.updatePoint(b.id, { status: 'done' });
+  assert.deepEqual(propagateStale(store, b.id, 'Second input'), [gate.id]);
+  assert.equal(store.getPoint(gate.id)?.staleReason, 'Second input');
 });
 
 test('readiness requires every dependency done; stale is opt-in', t => {
@@ -293,16 +304,23 @@ test('views keep cards small, index only signals, slice full matches and recover
   const card = bus.buildSessionView({ ...args, level: 'card' });
   assert.deepEqual(card.events, []);
   assert.equal(card.totalEvents, 3);
+  assert.equal(card.card.totalEvents, 3);
   assert.equal(card.card.title, p.title);
   assert.equal(card.card.pointId, p.id);
   assert.equal(card.card.lockedByHuman, false);
   const index = bus.buildSessionView({ ...args, level: 'index' });
   assert.deepEqual(index.events.map(e => e.index), [1, 2]);
   assert.ok(index.events[0].text.length <= 220);
+  assert.equal(index.maxChars, 4000);
+  assert.equal(index.events[0].truncated, true);
+  assert.equal(index.events[0].originalLength, 500);
   assert.equal(index.events[0].raw, undefined);
   const slice = bus.buildSessionView({ ...args, level: 'slice', from: 0, limit: 1, query: 'readFILE' });
-  assert.deepEqual(slice.events, [tool]);
-  assert.deepEqual(bus.buildSessionView({ ...args, level: 'slice', from: 1, limit: 1 }).events, [tool]);
+  assert.equal(slice.maxChars, 8000);
+  assert.equal(slice.events.length, 1);
+  assert.equal(slice.events[0].raw, undefined);
+  assert.equal(slice.events[0].text, tool.text);
+  assert.deepEqual(bus.buildSessionView({ ...args, level: 'slice', from: 1, limit: 1, includeRaw: true }).events, [tool]);
   assert.deepEqual(bus.buildSessionView({ ...args, run: null, level: 'slice' }).events, []);
 });
 
@@ -416,6 +434,9 @@ test('V0.1 migration folds briefs once, deduplicates edges and preserves runs an
   assert.deepEqual(snapshot.edges, [{ id: 'e1', goalId: 'g', fromPointId: 'a', toPointId: 'b', createdAt: '1' }]);
   assert.equal(snapshot.runsByPoint.a[0].nativeSessionId, 'sid1');
   assert.equal(snapshot.runsByPoint.a[0].usage?.inputTokens, 12);
+  assert.equal(a.sessionVersion, null);
+  assert.equal(snapshot.runsByPoint.a[0].pointVersion, 0);
+  assert.deepEqual(snapshot.runsByPoint.b[0].upstreamVersions, {});
   assert.equal(snapshot.runsByPoint.b[0].eventsPath, 'b.jsonl');
   assert.equal(snapshot.runsByPoint.b[0].id, b.lastRunId);
   assert.deepEqual(snapshot.crossReads, [{
@@ -466,12 +487,13 @@ test('starter graph has locked briefs and distinct dependencies', t => {
   assert.equal(store.listEdges(goal.id).length, 3);
 });
 
-test('API locks prompt edits and decisions, supports explicit unlock and stales on brief changes', async t => {
-  const { store, goalId, point } = fixture(t);
+function apiFixture(t: TestContext) {
+  const setup = fixture(t);
+  const { store } = setup;
   const eventBus = new TrifoldEventBus();
   const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl: 'http://localhost' });
   const handle = createRequestHandler({ store, eventBus, runner, staticDir: store.dataDir });
-  async function request(method: string, path: string, body: object, status = 200) {
+  async function request(method: string, path: string, body: object = {}, status = 200) {
     const req = new IncomingMessage(new Socket());
     req.method = method;
     req.url = '/api/' + path;
@@ -484,6 +506,120 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
     assert.equal(res.statusCode, status, JSON.stringify(json));
     return json;
   }
+  return { ...setup, request, runner, eventBus };
+}
+
+test('session HTTP budget stops between events; exact index expands hidden events and preserves index zero', async t => {
+  const { point, run, eventBus, request } = apiFixture(t);
+  const p = point('A'), r = run(p);
+  const output = eventBus.appendSessionEvent(r.eventsPath, {
+    ...event('tool_result', 'ab😀' + 'x'.repeat(9000)), raw: { exit: 0 },
+  });
+  const message = eventBus.appendSessionEvent(r.eventsPath, event('message', 'done'));
+  eventBus.appendSessionEvent(r.eventsPath, event('message', 'more'));
+  const path = 'points/' + p.id + '/session?';
+  const page = await request('GET', path + 'level=index&maxChars=6');
+  assert.deepEqual(page.events, [message]);
+  assert.equal(page.totalEvents, 2);
+  assert.equal(page.truncated, true);
+  const capped = await request('GET', path + 'level=slice&maxChars=3');
+  assert.equal(capped.events.length, 1);
+  assert.equal(capped.events[0].text, 'ab');
+  assert.equal(capped.events[0].originalLength, output.text.length);
+  assert.equal(capped.events[0].truncated, true);
+  assert.equal(capped.events[0].raw, undefined);
+  const exact = await request('GET', path + 'eventIndex=0&from=2&query=missing&includeRaw=true');
+  assert.equal(exact.level, 'slice');
+  assert.deepEqual(exact.events, [output]);
+  assert.deepEqual((await request('GET', path + 'eventIndex=99')).events, []);
+  for (const invalid of ['maxChars=0', 'eventIndex=-1', 'eventIndex=0.5']) {
+    await request('GET', path + invalid, {}, 400);
+  }
+});
+
+test('native inheritance and resume inject a later human decision, not a stale prefix alone', async t => {
+  const { store, point, request } = apiFixture(t);
+  const a = point('Review'), b = point('Execute', a);
+  store.updatePointRuntime(a.id, { nativeSessionId: 'thread', sessionVersion: a.version, status: 'done', conclusion });
+  const context = 'points/' + b.id + '/context?mode=auto';
+  const before = await request('GET', context);
+  assert.equal(before.sessionStrategy, 'append_upstream');
+  assert.equal(before.kvCacheAttempted, true);
+  assert.doesNotMatch(before.compiledPrompt, /\[SYNC DELTA/);
+  const { point: answered } = await request('POST', 'points/' + a.id + '/answer', { answer: 'Use UTC only' });
+  assert.equal(answered.sessionVersion, a.version);
+  assert.equal(answered.version, a.version + 1);
+  const append = await request('GET', context);
+  assert.equal(append.sessionStrategy, 'append_upstream');
+  assert.equal(append.upstreams[0].hasSyncDelta, true);
+  const fork = await request('GET', context + '&inheritStrategy=fork');
+  assert.equal(fork.sessionStrategy, 'fork_upstream');
+  assert.equal(fork.upstreams[0].hasSyncDelta, true);
+  const resume = await request('GET', 'points/' + a.id + '/context?mode=resume');
+  assert.equal(resume.hasSelfSyncDelta, true);
+  for (const plan of [append, fork, resume]) {
+    assert.match(plan.compiledPrompt, /\[SYNC DELTA[^]*Use UTC only[^]*\[\/SYNC DELTA\]/);
+  }
+  const fresh = await request('GET', 'points/' + b.id + '/context?mode=fresh');
+  assert.equal(fresh.kvCacheAttempted, false);
+  assert.doesNotMatch(fresh.compiledPrompt, /\[SYNC DELTA/);
+});
+
+for (const harness of ['codex', 'agy'] as const) {
+  test(`${harness} context isolates fan-out, cross-task dependencies and claimed sessions`, async t => {
+    const { store, goalId, task, point, request } = apiFixture(t);
+    const other = store.createTask({ goalId, title: 'Other' });
+    const base = { goalId, taskId: task.id, harness, prompt: 'Review' };
+    const a = store.createPoint({ ...base, title: 'A' }).point;
+    const b = store.createPoint({ ...base, title: 'B', dependsOn: [a.id] }).point;
+    store.updatePointRuntime(a.id, { status: 'done', nativeSessionId: 'parent', conclusion });
+    const context = (strategy = 'auto') => request('GET', 'points/' + b.id + '/context?inheritStrategy=' + strategy);
+    const isolated = harness === 'codex' ? 'fork_upstream' : 'fresh';
+    assert.equal((await context()).sessionStrategy, 'append_upstream');
+    assert.equal((await context('fork')).sessionStrategy, isolated);
+
+    store.updatePoint(b.id, { taskId: other.id });
+    assert.equal((await context()).sessionStrategy, isolated);
+    assert.equal((await context('append')).sessionStrategy, 'append_upstream');
+    store.updatePoint(b.id, { taskId: task.id });
+    const sibling = point('Sibling', a);
+    assert.equal((await context()).sessionStrategy, isolated);
+    assert.equal((await context('append')).sessionStrategy, 'append_upstream');
+
+    store.updatePointRuntime(sibling.id, { nativeSessionId: 'parent' });
+    for (const strategy of ['auto', 'fork', 'append']) {
+      const plan = await context(strategy);
+      assert.equal(plan.sessionStrategy, 'fresh');
+      assert.equal(plan.inheritFromPointId, null);
+      assert.equal(plan.inheritNativeSessionId, null);
+      assert.equal(plan.kvCacheAttempted, false);
+      assert.equal(plan.upstreams[0].delivery, 'card_and_read');
+      assert.match(plan.compiledPrompt, /Validated the data/);
+    }
+  });
+}
+
+test('context and run reject invalid inheritStrategy before dispatch; run forwards valid overrides', async t => {
+  const { point, request, runner } = apiFixture(t);
+  const p = point('Run');
+  const path = 'points/' + p.id;
+  const start = t.mock.method(runner, 'startPointRun', async (_args: Parameters<HarnessRunner['startPointRun']>[0]) =>
+    ({ point: p, run: null }));
+  for (const value of ['', 'resume', 'FORK']) {
+    await request('GET', path + '/context?inheritStrategy=' + value, {}, 400);
+  }
+  for (const value of ['', 'resume', null, 1, ['fork']]) {
+    await request('POST', path + '/run', { inheritStrategy: value }, 400);
+  }
+  assert.equal(start.mock.callCount(), 0);
+  for (const inheritStrategy of ['auto', 'fork', 'append']) {
+    await request('POST', path + '/run', { inheritStrategy });
+    assert.equal(start.mock.calls.at(-1)!.arguments[0].inheritStrategy, inheritStrategy);
+  }
+});
+
+test('API locks prompt edits and decisions, supports explicit unlock and stales on brief changes', async t => {
+  const { store, goalId, point, request, runner } = apiFixture(t);
   const a = point('A'), b = point('B');
   const path = 'points/' + a.id;
   const goalPath = 'goals/' + goalId;
@@ -558,17 +694,20 @@ test('planPointContext distinguishes KV-cache fork/append, inline human decision
   assert.equal(freshPlan.kvCacheReuse, false);
   assert.equal(freshPlan.upstreams.find(u => u.pointId === uCodex.id)?.delivery, 'card_and_read');
 
-  // Same-task AGY continuation appends for KV cache; cross-task AGY stays fresh
+  // AGY already feeds the synthesis point; only an explicit append can reuse this branch.
   const agySameTask = store.createPoint({
     goalId, taskId, title: 'AGY Followup', prompt: 'Continue', harness: 'agy', dependsOn: [uAgy.id],
   }).point;
   const agySamePlan = planPointContext({
     goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: agySameTask,
-    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
-    previousRuns: [], apiUrl: 'http://127.0.0.1:4319', cliPath: '/bin/trifold.mjs', mode: 'auto',
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), inheritStrategy: 'append',
+    previousRuns: [], apiUrl: 'http://localhost', cliPath: 'trifold', mode: 'auto',
   });
   assert.equal(agySamePlan.sessionStrategy, 'append_upstream');
   assert.equal(agySamePlan.kvCacheReuse, true);
+  assert.equal(agySamePlan.kvCacheAttempted, true);
+  assert.equal(agySamePlan.upstreams[0].hasSyncDelta, true, 'unknown session version requires synchronization');
+  assert.match(agySamePlan.compiledPrompt, /\[SYNC DELTA[^]*Validated the data/);
 });
 
 test('settings default to high effort, persist updates, and validate API inputs', async t => {

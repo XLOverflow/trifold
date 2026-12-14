@@ -27,7 +27,7 @@ All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), 
 | --- | --- | --- |
 | `GET /api/goals` | — | `200 { goals: Goal[] }` ordered by `updatedAt DESC`. |
 | `POST /api/goals` | `{ title, description?, cwd? }` | `201 { goal }`. Auto-creates one default Task (`主线任务`). `cwd` defaults to server `process.cwd()`. |
-| `PATCH /api/goals/:goalId` | `{ title?, description?, cwd? }` | `200 { goal, staledPointIds }`. Changing `description` marks all `done`/`needs_human` points in the goal `stale`. |
+| `PATCH /api/goals/:goalId` | `{ title?, description?, cwd? }` | `200 { goal, staledPointIds }`. Changing `description` invalidates completed work goal-wide, subject to the gate rules below. |
 | `DELETE /api/goals/:goalId` | — | `200 { ok: true }`. Cascades tasks, points, edges, runs, cross-reads. |
 | `GET /api/goals/:goalId/graph` | — | `200 GoalGraphSnapshot` (`goal`, `tasks`, `points`, `edges`, `runsByPoint`, `crossReads`, `liveRunIds`). |
 | `POST /api/goals/:goalId/tasks` | `{ title, description? }` | `201 { task }`. |
@@ -57,38 +57,49 @@ Allowed `GraphPatchOp` union (`server/src/core/graph.ts`):
 | --- | --- | --- |
 | `POST /api/goals/:goalId/run-ready` | `{ includeStale?: boolean, maxConcurrency?: number }` | `200 { startedRuns: Run[], skippedPointIds: string[] }`. Defaults: `includeStale: false`, `maxConcurrency: 3`. Starts ready points (`pending`, plus `stale` if `includeStale`) whose direct upstreams are ALL `done`, capped by `maxConcurrency - currentActiveInGoal`. |
 | `POST /api/points/:pointId/fork` | `{ title?, prompt?, harness?, model? }` | `201 { point, edges }`. Copies `taskId`, incoming dependency edges, and `lockedByHuman`. Default title: `<title> (alternative)`. |
-| `GET /api/points/:pointId/context` | `?mode=auto\|fresh\|resume&harness=codex\|agy&inheritFromPointId=<id>` | `200 PointContextPlan`. Dry-run preview of session inheritance strategy, KV-cache reuse, upstream delivery modes, and exact `compiledPrompt`. |
-| `POST /api/points/:pointId/run` | `{ mode?: "auto"\|"fresh"\|"resume", harness?, model?, effort?, inheritFromPointId?, extraInstruction? }` | `200 { run, point }`. Fails if point is already running or if `mode: "resume"` has no matching `nativeSessionId` for the selected harness. `effort` defaults to `settings.defaultEffort` (`'high'`). |
+| `GET /api/points/:pointId/context` | `?mode=auto\|fresh\|resume&harness=codex\|agy&inheritFromPointId=<id>&inheritStrategy=auto\|append\|fork` | `200 PointContextPlan`. Dry-run preview of session inheritance strategy, cache attempt, sync deltas, upstream delivery modes, and exact `compiledPrompt`. Invalid `inheritStrategy` returns 400. |
+| `POST /api/points/:pointId/run` | `{ mode?: "auto"\|"fresh"\|"resume", harness?, model?, effort?, inheritFromPointId?, inheritStrategy?: "auto"\|"append"\|"fork", extraInstruction? }` | `200 { run, point }`. Invalid `inheritStrategy` returns 400 before dispatch. Fails if point is already running or if `mode: "resume"` has no matching `nativeSessionId` for the selected harness. `effort` defaults to `settings.defaultEffort` (`'high'`). |
 | `POST /api/points/:pointId/stop` | — | `200 { ok: true, point }`. Sends `SIGTERM` to detached process group (`-pid`), escalates to `SIGKILL` after 3s. Marks run `stopped`; reverts `running` point to prior `stale` or `pending`. |
 | `POST /api/points/:pointId/answer` | `{ answer, rerunPoint?: boolean }` | `200 { point, staledPointIds, run? }`. Appends decision to `prompt` and `conclusion` (`source: "human_edit"`), sets `lockedByHuman: true`, clears `pendingQuestion`/`staleReason`, bumps `version`, propagates `stale` downstream. If `rerunPoint: true`, immediately starts run (`resume` if `nativeSessionId` exists else `fresh`) with the decision as `extraInstruction`; else sets status `done`. |
-| `GET /api/points/:pointId/session` | `?level=card\|index\|slice&from=0&limit=60&query=...&runId=...&callerPointId=...` | `200 SessionView`. `limit` clamped `1..200`. When `callerPointId` is provided and differs from `pointId`, persists a `CrossReadRecord`, appends a `cross_read` event to caller's active run, and emits `session.cross_read` SSE. |
-| `POST /api/points/:pointId/agent/commit` | `{ summary, artifacts?, highlights? }` | `200 { point, staledPointIds }`. Marks `done`, clears `staleReason`/`pendingQuestion`, saves `conclusion` (`source: "agent_commit"`), bumps `version`, propagates `stale` downstream. |
+| `GET /api/points/:pointId/session` | `?level=card\|index\|slice&from=0&limit=60&query=...&runId=...&callerPointId=...&maxChars=N&eventIndex=I&includeRaw=true` | `200 SessionView`. `limit` clamped `1..200`; invalid budgets or indices return 400. See §2.3. When `callerPointId` is provided and differs from `pointId`, persists a `CrossReadRecord`, appends a `cross_read` event to caller's active run, and emits `session.cross_read` SSE. |
+| `POST /api/points/:pointId/agent/commit` | `{ summary, artifacts?, highlights? }` | `200 { point, staledPointIds }`. Saves `conclusion` (`source: "agent_commit"`), clears the pending question, bumps the version and propagates invalidation. Returns `done` or `stale` as below; 409 if the active run changes while accepting the request. |
 | `POST /api/points/:pointId/agent/ask-human` | `{ question, options? }` | `200 { point }`. Marks `needs_human`, sets `pendingQuestion`, appends `graph_op` event. |
+
+**Completion and staleness (V0.4).** A run snapshots its point version and the ID → version map of its direct inputs at prompt compilation. Migration leaves unknown historical snapshots at `pointVersion: 0`, `upstreamVersions: {}` and untracked session versions at `null`. On stream extraction or explicit commit, the server checks the point version, dependency set, upstream versions and upstream `done` status in the same write transaction as the conclusion and downstream invalidation. If A changes while B runs in A → B → C, B keeps its result for audit but becomes `stale` with a reason. C stays blocked even with `includeStale: true`. A successful process exit or HTTP 200 does **not** imply that B is ready for consumption. Inspect `point.status` and `staleReason`, resolve inputs and rerun B.
+
+Invalidation traverses pending nodes. It marks completed descendants stale but preserves a `needs_human` gate if any direct input is unfinished or if it is an untouched v1 gate (no active/last run and no conclusion). Check readiness before soliciting a decision.
 
 ### 1.2 Context Compilation & KV-Cache Reuse (`GET /api/points/:id/context`)
 
-Always inspect `GET /api/points/:id/context` before triggering sensitive or expensive runs to verify whether a point will inherit a warm KV-cache prefix or start fresh.
+Always inspect `GET /api/points/:id/context` before triggering sensitive or expensive runs to verify the planned prefix and synchronization instructions. `kvCacheAttempted` (also exposed as legacy `kvCacheReuse`) means session reuse is planned, not that any provider cached tokens.
 
-`planPointContext` (`server/src/core/context-compiler.ts`) selects `sessionStrategy` deterministically:
+`mode` and `inheritStrategy` both default to `auto`. Only `mode=auto` selects an upstream. `mode=fresh` starts a new session; `mode=resume` requires the Point's own matching session (`resume_self`). Send the same options to preview and run, e.g. `?mode=auto&inheritStrategy=fork` and `{"mode":"auto","inheritStrategy":"fork"}`. Preview does not reserve a session.
 
-| Condition | `sessionStrategy` | `kvCacheReuse` | Underlying Harness Command |
-| --- | --- | --- | --- |
-| `mode === 'resume'` AND `point.nativeSessionId` exists AND same harness | `resume_self` | `true` | Codex: `codex exec resume <id> -` / AGY: `agy --conversation <id> ...` |
-| `mode === 'auto'` AND matching upstream (`u.harness === harness && u.nativeSessionId`) AND `harness === 'codex'` | `fork_upstream` | `true` | Codex: `codex exec fork <upstreamId> -` (non-mutating prefix fork; works across Tasks) |
-| `mode === 'auto'` AND matching upstream AND `harness === 'agy'` AND `upstream.taskId === point.taskId` | `append_upstream` | `true` | AGY: `agy --conversation <upstreamId> ...` (restricted to same Task to avoid cross-Task pollution) |
-| `mode === 'fresh'` OR no eligible upstream | `fresh` | `false` | Codex: `codex exec ...` / AGY: `agy ...` |
+In auto mode, `planPointContext` considers direct upstreams with the selected harness and a native session. It prefers an eligible `inheritFromPointId`, otherwise the same Task first, then most recently updated. Apply the first matching row to this candidate:
 
-Candidate ranking for `mode === 'auto'`:
-1. Explicit `inheritFromPointId` if it is a direct upstream with matching `harness` and non-null `nativeSessionId`.
-2. Otherwise, direct upstreams sorted by: same `taskId` first, then newest `updatedAt` descending.
+| Condition | Codex `sessionStrategy` | AGY `sessionStrategy` |
+| --- | --- | --- |
+| No candidate or session already claimed | `fresh` | `fresh` |
+| `inheritStrategy=append` | `append_upstream` | `append_upstream` |
+| `inheritStrategy=fork` | `fork_upstream` | `fresh` |
+| `auto`: same Task and exactly one outgoing edge from the candidate | `append_upstream` | `append_upstream` |
+| `auto`: multiple outgoing edges or different Task | `fork_upstream` | `fresh` |
+
+**Isolation.** A session is claimed if any other Point in the Goal besides the candidate and current Point has the same native session ID. This includes ancestors: if A and B share a thread after A → B, C cannot inherit B's thread while A retains that ID. Even an explicit fork would copy the additional turns. The planner falls back to `fresh` + `card_and_read` rather than choosing another candidate. Count all outgoing edges, not just ready siblings. Forced append bypasses topology, not the claim check; do not schedule concurrent appends to one thread.
+
+**Execution.** Append uses `codex exec resume <upstreamId> -` or `agy --conversation <upstreamId> ...` and writes to the same thread, allowing immediate prefix reuse. Fork uses `codex exec fork <upstreamId> -` and leaves the original thread unchanged; reuse in the new thread is measured independently. Self-resume targets the Point's own ID. All three set `kvCacheAttempted: true` and use persisted `Run.mode: "resume"` with valid IDs; `fresh` sets it to false and uses `Run.mode: "fresh"`. Inspect the plan to distinguish fork from append.
 
 Upstream delivery mode (`UpstreamContextItem.delivery`) for each direct upstream:
 - `inherited_prefix`: the chosen `inheritFromPointId` base; already in session prefix, omitted from L0 cards.
 - `inline_text`: upstream has no `nativeSessionId` (e.g., human-answered decision gate); inlined as `decision/inline` text (zero cross-read cost).
 - `card_and_read`: all other upstreams with `nativeSessionId` (cross-harness `codex <-> agy`, parallel branches, or forced `fresh`); injected as compact L0 cards (`summary` capped at 400 chars + `artifacts` + `nativeSessionId`) with explicit instruction to call `read-session`.
 
+**Decision synchronization.** A native session represents `Point.sessionVersion`; answering a gate or editing a brief does not advance this marker. Fork/append inserts a high-priority `[SYNC DELTA …]` block if the inherited version is unknown, older than the point, or the conclusion is a human edit. Resume checks the current point similarly (unknown version requires revision beyond v1 or a human edit). Inspect `upstreams[].hasSyncDelta`, `syncDeltaReason` and `hasSelfSyncDelta`. The latest brief, summary, highlights and artifacts in that block take precedence over conflicting inherited history.
+
+**Codex token accounting.** Before spawning fork or resume (including append), the runner reads the last valid `event_msg` → `token_count` → `info.total_token_usage` in the source rollout. When returned input tokens are at least that baseline, it stores `max(0, returned − baseline)` for each reported input, cached input, cache write and output counter. A missing non-input baseline field deducts nothing. With no baseline, missing input, or a smaller input count, the reported counters are kept as-is; they may not be comparable across CLI versions. Absent stream counters stay absent. Timing and cost are not differenced. Use persisted `Run.usage` for aggregation, not raw cumulative events; do not subtract again.
+
 Harness invocation flags (`server/src/harnesses/runner.ts`):
-- **Codex worker**: `codex exec [fork|resume] [-m <model>] -c approval_policy="never" -c sandbox_mode="workspace-write" -c sandbox_workspace_write.network_access=true -c model_reasoning_effort="<effort>" --skip-git-repo-check --json [-C <cwd>] -` (prompt sent on stdin; omits `-m` when model is `'default'` or empty; `<effort>` defaults to `'high'`).
+- **Codex worker**: fresh, fork and resume pass `-m <model>` for a non-default model, `--json`, and `-c` settings for approval policy (`never`), sandbox (`workspace-write`), network access and reasoning effort. Fresh and fork pass `--skip-git-repo-check`; fresh also passes `-C <cwd>`. Prompts arrive on stdin. Resume retries without `--json` only when the CLI rejects that flag before producing session output.
 - **AGY worker**: `agy --output-format stream-json [--model <model>] [--effort <effort>] --mode auto --dangerously-skip-permissions [--conversation <id>] -p=<prompt>` (passes `--effort <effort>` by default unless the selected model already encodes a tier suffix and no explicit per-run `effort` override was given).
 
 ### 1.3 Operator Execution Pattern (Parallel Waves & Gates)
@@ -103,6 +114,21 @@ Harness invocation flags (`server/src/harnesses/runner.ts`):
 6. **Recover failures / stale nodes**:
    - Inspect failure logs via `GET /api/points/:id/session?level=slice&from=0&limit=60` and `runsByPoint[pointId]`.
    - Re-run single point via `POST /api/points/:id/run` (`mode: "fresh"` or `"resume"`, optional `extraInstruction`), or batch re-run stale wave via `POST /api/goals/:id/run-ready` with `{ "includeStale": true }`.
+
+### 1.4 KV-cache comparison
+
+Use Node 24 on a host where the chosen CLIs are authenticated and can persist and reopen native sessions. This invokes real, potentially billable models. The script uses an isolated temporary Trifold store, working directories and a random loopback port; it deletes them at exit. Native CLI history and provider-side caches are **not** reset. Save stdout if you need the evidence.
+
+```bash
+node scripts/bench-kv-cache.mjs --harness all --trials 1 --effort low --json
+```
+
+- Choose `codex`, `agy` or `all`; effort is `low`, `medium` or `high`. Omit `--json` for tables. For an offline wiring check, run `node --experimental-strip-types --test --test-name-pattern="KV benchmark" tests/harnesses.test.ts` (synthetic data only).
+- Each harness starts each trial with one excluded warmup containing a deterministic lookup table. Sibling Points solve the same two-key lookup. Fresh receives the table in the Goal description; inherited runs use the warmup prefix. Each strategy is previewed and requested explicitly. Unexpected strategy or run mode aborts the comparison. When a successful inherited run reports a session ID, the script also checks that fork changed it and append retained it, without printing IDs.
+- **Codex:** `fresh` → `fork_upstream` → `append_upstream`. Fork copies the clean warmup before append mutates it. **AGY:** `fresh` → `append_upstream`. Fresh means a new session, not a cold provider cache. Fixed ordering protects the source thread but does not control for backend cache warming or load.
+- A failed warmup or missing native session skips that harness's trial. A sample passes only if both Run and Point finish `done` and the trimmed conclusion exactly matches the expected answer. Any missing or failed sample yields exit code 1.
+- `samples` records run IDs, timestamps, answers, status, input and cached token counts, hit rate, TTFT, duration and cost. Only recognized answer formats are printed. `summary` gives pass rate over attempts plus arithmetic means and observation counts for **passed** samples. Missing values remain `null`, not zero. Hit rate is cached/input only for positive input and cached counts in [0, input]. Cost is reported only when provided.
+- Runner TTFT is elapsed time from first spawn to the first non-system event, including a tool, reasoning or error event, **not** necessarily first visible answer text. Duration includes CLI retries and exit. Compare complete successful trials within one harness; do not count failed fast exits as speedups. Repeat with the same model configuration and multiple trials before drawing conclusions.
 
 ---
 
@@ -126,7 +152,8 @@ Invoke every command via `node "$TRIFOLD_CLI" <command> ...`. Output is pretty-p
 node "$TRIFOLD_CLI" graph [--goal <goalId>]
 
 # 2. Progressive zoom into another Point's session (records CrossReadRecord when TRIFOLD_POINT_ID is set)
-node "$TRIFOLD_CLI" read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
+node "$TRIFOLD_CLI" read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...'] [--max-chars N]
+node "$TRIFOLD_CLI" read-session <pointId> --event-index I [--max-chars N] [--include-raw]
 
 # 3. Dynamically spawn a child/follow-up Point in a Task
 #    --depends-on is COMMA-separated (id1,id2)
@@ -158,9 +185,14 @@ Read upstream sessions directly instead of guessing whenever details beyond L0 c
 
 | Level | Flag | Returned Payload (`server/src/core/events.ts`) | When to Use |
 | --- | --- | --- | --- |
-| **L0** | `--level card` | `SessionCard` (`conclusion`, `artifacts`, `highlights`, `pendingQuestion`, `staleReason`, `crossReads`) + `totalEvents` count; `events: []`. | Verify latest status/conclusion or check event count before paginating. |
-| **L1** | `--level index` (default) | Filtered signal events only (`tool_call`, `cross_read`, `graph_op`, `message`, `error`, `usage`); `text` truncated to 220 chars; `raw` stripped. Supports `--query`, `--from`, `--limit` (default `30`, max `200`). | Scan what tools/files an upstream point touched and locate relevant event indices. |
-| **L2** | `--level slice` | All `SessionEvent` kinds (`system`, `user`, `thinking`, `message`, `tool_call`, `tool_result`, `cross_read`, `graph_op`, `error`, `usage`) with full untruncated `text` and `raw`. Supports `--query` (case-insensitive substring match against `title`, `text`, `toolName`), `--from`, `--limit` (max `200`). | Extract exact diffs, error tracebacks, verification outputs, or decisions from specific indices. |
+| **L0** | `--level card` | Point metadata, decision, conclusion and cross-reads; `card.totalEvents` and `totalEvents` count session events; `events: []`. | Check status and volume. |
+| **L1** | `--level index` (default) | Signals only: tool calls, cross-reads, graph operations, messages, errors and usage. At most 220 characters per preview, 4,000 per page by default. | Find event indices. |
+| **L2** | `--level slice` | All event kinds, including tool results and thinking. Default text budget: 8,000 characters per page. | Inspect details or search output. |
+
+- Use `--query` for a case-insensitive substring of the title, full text or tool name. `--from` counts filtered matches, **not** original event indices. `--limit` caps event count (CLI default 30, HTTP default 60, max 200). Advance by the returned `events.length`; `totalEvents` counts all matches.
+- `--max-chars N` (positive integer) budgets event text in UTF-16 code units, excluding metadata and raw payloads. A page stops before the next event exceeds the budget; an oversized first event is clipped instead. Check view `truncated` for budget exhaustion and event `truncated` / `originalLength` for individual previews.
+- `--event-index I` (zero-based) selects one original event, bypassing level, filters, paging and default budget. Supply an explicit budget to cap it. A missing index returns no events. Use HTTP `runId` to pin an older run. Raw payloads are omitted at both levels unless explicitly requested via `--include-raw` or `includeRaw=true`.
+- The web timeline uses the same signal/all-event filters and expands truncated rows by index. Tool output and raw JSON start collapsed.
 
 ### 2.4 MCP Stdio Server Contract
 
@@ -173,7 +205,7 @@ MCP shares the exact `tools` registry and `callTool` dispatcher in `bin/trifold.
 | MCP Tool Name | Required Args | Optional Args | Env Requirements |
 | --- | --- | --- | --- |
 | `trifold_graph` | — | `goalId: string` | `TRIFOLD_API_URL` (opt), `TRIFOLD_GOAL_ID` (opt) |
-| `trifold_read_session` | `pointId: string` | `level: "card"\|"index"\|"slice"`, `from: int >= 0`, `limit: int 1..200`, `query: string` | `TRIFOLD_POINT_ID` (opt, records cross-read if set) |
+| `trifold_read_session` | `pointId: string` | `level: "card"\|"index"\|"slice"`, `from: int >= 0`, `limit: int 1..200`, `query: string`, `maxChars: int >= 1`, `eventIndex: int >= 0`, `includeRaw: boolean` | `TRIFOLD_POINT_ID` (opt, records cross-read if set) |
 | `trifold_spawn_point` | `taskId`, `title`, `prompt` | `goalId`, `harness: "codex"\|"agy"`, `dependsOn: string[]` | `TRIFOLD_GOAL_ID` (opt; auto-resolved via `taskId`) |
 | `trifold_link_points` | `fromPointId`, `toPointId` | `goalId` | `TRIFOLD_GOAL_ID` (opt; auto-resolved via `fromPointId`) |
 | `trifold_ask_human` | `question: string` | `options: string[]` | `TRIFOLD_POINT_ID` (**required**) |
