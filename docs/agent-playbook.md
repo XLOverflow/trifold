@@ -21,13 +21,14 @@ All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), 
 | `PATCH /api/settings` | `{ defaultEffort?, defaultModels?: { codex?: string\|null, agy?: string\|null } }` | `200 { settings, harnesses }`. Persists runtime defaults in SQLite (`null` clears a harness default model back to CLI auto-default). |
 | `GET /api/events` | `?goalId=<id>` (optional) | `text/event-stream` SSE. Immediate `heartbeat` frame, then 15s keepalive. Event `type`: `graph.changed`, `run.started`, `run.event`, `run.completed`, `session.cross_read`, `heartbeat`. |
 | `GET /api/native-sessions` | `?harness=all\|codex\|agy&limit=20` (`limit` clamped `1..100`) | `200 { sessions: NativeSessionSummary[] }` — local rollout/transcript metadata only. |
+| `POST /api/system/pick-directory` | `{ initialPath? }` | `200 { path, cancelled }` via native OS folder picker (`501` if unavailable in headless/unsupported environment). |
 
 #### Goals, Tasks, Points & Edges
 | Method & Path | Body / Params | Response & Side Effects |
 | --- | --- | --- |
 | `GET /api/goals` | — | `200 { goals: Goal[] }` ordered by `updatedAt DESC`. |
-| `POST /api/goals` | `{ title, description?, cwd? }` | `201 { goal }`. Auto-creates one default Task (`主线任务`). `cwd` defaults to server `process.cwd()`. |
-| `PATCH /api/goals/:goalId` | `{ title?, description?, cwd? }` | `200 { goal, staledPointIds }`. Changing `description` invalidates completed work goal-wide, subject to the gate rules below. |
+| `POST /api/goals` | `{ title, description?, cwd? }` | `201 { goal }`. Auto-creates one default Task (`主线任务`). `cwd` defaults to server `process.cwd()`. New and migrated Goals default to `autoAdvance: false`. |
+| `PATCH /api/goals/:goalId` | `{ title?, description?, cwd?, autoAdvance?: boolean }` | `200 { goal, staledPointIds }`. Non-boolean `autoAdvance` returns 400. Sending `true` triggers a readiness check (§1.3). Changing `description` invalidates completed work goal-wide, subject to the gate rules below. |
 | `DELETE /api/goals/:goalId` | — | `200 { ok: true }`. Cascades tasks, points, edges, runs, cross-reads. |
 | `GET /api/goals/:goalId/graph` | — | `200 GoalGraphSnapshot` (`goal`, `tasks`, `points`, `edges`, `runsByPoint`, `crossReads`, `liveRunIds`). |
 | `POST /api/goals/:goalId/tasks` | `{ title, description? }` | `201 { task }`. |
@@ -60,8 +61,8 @@ Allowed `GraphPatchOp` union (`server/src/core/graph.ts`):
 | `GET /api/points/:pointId/context` | `?mode=auto\|fresh\|resume&harness=codex\|agy&inheritFromPointId=<id>&inheritStrategy=auto\|append\|fork` | `200 PointContextPlan`. Dry-run preview of session inheritance strategy, cache attempt, sync deltas, upstream delivery modes, and exact `compiledPrompt`. Invalid `inheritStrategy` returns 400. |
 | `POST /api/points/:pointId/run` | `{ mode?: "auto"\|"fresh"\|"resume", harness?, model?, effort?, inheritFromPointId?, inheritStrategy?: "auto"\|"append"\|"fork", extraInstruction? }` | `200 { run, point }`. Invalid `inheritStrategy` returns 400 before dispatch. Fails if point is already running or if `mode: "resume"` has no matching `nativeSessionId` for the selected harness. `effort` defaults to `settings.defaultEffort` (`'high'`). |
 | `POST /api/points/:pointId/stop` | — | `200 { ok: true, point }`. Sends `SIGTERM` to detached process group (`-pid`), escalates to `SIGKILL` after 3s. Marks run `stopped`; reverts `running` point to prior `stale` or `pending`. |
-| `POST /api/points/:pointId/answer` | `{ answer, rerunPoint?: boolean }` | `200 { point, staledPointIds, run? }`. Appends decision to `prompt` and `conclusion` (`source: "human_edit"`), sets `lockedByHuman: true`, clears `pendingQuestion`/`staleReason`, bumps `version`, propagates `stale` downstream. If `rerunPoint: true`, immediately starts run (`resume` if `nativeSessionId` exists else `fresh`) with the decision as `extraInstruction`; else sets status `done`. |
-| `GET /api/points/:pointId/session` | `?level=card\|index\|slice&from=0&limit=60&query=...&runId=...&callerPointId=...&maxChars=N&eventIndex=I&includeRaw=true` | `200 SessionView`. `limit` clamped `1..200`; invalid budgets or indices return 400. See §2.3. When `callerPointId` is provided and differs from `pointId`, persists a `CrossReadRecord`, appends a `cross_read` event to caller's active run, and emits `session.cross_read` SSE. |
+| `POST /api/points/:pointId/answer` | `{ answer, rerunPoint?: boolean }` | `200 { point, staledPointIds, run? }`. Appends decision to `prompt` and `conclusion` (`source: "human_edit"`), sets `lockedByHuman: true`, clears `pendingQuestion`/`staleReason`, bumps `version`, propagates `stale` downstream. If `rerunPoint: true`, immediately starts run (`resume` if `nativeSessionId` exists else `fresh`, delivered via updated `prompt` or `[SYNC DELTA]`); else sets status `done`. |
+| `GET /api/points/:pointId/session` | `?level=card\|index\|slice&from=0&limit=60&query=...&runId=...&callerPointId=...&maxChars=N&previewChars=N&eventIndex=I&includeRaw=true` | `200 SessionView`. `limit` clamped `1..200`; invalid budgets or indices return 400. See §2.3. When `callerPointId` is provided and differs from `pointId`, persists a `CrossReadRecord`, appends a `cross_read` event to caller's active run, and emits `session.cross_read` SSE. |
 | `POST /api/points/:pointId/agent/commit` | `{ summary, artifacts?, highlights? }` | `200 { point, staledPointIds }`. Saves `conclusion` (`source: "agent_commit"`), clears the pending question, bumps the version and propagates invalidation. Returns `done` or `stale` as below; 409 if the active run changes while accepting the request. |
 | `POST /api/points/:pointId/agent/ask-human` | `{ question, options? }` | `200 { point }`. Marks `needs_human`, sets `pendingQuestion`, appends `graph_op` event. |
 
@@ -87,12 +88,24 @@ In auto mode, `planPointContext` considers direct upstreams with the selected ha
 
 **Isolation.** A session is claimed if any other Point in the Goal besides the candidate and current Point has the same native session ID. This includes ancestors: if A and B share a thread after A → B, C cannot inherit B's thread while A retains that ID. Even an explicit fork would copy the additional turns. The planner falls back to `fresh` + `card_and_read` rather than choosing another candidate. Count all outgoing edges, not just ready siblings. Forced append bypasses topology, not the claim check; do not schedule concurrent appends to one thread.
 
-**Execution.** Append uses `codex exec resume <upstreamId> -` or `agy --conversation <upstreamId> ...` and writes to the same thread, allowing immediate prefix reuse. Fork uses `codex exec fork <upstreamId> -` and leaves the original thread unchanged; reuse in the new thread is measured independently. Self-resume targets the Point's own ID. All three set `kvCacheAttempted: true` and use persisted `Run.mode: "resume"` with valid IDs; `fresh` sets it to false and uses `Run.mode: "fresh"`. Inspect the plan to distinguish fork from append.
+**Execution.** Append uses `codex exec resume <upstreamId> -` or `agy --conversation <upstreamId> ...` and writes to the same thread, allowing immediate prefix reuse. Fork uses `codex exec fork <upstreamId> -` and leaves the original thread unchanged; reuse in the new thread is measured independently. Self-resume targets the Point's own ID. All three set `kvCacheAttempted: true` and use persisted `Run.mode: "resume"` with valid IDs; `fresh` sets it to false and uses `Run.mode: "fresh"`.
+
+**History vs preview.** Read `Run.sessionStrategy` for the strategy used at launch. For legacy runs and native imports it is `null`: report only the coarse `Run.mode` (fresh or inheritance/resume). Never infer history from a new context preview. The drawer's mode selector applies to the next manual run only.
 
 Upstream delivery mode (`UpstreamContextItem.delivery`) for each direct upstream:
 - `inherited_prefix`: the chosen `inheritFromPointId` base; already in session prefix, omitted from L0 cards.
 - `inline_text`: upstream has no `nativeSessionId` (e.g., human-answered decision gate); inlined as `decision/inline` text (zero cross-read cost).
-- `card_and_read`: all other upstreams with `nativeSessionId` (cross-harness `codex <-> agy`, parallel branches, or forced `fresh`); injected as compact L0 cards (`summary` capped at 400 chars + `artifacts` + `nativeSessionId`) with explicit instruction to call `read-session`.
+- `card_and_read`: other inputs with a native session (cross-harness, parallel branches, or forced `fresh`). Read further by **Point ID**, not native session ID. L0 cards contain a prefix, Point ID, title, summary (up to 400 characters) and optional artifacts.
+
+**What the worker receives (V0.5):**
+
+| Strategy | Prompt content |
+| --- | --- |
+| `fresh` | Goal and description, cwd, Task and description, Point brief, direct upstream cards and conditional tool hints (§2.1). |
+| `append_upstream` / `fork_upstream` | Inherited source reference, new Point brief, Task when crossing Tasks, and cards for other direct inputs. |
+| `resume_self` | Short continuation cue and only new or changed direct cards since the latest successful run in this session. Without a matching run, send all direct cards. Keep all direct inputs in the version snapshot. |
+
+**Prefix reuse.** Ordinary inheritance and resume skip the Goal, cwd and tool hints to avoid resending large briefs. An imported prefix (`native_import` or `sessionVersion: 0`) lacks Trifold context, so supply the current Goal, cwd, Task and conditional tool hints. Otherwise, resend the latest Goal only if the target or selected upstream has `staleReason === "目标描述已变更"`. This does not replay unchanged cards. Use `fresh` if the prefix may be outdated and that reason is absent. Sync deltas, extra instructions and failure recovery still apply.
 
 **Decision synchronization.** A native session represents `Point.sessionVersion`; answering a gate or editing a brief does not advance this marker. Fork/append inserts a high-priority `[SYNC DELTA …]` block if the inherited version is unknown, older than the point, or the conclusion is a human edit. Resume checks the current point similarly (unknown version requires revision beyond v1 or a human edit). Inspect `upstreams[].hasSyncDelta`, `syncDeltaReason` and `hasSelfSyncDelta`. The latest brief, summary, highlights and artifacts in that block take precedence over conflicting inherited history.
 
@@ -104,12 +117,21 @@ Harness invocation flags (`server/src/harnesses/runner.ts`):
 
 ### 1.3 Operator Execution Pattern (Parallel Waves & Gates)
 
+**Automatic dispatch (V0.5).** After checking the graph and obtaining authorization for worker costs, use the web toggle or `PATCH /api/goals/:id` with `{"autoAdvance":true}`. The setting persists. Dispatch itself uses no model tokens; workers can be billable. The PATCH response confirms the setting, not that any run started.
+
+- Sending `true`, a successful agent commit, a non-rerun human answer, or a worker exit leaving the Point `done` triggers a check. An early commit can start independent work, but downstream Points wait for their direct upstream processes to exit before inheriting a session. No polling or planner is involved. After graph edits alone, send `true` again to request a check.
+- Each check fills free slots up to **three live runs per Goal** with `pending` Points whose direct inputs are all `done`. It never automatically retries `stale` or `failed` Points.
+- Any `needs_human` or `failed` Point pauses **all** automatic starts in the Goal, even on independent branches. The flag stays on. Resolve all gates or rerun failed Points explicitly. An untouched future gate already marked `needs_human` also pauses dispatch: use manual waves for such graphs.
+- Send `{"autoAdvance":false}` to disable further automatic starts. Neither disabling nor pausing stops active workers. Manual `run-ready` uses dependency readiness, not the automatic Goal-wide pause.
+
+**Operating sequence:**
+
 1. **Create graph**: Create Goal (`POST /api/goals`) -> Tasks (`POST /api/goals/:id/tasks`) -> Points with `lockedByHuman: true` and explicit `dependsOn` (or one atomic `POST /api/goals/:id/apply-patch`).
 2. **Pre-flight context check**: Query `GET /api/points/:id/context` on join/downstream points to verify expected `sessionStrategy` and `upstreams`.
-3. **Dispatch wave**: Call `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`. Only points whose direct upstreams are all `done` will start.
+3. **Dispatch**: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`.
 4. **Monitor without busy-spinning**: Subscribe to `GET /api/events?goalId=<id>` (wait for `run.completed` / `graph.changed`), or poll `GET /api/goals/:id/graph` checking `liveRunIds` and per-point `status`.
 5. **Resolve gates (`needs_human`)**:
-   - Decision-only gate (point exists solely to collect a human choice): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": false }` -> sets `done`, unblocks downstream for next `run-ready`.
+   - Decision-only gate (point exists solely to collect a human choice): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": false }` -> sets `done` and checks automatic dispatch if enabled.
    - Mid-execution worker question (worker paused to ask): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": true }` -> resumes the worker's native session with the decision injected.
 6. **Recover failures / stale nodes**:
    - Inspect failure logs via `GET /api/points/:id/session?level=slice&from=0&limit=60` and `runsByPoint[pointId]`.
@@ -134,7 +156,18 @@ node scripts/bench-kv-cache.mjs --harness all --trials 1 --effort low --json
 
 ## 2. Worker Agent Protocol (Inside a Running Point)
 
-### 2.1 Injected Environment Variables
+### 2.1 Worker Skill and Injected Environment Variables
+
+[`skills/trifold/SKILL.md`](../skills/trifold/SKILL.md) is the portable worker reference for Codex, Antigravity, Claude Code and Cursor. Install it locally without a running server:
+
+```bash
+trifold install-skill                           # ~/.agents/skills/trifold/SKILL.md
+node bin/trifold.mjs install-skill --dir .agents/skills/trifold
+```
+
+`--dir` names the directory **containing** `SKILL.md`; installation creates the directory and replaces that file. The compiler checks the default home path, `<goal.cwd>/.agents/skills/trifold/SKILL.md` and `<goal.cwd>/skills/trifold/SKILL.md`. A custom path outside these locations is not detected. File presence does not guarantee that a particular agent loaded the Skill.
+
+Only fresh prompts and imported prefixes get tool hints. If the Skill is detected, no CLI syntax is injected; a `card_and_read` input adds just a short Skill reminder. Otherwise a single fallback line explains direct replies, `ask-human` and optional `commit`, adding `read-session` only for `card_and_read`. Tests can set `planPointContext({ ..., skillInstalled: true })` or `false` independently of the host.
 
 Every Point subprocess started by `HarnessRunner` receives:
 - `TRIFOLD_API_URL`: Control-plane HTTP base URL (e.g. `http://127.0.0.1:4319`)
@@ -166,7 +199,7 @@ node "$TRIFOLD_CLI" link <fromPointId> <toPointId>
 #    --options is PIPE-separated (A|B|C)
 node "$TRIFOLD_CLI" ask-human --question '...' [--options 'Option A|Option B']
 
-# 6. Commit structured conclusion and mark current Point done (requires TRIFOLD_POINT_ID)
+# 6. Optional structured conclusion (requires TRIFOLD_POINT_ID; check returned point.status)
 #    --artifacts is COMMA-separated (a,b); --highlights is PIPE-separated (h1|h2)
 node "$TRIFOLD_CLI" commit --summary '...' [--artifacts 'file1,file2'] [--highlights 'point 1|point 2']
 
@@ -192,7 +225,8 @@ Read upstream sessions directly instead of guessing whenever details beyond L0 c
 - Use `--query` for a case-insensitive substring of the title, full text or tool name. `--from` counts filtered matches, **not** original event indices. `--limit` caps event count (CLI default 30, HTTP default 60, max 200). Advance by the returned `events.length`; `totalEvents` counts all matches.
 - `--max-chars N` (positive integer) budgets event text in UTF-16 code units, excluding metadata and raw payloads. A page stops before the next event exceeds the budget; an oversized first event is clipped instead. Check view `truncated` for budget exhaustion and event `truncated` / `originalLength` for individual previews.
 - `--event-index I` (zero-based) selects one original event, bypassing level, filters, paging and default budget. Supply an explicit budget to cap it. A missing index returns no events. Use HTTP `runId` to pin an older run. Raw payloads are omitted at both levels unless explicitly requested via `--include-raw` or `includeRaw=true`.
-- The web timeline uses the same signal/all-event filters and expands truncated rows by index. Tool output and raw JSON start collapsed.
+- HTTP lists can use `previewChars=N` (positive integer) instead of the default or explicit page budget. Search matches full text before each row is clipped to N UTF-16 units. Clipped rows carry `truncated: true` and `originalLength`. An exact `eventIndex` ignores `previewChars` but honors explicit `maxChars`.
+- The web timeline requests `previewChars=240&limit=200`, loads the final 200 or fewer events in one click, and expands clipped rows by index. The JSON view shows the entire event, including `raw` when available.
 
 ### 2.4 MCP Stdio Server Contract
 
@@ -213,8 +247,8 @@ MCP shares the exact `tools` registry and `callTool` dispatcher in `bin/trifold.
 
 ### 2.5 Worker Completion & Lock Rules
 
-- Always terminate a successful Point with `commit` (or `trifold_commit`) so `conclusion.source === 'agent_commit'`, `artifacts`/`highlights` are persisted cleanly, and downstream stale propagation fires immediately.
-- If a worker exits `0` without calling `commit` or `ask-human`, `HarnessRunner.finish` falls back to `stream_extract` using the last non-empty assistant message (loses structured `artifacts`/`highlights`; fails the point if empty).
+- For an ordinary conclusion, reply directly. On successful exit without `commit` or `ask-human`, `stream_extract` records the final non-empty assistant message with empty `artifacts` and `highlights`. No message means failure.
+- To attach structured `artifacts` or `highlights`, optionally use `commit` (or `trifold_commit`) after verification. This records `agent_commit`, not a Git commit. Both completion paths validate the input snapshot (§1.1); check Point status before relying on a result.
 - Call `ask-human` **only** when a genuine irreversible human decision or unresolvable ambiguity blocks progress.
 - If the compiled prompt includes `[Human-locked]`, follow the brief literally; never silently weaken, drop, or reinterpret its requirements.
 - If the compiled prompt includes a `Recovery: run ...` section, read the failed run's `slice` or diagnose the stated error before retrying.
@@ -223,7 +257,7 @@ MCP shares the exact `tools` registry and `callTool` dispatcher in `bin/trifold.
 
 ## 3. RSI (Recursive Self-Improvement) Safety Protocol
 
-When Trifold orchestrates agents that edit Trifold's own repository (`goal.cwd` = Trifold repo root), the control plane and target codebase are the same system. Enforce all four safeguards below.
+When Trifold orchestrates agents that edit Trifold's own repository (`goal.cwd` = Trifold repo root), the control plane and target codebase are the same system. Enforce the safeguards below.
 
 ### 3.1 Strict Disjoint File Ownership for Parallel Points
 
@@ -232,7 +266,7 @@ Parallel Points under one `goal.cwd` share a single git working tree (`codex --s
 1. Partition work across parallel Points by **strictly disjoint file/directory allowlists** (e.g., Point A owns `.github/workflows/**`; Point B owns `AGENTS.md` + `docs/agent-playbook.md`; Point C owns `web/**`).
 2. State `EXCLUSIVE FILE OWNERSHIP: ONLY create/edit <paths> (do NOT touch <other paths>!)` explicitly in every parallel Point's `prompt`, and set `lockedByHuman: true`.
 3. Serialize any cross-cutting integration Point (shared type changes, lockfile updates, full-app screenshot capture, README assembly, final verification, `git push`) behind explicit `dependsOn` edges from all upstream producer Points so `run-ready` starts it only after every producer is `done`.
-4. Before `commit`, each worker MUST verify `git status --short` / `git diff --name-only` to confirm zero out-of-scope edits.
+4. Before finishing (direct reply or structured conclusion), each worker MUST verify `git status --short` / `git diff --name-only` to confirm zero out-of-scope edits.
 
 ### 3.2 Control-Plane State Isolation (`TRIFOLD_DATA_DIR`)
 
@@ -278,3 +312,11 @@ Before committing or pushing any RSI milestone to a public repository:
    - Zero non-`https://registry.npmjs.org/` `"resolved"` entries in `package-lock.json`.
    - Zero secrets, tokens, or `~/.trifold` dumps.
 4. **Human approval gate**: Raise a `needs_human` gate (`ask-human` or dedicated decision Point) and wait for explicit human confirmation (`POST /api/points/:id/answer`) before pushing to a public remote or publishing releases.
+
+### 3.5 Review limits
+
+**1+1 Convergent Review & Occam's Razor Adjudication** — The limit applies per milestone, not per patch or Point.
+
+1. **One full review at most.** Use an independent Codex reviewer to identify real P0/P1 failures. Require a reachable trigger, impact and evidence. Also ask what can be removed: redundant state columns, duplicate sources of truth and unnecessary state machines.
+2. **Steward decision.** For a contrived multi-step edge case or a fix requiring new state columns or a complex state machine, the Steward must apply Occam's razor. Prefer a simpler invariant or record **won't fix** with the tradeoff. Never add defensive complexity solely to satisfy a reviewer.
+3. **One delta review at most, only after fixing a confirmed P0/P1.** Inspect only the fix, its direct effects and regression evidence. Otherwise skip this round. Do not restart a full review or chain further reviews. Escalate unresolved blockers to the human; passing review does not authorize a Git commit.

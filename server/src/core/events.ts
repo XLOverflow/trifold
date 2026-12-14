@@ -8,7 +8,10 @@ import type { EventBusLike } from '../../../shared/interfaces.ts';
 import type { SessionEvent, SessionView, TrifoldSseEvent } from '../../../shared/types.ts';
 
 const signals = new Set<SessionEvent['kind']>(['tool_call', 'cross_read', 'graph_op', 'message', 'error', 'usage']);
-type SessionViewArgs = Parameters<EventBusLike['buildSessionView']>[0] & { includeRaw?: boolean };
+type SessionViewArgs = Parameters<EventBusLike['buildSessionView']>[0] & {
+  includeRaw?: boolean;
+  previewChars?: number;
+};
 type SessionViewResult = SessionView & { card: { totalEvents?: number } };
 
 function truncateText(event: SessionEvent, length: number): void {
@@ -160,6 +163,9 @@ export class TrifoldEventBus implements EventBusLike {
     if (args.maxChars !== undefined && (!Number.isSafeInteger(args.maxChars) || args.maxChars < 1)) {
       throw new RangeError('maxChars must be a positive integer');
     }
+    if (args.previewChars !== undefined && (!Number.isSafeInteger(args.previewChars) || args.previewChars < 1)) {
+      throw new RangeError('previewChars must be a positive integer');
+    }
     if (eventIndex !== undefined && (!Number.isSafeInteger(eventIndex) || eventIndex < 0)) {
       throw new RangeError('eventIndex must be a non-negative integer');
     }
@@ -178,8 +184,12 @@ export class TrifoldEventBus implements EventBusLike {
       totalEvents, from, limit, events: [],
     };
     if (level === 'card') return view;
-    // An exact lookup expands the original event unless the caller explicitly caps it.
-    view.maxChars = args.maxChars ?? (exact ? undefined : level === 'index' ? 4000 : 8000);
+    // Preview pages budget each row instead of the whole page. Exact lookups only honor explicit maxChars.
+    const previewChars = exact ? undefined : args.previewChars;
+    if (previewChars === undefined) {
+      view.maxChars = args.maxChars ?? (exact ? undefined : level === 'index' ? 4000 : 8000);
+    }
+    const rowLimit = previewChars ?? (level === 'index' ? 220 : Infinity);
     let remaining = view.maxChars ?? Infinity;
     if (!run) return view;
     const query = exact ? undefined : args.query?.toLowerCase();
@@ -190,7 +200,7 @@ export class TrifoldEventBus implements EventBusLike {
       const position = view.totalEvents++;
       if (view.truncated || position < from || position >= from + limit) continue;
       if (args.includeRaw !== true) delete event.raw;
-      const length = level === 'index' ? Math.min(event.text.length, 220) : event.text.length;
+      const length = Math.min(event.text.length, rowLimit);
       if (length > remaining) {
         view.truncated = true;
         // Keep complete events for paging, but always make progress on an oversized first event.

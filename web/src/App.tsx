@@ -9,6 +9,7 @@ import {
   Plus,
   X,
 } from 'lucide-react';
+import type { UpdateGoalInput } from '../../shared/interfaces.ts';
 import type {
   Goal,
   GoalGraphSnapshot,
@@ -193,7 +194,7 @@ export function App() {
         const data = await fetchGoalGraph(goalId);
         setSnapshot(data);
         setGraphError(null);
-        // Keep goals array in sync with latest goal title/description/cwd
+        // Keep the goal list in sync with the graph.
         setGoals((prev) =>
           prev.map((g) => (g.id === data.goal.id ? data.goal : g)),
         );
@@ -391,14 +392,7 @@ export function App() {
     }
   };
 
-  const handleUpdateGoal = async (
-    goalId: string,
-    data: {
-      title?: string;
-      description?: string;
-      cwd?: string;
-    },
-  ) => {
+  const handleUpdateGoal = async (goalId: string, data: UpdateGoalInput) => {
     try {
       const res = await updateGoal(goalId, data);
       setGoals((prev) => prev.map((g) => (g.id === goalId ? res.goal : g)));
@@ -921,7 +915,11 @@ export function App() {
         {/* Natural-Language Command Bar (only when a Goal is active) */}
         {selectedGoal && (
           <CommandBar
-            disabled={!selectedGoalId}
+            disabled={selectedGoal.id !== selectedGoalId}
+            autoAdvance={selectedGoal.autoAdvance}
+            onToggleAutoAdvance={() =>
+              handleUpdateGoal(selectedGoal.id, { autoAdvance: !selectedGoal.autoAdvance })
+            }
             defaultHarness={defaultHarness}
             readyCount={readyCount}
             staleCount={staleCount}

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
+  Circle,
   Loader2,
   Play,
   Plus,
@@ -20,6 +21,8 @@ import { getHarnessShortName } from '../lib/layout.ts';
 
 interface CommandBarProps {
   disabled: boolean;
+  autoAdvance: boolean;
+  onToggleAutoAdvance: () => Promise<void>;
   defaultHarness: HarnessKind;
   readyCount: number;
   staleCount: number;
@@ -37,6 +40,8 @@ interface CommandBarProps {
 
 export function CommandBar({
   disabled,
+  autoAdvance,
+  onToggleAutoAdvance,
   defaultHarness,
   readyCount,
   staleCount,
@@ -54,6 +59,7 @@ export function CommandBar({
   const [instruction, setInstruction] = useState('');
   const [harness, setHarness] = useState<HarnessKind>(defaultHarness);
   const [harnessTouched, setHarnessTouched] = useState(false);
+  const [togglingAutoAdvance, setTogglingAutoAdvance] = useState(false);
 
   useEffect(() => {
     if (!harnessTouched) {
@@ -62,6 +68,17 @@ export function CommandBar({
   }, [defaultHarness, harnessTouched]);
 
   const canSubmit = !disabled && !planning && instruction.trim().length > 0;
+
+  const handleToggleAutoAdvance = async () => {
+    setTogglingAutoAdvance(true);
+    try {
+      await onToggleAutoAdvance();
+    } catch {
+      // App reports the error; keep displaying the server's last confirmed setting.
+    } finally {
+      setTogglingAutoAdvance(false);
+    }
+  };
 
   const handlePlan = async (apply: boolean) => {
     const text = instruction.trim();
@@ -195,6 +212,18 @@ export function CommandBar({
               推进就绪点
               {readyCount > 0 ? ` (${readyCount})` : ''}
             </span>
+          </button>
+
+          <button
+            type="button"
+            className={autoAdvance ? 'tf-btn tf-btn-primary' : 'tf-btn'}
+            disabled={disabled || togglingAutoAdvance}
+            aria-pressed={autoAdvance}
+            onClick={() => void handleToggleAutoAdvance()}
+            title="自动推进就绪点，遇到待人工处理或失败的节点时暂停"
+          >
+            <Circle size={10} fill={autoAdvance ? 'currentColor' : 'none'} aria-hidden="true" />
+            <span>自动推进</span>
           </button>
 
           {staleCount > 0 && (

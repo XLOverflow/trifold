@@ -47,6 +47,10 @@ interface ViewportTransform {
   scale: number;
 }
 
+const MIN_SCALE = 0.35;
+const MAX_SCALE = 1.8;
+const READABLE_MIN_SCALE = 0.85;
+
 export function GraphCanvas({
   goalId,
   tasks,
@@ -109,24 +113,76 @@ export function GraphCanvas({
     );
   }, [activePointId, layout.edges, layout.unlinkedCrossReadArcs]);
 
-  const fitView = useCallback(() => {
+  const fitView = useCallback(
+    (mode: 'readable' | 'overview' = 'readable') => {
+      const el = containerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      const pad = rect.width < 640 ? 8 : 16;
+      const availW = Math.max(200, rect.width - pad * 2);
+      const availH = Math.max(200, rect.height - pad * 2);
+      // The world already includes CANVAS_PAD on each side of the lanes.
+      const contentW = Math.max(1, layout.width - 2 * CANVAS_PAD);
+      const contentH = Math.max(1, layout.height - 2 * CANVAS_PAD);
+      const rawFitScale = Math.min(availW / contentW, availH / contentH);
+      const floor = mode === 'overview' ? MIN_SCALE : READABLE_MIN_SCALE;
+      const scale = Math.min(1, Math.max(floor, rawFitScale));
+
+      const focusNode =
+        mode === 'readable'
+          ? (selectedPointId ? layout.nodesById.get(selectedPointId) : undefined) ??
+            layout.nodes.find((n) => isPointLive(n.point, liveRunIds)) ??
+            layout.nodes.find((n) => n.point.status === 'needs_human') ??
+            layout.nodes.find((n) => n.point.status === 'failed' || n.point.status === 'stale')
+          : undefined;
+
+      const minX = rect.width - pad - (layout.width - CANVAS_PAD) * scale;
+      const maxX = pad - CANVAS_PAD * scale;
+      let x: number;
+      if (contentW * scale <= availW) {
+        x = Math.round((rect.width - layout.width * scale) / 2);
+      } else if (focusNode) {
+        const centered = rect.width / 2 - (focusNode.x + focusNode.width / 2) * scale;
+        x = Math.round(Math.min(maxX, Math.max(minX, centered)));
+      } else {
+        x = Math.round(maxX);
+      }
+
+      const minY = rect.height - pad - (layout.height - CANVAS_PAD) * scale;
+      const maxY = pad - CANVAS_PAD * scale;
+      let y: number;
+      if (contentH * scale <= availH) {
+        y = Math.round(Math.max(pad, Math.min(48, (rect.height - layout.height * scale) / 2)));
+      } else if (focusNode) {
+        const centered = rect.height * 0.42 - (focusNode.y + focusNode.height / 2) * scale;
+        y = Math.round(Math.min(maxY, Math.max(minY, centered)));
+      } else {
+        y = Math.round(maxY);
+      }
+
+      autoFit.current = mode === 'readable';
+      setTransform({ x, y, scale });
+    },
+    [layout.width, layout.height, layout.nodes, layout.nodesById, selectedPointId, liveRunIds],
+  );
+
+  const handleToggleFit = () => {
     const el = containerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-
     const pad = rect.width < 640 ? 8 : 16;
     const availW = Math.max(200, rect.width - pad * 2);
     const availH = Math.max(200, rect.height - pad * 2);
-    // The world already includes a margin on each side of the lanes.
-    const scaleX = availW / (layout.width - 2 * CANVAS_PAD);
-    const scaleY = availH / Math.max(layout.height, 1);
-    const scale = Math.min(1, Math.max(0.35, Math.min(scaleX, scaleY)));
-    const x = Math.round((rect.width - layout.width * scale) / 2);
-    const y = Math.round(Math.max(pad, Math.min(48, (rect.height - layout.height * scale) / 2)));
-    autoFit.current = true;
-    setTransform({ x, y, scale });
-  }, [layout.width, layout.height]);
+    const rawFitScale = Math.min(
+      availW / Math.max(1, layout.width - 2 * CANVAS_PAD),
+      availH / Math.max(1, layout.height - 2 * CANVAS_PAD),
+    );
+    const canZoomOutToOverview = rawFitScale < READABLE_MIN_SCALE - 0.02;
+    const atReadableZoom = transform.scale >= READABLE_MIN_SCALE - 0.02;
+    fitView(canZoomOutToOverview && atReadableZoom ? 'overview' : 'readable');
+  };
 
   // Keep fitted graphs visible beside the drawer without resetting manual pan/zoom.
   useEffect(() => {
@@ -178,7 +234,7 @@ export function GraphCanvas({
         const pointerY = e.clientY - rect.top;
         const factor = e.deltaY < 0 ? 1.09 : 0.91;
         setTransform((prev) => {
-          const nextScale = Math.min(1.8, Math.max(0.35, prev.scale * factor));
+          const nextScale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, prev.scale * factor));
           const ratio = nextScale / prev.scale;
           return {
             scale: nextScale,
@@ -206,7 +262,7 @@ export function GraphCanvas({
     const cx = rect.width / 2;
     const cy = rect.height / 2;
     setTransform((prev) => {
-      const nextScale = Math.min(1.8, Math.max(0.35, prev.scale * factor));
+      const nextScale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, prev.scale * factor));
       const ratio = nextScale / prev.scale;
       return {
         scale: nextScale,
@@ -806,9 +862,9 @@ export function GraphCanvas({
           type="button"
           className="tf-icon-btn"
           style={{ width: 28, height: 28 }}
-          onClick={fitView}
-          aria-label="适应画布"
-          title="适应视图"
+          onClick={handleToggleFit}
+          aria-label="切换适读视图与全景概览"
+          title={transform.scale >= READABLE_MIN_SCALE - 0.02 ? '全景概览 / 重置视图' : '回到适读大小 (85%+)'}
         >
           <Maximize2 size={14} />
         </button>

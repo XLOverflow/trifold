@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { constants, copyFileSync, lstatSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
 const usage = `Usage: trifold <command>
@@ -9,6 +12,7 @@ const usage = `Usage: trifold <command>
   link <fromPointId> <toPointId>
   ask-human --question '...' [--options 'A|B|C']
   commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2']
+  install-skill [--dir <path>]  Write SKILL.md in this directory (default: ~/.agents/skills/trifold)
   mcp | serve`;
 
 const string = { type: 'string' };
@@ -113,6 +117,25 @@ export async function callTool(name, args = {}) {
 
 async function main([command, ...argv]) {
   if (!command || ['--help', '-h', 'help'].includes(command)) return console.log(usage);
+  if (command === 'install-skill') {
+    const { values: { dir } } = parseArgs({ args: argv, options: { dir: string } });
+    if (dir !== undefined && !dir.trim()) throw new Error('--dir requires a directory');
+    const target = dir === undefined ? join(homedir(), '.agents', 'skills', 'trifold') : resolve(dir);
+    mkdirSync(target, { recursive: true });
+    const path = join(target, 'SKILL.md');
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error('Refusing to replace symbolic link: ' + path);
+    }
+    const temp = join(target, `.SKILL.md.${crypto.randomUUID()}.tmp`);
+    copyFileSync(new URL('../skills/trifold/SKILL.md', import.meta.url), temp, constants.COPYFILE_EXCL);
+    try {
+      renameSync(temp, path);
+    } catch (error) {
+      rmSync(temp, { force: true });
+      throw error;
+    }
+    return console.log(JSON.stringify({ path }));
+  }
   if (command === 'mcp') {
     const { serveMcp } = await import('../server/src/mcp/stdio-server.ts');
     return serveMcp({ tools, callTool });

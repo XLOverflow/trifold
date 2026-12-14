@@ -20,7 +20,8 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 - **Causal consistency** (V0.4):
   - Changing `Goal.description` invalidates completed work goal-wide. Semantic point changes bump `Point.version` and invalidate completed descendants transitively, including across pending nodes. Preserve `needs_human` gates with unfinished inputs or no prior work (v1, no conclusion or active/last run).
   - Capture `Run.pointVersion` and direct `upstreamVersions` from the compiled context. Both stream completion and agent commit validate the same snapshot in a SQLite write transaction. Changed point version, dependency set, upstream version or non-`done` input means `stale` with a reason and an auditable conclusion, **not** `done`. Check Point status, not just Run success.
-- **Session fidelity**: `Point.sessionVersion` tracks the native session, not later human edits. Preserve explicit sync deltas when inheriting or resuming. `kvCacheAttempted` is intent, not a hit. Use measured `Run.usage`; missing counters are not zeros.
+- **Session fidelity**: `Point.sessionVersion` tracks the native session, not later human edits. Read actual launch strategy from `Run.sessionStrategy`, never a new preview. Legacy runs and native imports have no recorded strategy. `kvCacheAttempted` is intent, not a hit. Use measured `Run.usage`; missing counters are not zeros.
+- **Goal auto-advance (V0.5)**: `Goal.autoAdvance` defaults to `false`. `PATCH /api/goals/:id` with `{"autoAdvance":true}` can immediately launch billable work. Enabling and successful Point completions trigger deterministic readiness checks, not planner calls. Fill up to three concurrent slots with ready `pending` Points only. Any `needs_human` or `failed` Point pauses new automatic starts across the Goal without clearing the flag or stopping live runs. See [wave and gate handling](docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates).
 - **Bounded cross-reads**: use L0 card, L1 index, then `--event-index N` for one event. Limit text with `--max-chars N`; raw payloads are opt-in. See the [playbook](docs/agent-playbook.md) for paging and measurement rules.
 - **Truthful liveness**: `GoalGraphSnapshot.liveRunIds` reflects only live entries in `HarnessRunner.activeProcesses`. Startup calls `store.reconcileOrphanedRuns()` to mark crashed `running` runs `interrupted` and their points `failed`. Subprocesses spawn in detached process groups (`-pid` termination: `SIGTERM` -> 3s -> `SIGKILL`).
 
@@ -36,6 +37,12 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 | Fan-out or cross-Task | `fork_upstream` | `fresh` |
 
 `mode=fresh` never inherits; `mode=resume` continues the Point's own matching session. Append mutates the upstream thread; fork creates an isolated branch. For Codex fork/resume, the runner snapshots cumulative usage **before spawn** and deducts it once when the returned input count covers the baseline. Aggregate persisted `Run.usage`, not raw stream totals. See [selection and accounting](docs/agent-playbook.md#12-context-compilation--kv-cache-reuse-get-apipointsidcontext).
+
+### Worker prompts and Skill (V0.5)
+- Fresh prompts and imported prefixes need the Goal, cwd and Task. Otherwise append/fork/resume omit the Goal unless the target or selected source has `staleReason === "目标描述已变更"`. Do not replay a large Goal on every turn.
+- Append/fork sends the new Point, the Task when crossing Tasks, and non-inherited upstream cards. Self-resume omits the old brief and unchanged cards. Preserve sync deltas, extra instructions and recovery information.
+- [`skills/trifold/SKILL.md`](skills/trifold/SKILL.md) is the portable worker reference. `trifold install-skill` copies it to `~/.agents/skills/trifold/SKILL.md`; `--dir <path>` writes directly to `<path>/SKILL.md`. Fresh prompts and imported prefixes get one fallback CLI line without the Skill, otherwise just a Skill hint when a `card_and_read` input exists.
+- Reply directly for ordinary conclusions (`stream_extract`). Use Trifold `commit` for structured artifacts/highlights, not as a mandatory final turn; `ask-human` pauses for a genuine decision. Neither command is a Git operation.
 
 ### Canonical Enums & TypeScript Rules
 - `HarnessKind`: `'codex' | 'agy'` (default `'codex'`).
@@ -57,12 +64,12 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 | `server/src/core/graph.ts` | DAG cycle detection, downstream BFS, `propagateStale`, `propagateGoalStale`, `getReadyPoints`, `forkPoint`, `isGraphPatchOp`, transactional `applyGraphPatch`. |
 | `server/src/core/context-compiler.ts` | `planPointContext` / `compilePointPrompt`: session strategy (`fresh`, `fork_upstream`, `append_upstream`, `resume_self`) and upstream delivery (`inherited_prefix`, `inline_text`, `card_and_read`). |
 | `server/src/core/events.ts` | `TrifoldEventBus`: SSE fan-out + 15s heartbeat, locked JSONL event append, progressive L0/L1/L2 `buildSessionView`. |
-| `server/src/harnesses/runner.ts` | `HarnessRunner`: spawns `codex` / `agy`, streams events, `startPointRun`, `stopPointRun`, `runReadyPoints`, `planGraph`, `importNativeSession`. |
+| `server/src/harnesses/runner.ts` | `HarnessRunner`: spawns `codex` / `agy`, streams events, `startPointRun`, `stopPointRun`, `runReadyPoints`, `maybeAutoAdvance`, `planGraph`, `importNativeSession`. |
 | `server/src/harnesses/detect.ts` | Resolves `codex`/`agy` binaries (`TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `PATH`) and dynamically discovers local models (`CODEX_HOME/config.toml`, `agy models`). |
 | `server/src/harnesses/native-sessions.ts` | Safe local session scanner (`~/.codex/sessions`, `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/conversations`) with `realpathSync` containment. |
 | `server/src/harnesses/parsers.ts` | Codex/AGY stream-JSON line parsers, native rollout/transcript parsers, `extractJsonFromText`. |
 | `server/src/mcp/stdio-server.ts` | Zero-dep JSON-RPC 2.0 MCP stdio server wrapping `bin/trifold.mjs` `tools`/`callTool`. |
-| `bin/trifold.mjs` | Unified CLI (`graph`, `read-session`, `spawn-point`, `link`, `ask-human`, `commit`, `mcp`, `serve`) and canonical MCP tool schemas (`trifold_*`). |
+| `bin/trifold.mjs` | Unified CLI (`graph`, `read-session`, `spawn-point`, `link`, `ask-human`, `commit`, `install-skill`, `mcp`, `serve`) and canonical MCP tool schemas (`trifold_*`). |
 | `web/src/**`, `web/vite.config.ts` | React 19 + Tailwind v4 SPA (`App.tsx`, `lib/api.ts`, `lib/layout.ts`, `components/*`, `styles/trifold.css`). Dev server `:5179` proxies `/api` to `:4319`. |
 | `tests/core.test.ts`, `tests/harnesses.test.ts` | `node:test` suites covering store, DAG, stale propagation, context compiler, events, router, parsers, runner, CLI, and MCP. |
 
@@ -83,6 +90,11 @@ Runtime & dev:
 - `npm run dev:server` — watch-mode backend (`--experimental-strip-types --watch`).
 - `npm run dev:web` — Vite dev server on `:5179` proxying `/api` to `:4319`.
 - Key env vars: `TRIFOLD_DATA_DIR` (default `~/.trifold`), `TRIFOLD_HOST` (default `127.0.0.1`), `TRIFOLD_PORT` / `PORT` (default `4319`), `TRIFOLD_API_URL` (default `http://127.0.0.1:4319`), `TRIFOLD_DEFAULT_EFFORT` (default `high`), `TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`.
+
+### 1+1 Convergent Review & Occam's Razor Adjudication
+
+- Per milestone, allow at most **one full independent Codex review** for real P0/P1 failures and overengineering, including redundant state columns. Only a confirmed P0/P1 fix permits **one narrow delta review** of that fix. Never restart the full review loop.
+- For contrived multi-step edge cases or proposals requiring new state columns or complex state machines, the Steward must apply Occam's razor: prefer a simpler invariant or record **won't fix**. Never add defensive complexity just to satisfy a reviewer. See the [review procedure](docs/agent-playbook.md#35-review-limits).
 
 ## 4. Public-Safety & Hygiene Rules (Hard Constraints)
 

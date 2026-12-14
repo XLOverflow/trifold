@@ -102,10 +102,13 @@ export function runConclusionPatch(
   store: TransactionalStore, point: Point, run: Run | null, conclusion: PointConclusion,
 ): UpdatePointRuntimeInput {
   const staleReason = runDriftReason(store, point, run);
+  const ownVersionDrifted = Boolean(run && point.version !== run.pointVersion);
   return {
     status: staleReason ? 'stale' : 'done', staleReason, pendingQuestion: null,
     conclusion, bumpVersion: true,
-    sessionVersion: run?.nativeSessionId && run.id === point.activeRunId ? point.version + 1 : undefined,
+    sessionVersion: run?.nativeSessionId && run.id === point.activeRunId
+      ? (ownVersionDrifted ? run.pointVersion : point.version + 1)
+      : undefined,
   };
 }
 

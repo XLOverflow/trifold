@@ -401,7 +401,7 @@ export function InboxView({
                       </div>
 
                       <div
-                        className="tf-mono"
+                        className={latestRun?.status === 'interrupted' ? undefined : 'tf-mono'}
                         style={{
                           padding: '8px 10px',
                           borderRadius: 'var(--radius-tight)',
@@ -412,7 +412,11 @@ export function InboxView({
                           wordBreak: 'break-word',
                         }}
                       >
-                        {latestRun?.error || '运行异常终止，请打开 Session 轨迹检查原始日志。'}
+                        {latestRun?.status === 'interrupted'
+                          ? point.nativeSessionId
+                            ? '上次执行被意外中断（如服务重启）。中断前上下文与文件进度已保留，可直接从断点续跑。'
+                            : '上次执行被意外中断（如服务重启），尚未生成会话记录，可直接重新运行。'
+                          : latestRun?.error || '运行异常终止，请打开 Session 轨迹检查原始日志。'}
                       </div>
                     </div>
 
@@ -431,7 +435,11 @@ export function InboxView({
                         onClick={async () => {
                           setRunningId(point.id);
                           try {
-                            await onRunPoint(point.id, 'fresh');
+                            const mode =
+                              latestRun?.status === 'interrupted' && point.nativeSessionId
+                                ? 'resume'
+                                : 'fresh';
+                            await onRunPoint(point.id, mode);
                           } finally {
                             setRunningId(null);
                           }
@@ -442,7 +450,11 @@ export function InboxView({
                         ) : (
                           <RotateCcw size={13} />
                         )}
-                        <span>重试</span>
+                        <span>
+                          {latestRun?.status === 'interrupted' && point.nativeSessionId
+                            ? '从断点续跑'
+                            : '重试'}
+                        </span>
                       </button>
                     </div>
                   </div>

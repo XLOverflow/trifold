@@ -26,6 +26,7 @@ export interface Goal {
   title: string;
   description: string;
   cwd: string;
+  autoAdvance: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -109,6 +110,8 @@ export interface Run {
   harness: HarnessKind;
   model: string;
   mode: 'fresh' | 'resume';
+  /** Strategy used at launch; unknown for legacy runs and native imports. */
+  sessionStrategy?: SessionStrategy | null;
   status: RunStatus;
   pid: number | null;
   nativeSessionId: string | null;

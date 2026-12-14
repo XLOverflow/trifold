@@ -33,6 +33,7 @@ export interface UpdateGoalInput {
   title?: string;
   description?: string;
   cwd?: string;
+  autoAdvance?: boolean;
 }
 
 export interface CreateTaskInput {
@@ -78,6 +79,7 @@ export interface CreateRunInput {
   harness: HarnessKind;
   model: string;
   mode: 'fresh' | 'resume';
+  sessionStrategy?: Run['sessionStrategy'];
   eventsPath: string;
   compiledPrompt: string;
   nativeSessionId?: string | null;
@@ -190,6 +192,7 @@ export interface HarnessRunnerLike {
     includeStale?: boolean;
     maxConcurrency?: number;
   }): Promise<{ startedRuns: Run[]; skippedPointIds: string[] }>;
+  maybeAutoAdvance(goalId: string): Promise<{ startedRuns: Run[]; pausedReason?: string }>;
   planGraph(args: {
     goalId: string;
     instruction: string;

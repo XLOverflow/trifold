@@ -238,36 +238,32 @@ export class HarnessRunner implements HarnessRunnerLike {
     const effort: ReasoningEffort = args.effort ?? settings.defaultEffort;
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
-    if (mode === 'resume' && (!point.nativeSessionId || !/^[\w][\w-]*$/.test(point.nativeSessionId) || harness !== point.harness)) {
-      throw new Error('Resume requires a native session for the selected harness');
-    }
     const plan = planPointContext({
-      goal, task, point: { ...point, harness, model }, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+      goal, task, point, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
     });
-    const compiledPrompt = plan.compiledPrompt;
-    const validSessionId = plan.inheritNativeSessionId && /^[\w][\w-]*$/.test(plan.inheritNativeSessionId)
-      ? plan.inheritNativeSessionId
-      : null;
-    const forkId = plan.sessionStrategy === 'fork_upstream' ? validSessionId : null;
-    const resumeId = (plan.sessionStrategy === 'resume_self' || plan.sessionStrategy === 'append_upstream') ? validSessionId : null;
-    const inheritedId = forkId ?? resumeId;
+    const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;
+    if (mode === 'resume' && sessionStrategy !== 'resume_self') {
+      throw new Error('Resume requires a native session for the selected harness');
+    }
+    const forkId = sessionStrategy === 'fork_upstream' ? inheritedId : null;
+    const resumeId = sessionStrategy === 'fork_upstream' ? null : inheritedId;
     // Resume writes to the same rollout, so snapshot its totals before spawning.
     const baselinePath = harness === 'codex' && inheritedId ? nativeFile('codex', inheritedId) : null;
     const baseline = baselinePath ? readCodexCumulativeUsage(baselinePath) : null;
     const persistedMode: 'fresh' | 'resume' = inheritedId ? 'resume' : 'fresh';
-    const initialNativeId = plan.sessionStrategy === 'resume_self' ? resumeId : null;
+    const initialNativeId = sessionStrategy === 'resume_self' ? resumeId : null;
     let run = store.createRun({
-      goalId, pointId, mode: persistedMode, harness, model, compiledPrompt, eventsPath: this.eventsPath(),
+      goalId, pointId, mode: persistedMode, sessionStrategy, harness, model, compiledPrompt, eventsPath: this.eventsPath(),
       pointVersion: point.version,
       upstreamVersions: Object.fromEntries(plan.upstreams.map(u => [u.pointId, u.version])),
       nativeSessionId: initialNativeId, nativeSessionPath: initialNativeId ? point.nativeSessionPath : null,
     });
-    if (forkId || plan.sessionStrategy === 'append_upstream') {
+    if (forkId || sessionStrategy === 'append_upstream') {
       this.append(run, {
         timestamp: now(),
         kind: 'system',
-        title: plan.sessionStrategy === 'fork_upstream' ? 'Fork 继承上游会话（复用 KV Cache）' : '同任务续接上游会话（复用 KV Cache）',
+        title: sessionStrategy === 'fork_upstream' ? 'Fork 继承上游会话（复用 KV Cache）' : '同任务续接上游会话（复用 KV Cache）',
         text: plan.strategySummary,
         targetPointId: plan.inheritFromPointId ?? undefined,
         status: 'ok',
@@ -301,8 +297,11 @@ export class HarnessRunner implements HarnessRunnerLike {
           run = bound;
           const current = store.getPoint(pointId);
           if (current?.activeRunId !== run.id) return;
-          const committed = current.status !== 'running' && current.conclusion?.source === 'agent_commit';
-          this.runtime(pointId, { nativeSessionId, sessionVersion: committed ? current.version : run.pointVersion });
+          const committedDone = current.status === 'done' && current.conclusion?.source === 'agent_commit';
+          this.runtime(pointId, {
+            nativeSessionId,
+            sessionVersion: committedDone ? current.version : run.pointVersion,
+          });
         });
       },
       onEvent: event => this.append(run, event),
@@ -332,6 +331,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const ids = { goalId, pointId, runId };
     this.activeProcesses.delete(pointId);
     let updated: Run | null = null;
+    let pointDone = false;
     try {
       const endedAt = now();
       const summary = result.message.trim();
@@ -360,6 +360,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         }
         const final = this.runtime(pointId, runtime);
         if (runtime.bumpVersion) propagateStale(store, pointId, `Updated: ${final.title} (v${final.version})`);
+        pointDone = final.status === 'done';
         return finished;
       });
       if (updated?.error) this.append(run, { timestamp: endedAt, kind: 'error', title: 'Run failed', text: updated.error, status: 'error' });
@@ -367,6 +368,8 @@ export class HarnessRunner implements HarnessRunnerLike {
       eventBus.publish({ type: 'run.completed', ...ids, payload: updated });
       eventBus.publish({ type: 'graph.changed', ...ids });
     }
+    // An early commit releases neither the native session nor its slot until exit.
+    if (pointDone) void this.maybeAutoAdvance(goalId);
   }
 
   async stopPointRun(pointId: string) {
@@ -381,13 +384,47 @@ export class HarnessRunner implements HarnessRunnerLike {
     return this.options.store.getPoint(pointId);
   }
 
-  async runReadyPoints({ goalId, includeStale, maxConcurrency = 3 }: Args<'runReadyPoints'>) {
+  async maybeAutoAdvance(goalId: string): Promise<{ startedRuns: Run[]; pausedReason?: string }> {
+    const { store } = this.options;
+    try {
+      if (!store.getGoal(goalId)?.autoAdvance) return { startedRuns: [] };
+      const blocker = store.listPoints(goalId).find(p => p.status === 'needs_human' || p.status === 'failed');
+      if (blocker) return { startedRuns: [], pausedReason: blocker.status };
+
+      const { startedRuns } = await this.runReadyPoints(
+        { goalId, includeStale: false, maxConcurrency: 3 },
+        (pointId, error) => console.error('Auto-advance failed to start point', pointId, error),
+      );
+      return { startedRuns };
+    } catch (error) {
+      console.error('Failed to auto-advance goal', goalId, error);
+      return { startedRuns: [], pausedReason: 'error' };
+    }
+  }
+
+  async runReadyPoints(
+    { goalId, includeStale, maxConcurrency = 3 }: Args<'runReadyPoints'>,
+    onStartError?: (pointId: string, error: unknown) => void,
+  ) {
     const { store } = this.options;
     const points = store.listPoints(goalId);
-    const ready = getReadyPoints(points, store.listEdges(goalId), includeStale);
+    const edges = store.listEdges(goalId);
+    const ready = getReadyPoints(points, edges, includeStale);
+    const waitingForExit = new Set(edges.filter(e => this.activeProcesses.has(e.fromPointId)).map(e => e.toPointId));
     const slots = Math.max(0, Math.floor(maxConcurrency) - points.filter(p => this.activeProcesses.has(p.id)).length);
-    const started = await Promise.all(ready.slice(0, slots).map(point => this.startPointRun({ pointId: point.id })));
-    return { startedRuns: started.map(s => s.run), skippedPointIds: ready.slice(slots).map(p => p.id) };
+    const candidates = ready.filter(p => !waitingForExit.has(p.id)).slice(0, slots);
+    const started = await Promise.all(candidates.map(async point => {
+      try {
+        return (await this.startPointRun({ pointId: point.id })).run;
+      } catch (error) {
+        if (!onStartError) throw error;
+        onStartError(point.id, error);
+        return null;
+      }
+    }));
+    const startedRuns = started.filter(run => run !== null);
+    const startedIds = new Set(startedRuns.map(run => run.pointId));
+    return { startedRuns, skippedPointIds: ready.filter(p => !startedIds.has(p.id)).map(p => p.id) };
   }
 
   async planGraph({ goalId, instruction, harness = 'codex' }: Args<'planGraph'>) {
@@ -442,7 +479,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         eventsPath, compiledPrompt: prompt, ...native });
       const endedAt = now();
       const imported = this.runtime(point.id, {
-        ...native, lastRunId: run.id, status: 'done', bumpVersion: true, sessionVersion: point.version + 1,
+        ...native, lastRunId: run.id, status: 'done', sessionVersion: 0,
         conclusion: { summary: summary.slice(0, 2000), artifacts: [], highlights: [], updatedAt: endedAt, source: 'native_import' },
       });
       return { point: imported, run: store.updateRun(run.id, { status: 'done', endedAt })! };

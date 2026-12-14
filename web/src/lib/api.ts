@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
 import type {
   Edge,
   Goal,
@@ -92,6 +93,18 @@ export function updateSettings(body: {
   );
 }
 
+export function pickDirectory(
+  initialPath?: string,
+): Promise<{ path: string | null; cancelled: boolean }> {
+  return requestJson<{ path: string | null; cancelled: boolean }>(
+    '/api/system/pick-directory',
+    {
+      method: 'POST',
+      body: JSON.stringify(initialPath ? { initialPath } : {}),
+    },
+  );
+}
+
 export function fetchGoals(): Promise<{ goals: Goal[] }> {
   return requestJson<{ goals: Goal[] }>('/api/goals');
 }
@@ -109,11 +122,7 @@ export function createGoal(body: {
 
 export function updateGoal(
   goalId: string,
-  body: {
-    title?: string;
-    description?: string;
-    cwd?: string;
-  },
+  body: UpdateGoalInput,
 ): Promise<{ goal: Goal; staledPointIds?: string[] }> {
   return requestJson<{ goal: Goal; staledPointIds?: string[] }>(
     `/api/goals/${encodeURIComponent(goalId)}`,
@@ -326,6 +335,7 @@ export function fetchPointSession(
     from?: number;
     limit?: number;
     maxChars?: number;
+    previewChars?: number;
     eventIndex?: number;
     includeRaw?: boolean;
     query?: string;
@@ -337,6 +347,7 @@ export function fetchPointSession(
   if (params?.from !== undefined) sp.set('from', String(params.from));
   if (params?.limit !== undefined) sp.set('limit', String(params.limit));
   if (params?.maxChars !== undefined) sp.set('maxChars', String(params.maxChars));
+  if (params?.previewChars !== undefined) sp.set('previewChars', String(params.previewChars));
   if (params?.eventIndex !== undefined) sp.set('eventIndex', String(params.eventIndex));
   if (params?.includeRaw) sp.set('includeRaw', 'true');
   if (params?.query) sp.set('query', params.query);

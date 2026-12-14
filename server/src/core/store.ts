@@ -31,6 +31,7 @@ function defaultEnvEffort(): ReasoningEffort {
 function hydrate<T>(row: Record<string, SQLOutputValue>): T {
   const { locked_by_human, pins_json, constraints_json, ...data }: Record<string, unknown> = row;
   if (locked_by_human !== undefined) data.lockedByHuman = Boolean(locked_by_human);
+  if (data.autoAdvance !== undefined) data.autoAdvance = Boolean(data.autoAdvance);
   for (const key of jsonColumns) {
     if (typeof row[key] === 'string') data[key] = JSON.parse(row[key]);
   }
@@ -84,7 +85,8 @@ export class TrifoldStore implements StoreLike {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS goals (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
-        cwd TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
+        cwd TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
+        autoAdvance INTEGER NOT NULL DEFAULT 0
       ) STRICT;
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY, goalId TEXT NOT NULL REFERENCES goals ON DELETE CASCADE,
@@ -129,6 +131,11 @@ export class TrifoldStore implements StoreLike {
       ) STRICT;
     `);
 
+    const goalColumns = this.columns('goals');
+    if (!goalColumns.has('autoAdvance')) {
+      this.db.exec('ALTER TABLE goals ADD COLUMN autoAdvance INTEGER NOT NULL DEFAULT 0');
+    }
+    if (goalColumns.has('version')) this.db.exec('ALTER TABLE goals DROP COLUMN version');
     const pointColumns = this.columns('points');
     if (!pointColumns.has('locked_by_human')) {
       this.db.exec('ALTER TABLE points ADD COLUMN locked_by_human INTEGER NOT NULL DEFAULT 0');
@@ -136,9 +143,14 @@ export class TrifoldStore implements StoreLike {
     if (!pointColumns.has('sessionVersion')) {
       this.db.exec('ALTER TABLE points ADD COLUMN sessionVersion INTEGER');
     }
+    if (pointColumns.has('sessionGoalVersion')) this.db.exec('ALTER TABLE points DROP COLUMN sessionGoalVersion');
     const runColumns = this.columns('runs');
     if (!runColumns.has('pointVersion')) {
       this.db.exec('ALTER TABLE runs ADD COLUMN pointVersion INTEGER NOT NULL DEFAULT 0');
+    }
+    if (runColumns.has('goalVersion')) this.db.exec('ALTER TABLE runs DROP COLUMN goalVersion');
+    if (!runColumns.has('sessionStrategy')) {
+      this.db.exec('ALTER TABLE runs ADD COLUMN sessionStrategy TEXT');
     }
     if (!runColumns.has('upstreamVersions')) {
       this.db.exec("ALTER TABLE runs ADD COLUMN upstreamVersions TEXT NOT NULL DEFAULT '{}'");
@@ -253,8 +265,8 @@ export class TrifoldStore implements StoreLike {
     for (const name of columns) {
       const value = input[name];
       if (value === undefined) continue;
-      if (name === 'lockedByHuman') {
-        fields.push('locked_by_human = ?');
+      if (name === 'lockedByHuman' || name === 'autoAdvance') {
+        fields.push(name === 'lockedByHuman' ? 'locked_by_human = ?' : 'autoAdvance = ?');
         values.push(Number(value));
         continue;
       }
@@ -353,7 +365,7 @@ export class TrifoldStore implements StoreLike {
   }
 
   updateGoal(key: string, input: UpdateGoalInput): Goal | null {
-    return this.update<Goal>('goals', key, input, ['title', 'description', 'cwd']);
+    return this.update<Goal>('goals', key, input, ['title', 'description', 'cwd', 'autoAdvance']);
   }
 
   deleteGoal(key: string): boolean {
@@ -463,15 +475,15 @@ export class TrifoldStore implements StoreLike {
   createRun(input: CreateRunInput): Run {
     // Prefer versions used to compile the prompt; otherwise snapshot atomically with the insert.
     return this.one<Run>(`
-      INSERT INTO runs (id, pointId, goalId, harness, model, mode, eventsPath, compiledPrompt,
+      INSERT INTO runs (id, pointId, goalId, harness, model, mode, sessionStrategy, eventsPath, compiledPrompt,
                         nativeSessionId, nativeSessionPath, startedAt, pointVersion, upstreamVersions)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
         coalesce(?, (SELECT version FROM points WHERE id = ?)),
         coalesce(?, (SELECT json_group_object(p.id, p.version)
           FROM edges e JOIN points p ON p.id = e.from_point_id
           WHERE e.goal_id = ? AND e.to_point_id = ?))
       ) RETURNING *`, id('r'), input.pointId, input.goalId,
-      input.harness, input.model, input.mode, input.eventsPath, input.compiledPrompt,
+      input.harness, input.model, input.mode, input.sessionStrategy ?? null, input.eventsPath, input.compiledPrompt,
       input.nativeSessionId ?? null, input.nativeSessionPath ?? null, now(),
       input.pointVersion ?? null, input.pointId,
       JSON.stringify(input.upstreamVersions) ?? null, input.goalId, input.pointId)!;

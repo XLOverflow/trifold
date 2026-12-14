@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { URL } from 'node:url';
 import type {
   CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
@@ -18,6 +20,107 @@ import {
   type TransactionalStore,
 } from '../core/graph.ts';
 
+export interface PickDirectoryResult {
+  path: string | null;
+  cancelled: boolean;
+}
+
+export class PickerUnavailableError extends Error {}
+
+const execFileAsync = promisify(execFile);
+
+function trimTrailingSlash(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  return trimmed.length > 1 ? trimmed.replace(/[/\\]+$/, '') : trimmed;
+}
+
+async function defaultPickDirectory(initialPath?: string): Promise<PickDirectoryResult> {
+  const validInitial =
+    initialPath && fs.statSync(initialPath, { throwIfNoEntry: false })?.isDirectory()
+      ? path.resolve(initialPath)
+      : undefined;
+
+  if (process.platform === 'darwin') {
+    const script = [
+      'on run argv',
+      '  activate',
+      '  set p to "Select working directory"',
+      '  if (count of argv) > 0 then',
+      '    set chosen to choose folder with prompt p default location (POSIX file (item 1 of argv))',
+      '  else',
+      '    set chosen to choose folder with prompt p',
+      '  end if',
+      '  return POSIX path of chosen',
+      'end run',
+    ].join('\n');
+    try {
+      const { stdout } = await execFileAsync(
+        'osascript',
+        ['-e', script, ...(validInitial ? ['--', validInitial] : [])],
+        { timeout: 120_000 },
+      );
+      const chosen = trimTrailingSlash(stdout);
+      return chosen ? { path: chosen, cancelled: false } : { path: null, cancelled: true };
+    } catch (err) {
+      const e = err as { code?: unknown; stderr?: string };
+      if (typeof e.stderr === 'string' && e.stderr.includes('-128')) {
+        return { path: null, cancelled: true };
+      }
+      if (e.code === 'ENOENT') {
+        throw new PickerUnavailableError('Directory picker is unavailable in this environment; enter a path manually.');
+      }
+      throw err;
+    }
+  }
+
+  if (process.platform === 'linux') {
+    const candidates: Array<[string, string[]]> = [
+      ['zenity', ['--file-selection', '--directory', '--title=Select working directory', ...(validInitial ? [`--filename=${validInitial}/`] : [])]],
+      ['kdialog', ['--getexistingdirectory', ...(validInitial ? [validInitial] : [])]],
+    ];
+    for (const [cmd, args] of candidates) {
+      try {
+        const { stdout } = await execFileAsync(cmd, args, { timeout: 120_000 });
+        const chosen = trimTrailingSlash(stdout);
+        return chosen ? { path: chosen, cancelled: false } : { path: null, cancelled: true };
+      } catch (err) {
+        const e = err as { code?: unknown };
+        if (e.code === 'ENOENT') continue;
+        if (e.code === 1) return { path: null, cancelled: true };
+        throw err;
+      }
+    }
+    throw new PickerUnavailableError('Directory picker is unavailable in this environment; enter a path manually.');
+  }
+
+  if (process.platform === 'win32') {
+    const ps = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$d = New-Object System.Windows.Forms.FolderBrowserDialog',
+      '$d.Description = "Select working directory"',
+      'if ($env:TRIFOLD_INITIAL_DIR) { $d.SelectedPath = $env:TRIFOLD_INITIAL_DIR }',
+      'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }',
+    ].join('; ');
+    try {
+      const { stdout } = await execFileAsync('powershell', ['-NoProfile', '-STA', '-Command', ps], {
+        env: { ...process.env, TRIFOLD_INITIAL_DIR: validInitial ?? '' },
+        timeout: 120_000,
+      });
+      const chosen = trimTrailingSlash(stdout);
+      return chosen ? { path: chosen, cancelled: false } : { path: null, cancelled: true };
+    } catch (err) {
+      const e = err as { code?: unknown };
+      if (e.code === 'ENOENT') {
+        throw new PickerUnavailableError('Directory picker is unavailable in this environment; enter a path manually.');
+      }
+      throw err;
+    }
+  }
+
+  throw new PickerUnavailableError('Directory picker is unavailable in this environment; enter a path manually.');
+}
+
 interface RouterDeps {
   store: TransactionalStore;
   eventBus: EventBusLike & {
@@ -27,6 +130,7 @@ interface RouterDeps {
   staticDir: string;
   apiUrl?: string;
   cliPath?: string;
+  pickDirectory?: (initialPath?: string) => Promise<PickDirectoryResult>;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -193,6 +297,25 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         return;
       }
 
+      // POST /api/system/pick-directory
+      if (method === 'POST' && pathname === '/api/system/pick-directory') {
+        const body = await readJsonBody<{ initialPath?: unknown }>(req);
+        if (body.initialPath !== undefined && typeof body.initialPath !== 'string') {
+          return sendError(res, 400, 'initialPath must be a string');
+        }
+        try {
+          const picker = deps.pickDirectory ?? defaultPickDirectory;
+          const result = await picker(body.initialPath?.trim() || undefined);
+          sendJson(res, 200, result);
+        } catch (err) {
+          if (err instanceof PickerUnavailableError) {
+            return sendError(res, 501, err.message);
+          }
+          throw err;
+        }
+        return;
+      }
+
       // GET /api/goals
       if (method === 'GET' && pathname === '/api/goals') {
         sendJson(res, 200, { goals: store.listGoals() });
@@ -226,6 +349,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
         if (!sub && method === 'PATCH') {
           const body = await readJsonBody<UpdateGoalInput>(req);
+          if (body.autoAdvance !== undefined && typeof body.autoAdvance !== 'boolean') {
+            return sendError(res, 400, 'autoAdvance must be a boolean');
+          }
           const existing = store.getGoal(goalId);
           if (!existing) return sendError(res, 404, 'Goal not found');
           const goal = store.updateGoal(goalId, body)!;
@@ -233,6 +359,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             ? propagateGoalStale(store, goalId, '目标描述已变更')
             : [];
           eventBus.publish({ type: 'graph.changed', goalId });
+          if (body.autoAdvance === true) void runner.maybeAutoAdvance(goalId);
           sendJson(res, 200, { goal, staledPointIds });
           return;
         }
@@ -504,9 +631,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const started = await runner.startPointRun({
               pointId,
               mode: existing.nativeSessionId ? 'resume' : 'fresh',
-              extraInstruction: `人类已对你的问题拍板：${answer}。请严格按此决定继续完成当前节点并提交结论。`,
             });
             run = started.run;
+          } else if (updated.status === 'done') {
+            void runner.maybeAutoAdvance(updated.goalId);
           }
 
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
@@ -613,10 +741,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
         if (sub === 'session' && method === 'GET') {
           const maxChars = url.searchParams.has('maxChars') ? Number(url.searchParams.get('maxChars')) : undefined;
+          const previewChars = url.searchParams.has('previewChars') ? Number(url.searchParams.get('previewChars')) : undefined;
           const index = url.searchParams.get('eventIndex');
           const eventIndex = index === null ? undefined : Number(index);
           if (maxChars !== undefined && (!Number.isSafeInteger(maxChars) || maxChars < 1)) {
             return sendError(res, 400, 'maxChars must be a positive integer');
+          }
+          if (previewChars !== undefined && (!Number.isSafeInteger(previewChars) || previewChars < 1)) {
+            return sendError(res, 400, 'previewChars must be a positive integer');
           }
           if (eventIndex !== undefined && (!index?.trim() || !Number.isSafeInteger(eventIndex) || eventIndex < 0)) {
             return sendError(res, 400, 'eventIndex must be a non-negative integer');
@@ -679,6 +811,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             limit,
             query,
             maxChars,
+            previewChars,
             eventIndex,
             includeRaw: url.searchParams.get('includeRaw') === 'true',
           };
@@ -733,6 +866,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             });
           }
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
+          if (updated.status === 'done') void runner.maybeAutoAdvance(updated.goalId);
           sendJson(res, 200, { point: updated, staledPointIds });
           return;
         }

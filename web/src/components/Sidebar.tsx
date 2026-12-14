@@ -19,7 +19,11 @@ import {
   type ReasoningEffort,
   type Task,
 } from '../../../shared/types.ts';
-import type { HealthResponse, SseConnectionState } from '../lib/api.ts';
+import {
+  pickDirectory,
+  type HealthResponse,
+  type SseConnectionState,
+} from '../lib/api.ts';
 
 interface SidebarProps {
   open: boolean;
@@ -121,6 +125,8 @@ export function Sidebar({
   const [goalCwd, setGoalCwd] = useState('');
   const [goalDesc, setGoalDesc] = useState('');
   const [creatingGoal, setCreatingGoal] = useState(false);
+  const [pickingDirTarget, setPickingDirTarget] = useState<'new' | 'edit' | null>(null);
+  const [pickDirError, setPickDirError] = useState<string | null>(null);
 
   const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
   const [editGoalTitle, setEditGoalTitle] = useState('');
@@ -143,6 +149,24 @@ export function Sidebar({
     if (a.position !== b.position) return a.position - b.position;
     return a.createdAt.localeCompare(b.createdAt);
   });
+
+  const handlePickDirectory = async (target: 'new' | 'edit') => {
+    if (pickingDirTarget) return;
+    setPickingDirTarget(target);
+    setPickDirError(null);
+    const initialPath = (target === 'new' ? goalCwd : editGoalCwd).trim() || undefined;
+    try {
+      const result = await pickDirectory(initialPath);
+      if (result.path) {
+        if (target === 'new') setGoalCwd(result.path);
+        else setEditGoalCwd(result.path);
+      }
+    } catch (err) {
+      setPickDirError(err instanceof Error ? err.message : '打开目录选择器失败，请手动输入路径');
+    } finally {
+      setPickingDirTarget(null);
+    }
+  };
 
   const handleSubmitGoal = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -522,13 +546,31 @@ export function Sidebar({
                   autoFocus
                   required
                 />
-                <input
-                  className="tf-input tf-mono"
-                  style={{ fontSize: 'var(--text-caption)' }}
-                  placeholder="工作目录 cwd（可选）"
-                  value={goalCwd}
-                  onChange={(e) => setGoalCwd(e.target.value)}
-                />
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input
+                    className="tf-input tf-mono"
+                    style={{ fontSize: 'var(--text-caption)', flex: 1, minWidth: 0 }}
+                    placeholder="工作目录 cwd（可选）"
+                    value={goalCwd}
+                    onChange={(e) => setGoalCwd(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="tf-icon-btn"
+                    style={{ width: 32, height: 32, flexShrink: 0 }}
+                    onClick={() => void handlePickDirectory('new')}
+                    disabled={pickingDirTarget !== null}
+                    aria-label="在文件管理器中选择工作目录"
+                    title="在文件管理器中选择目录"
+                  >
+                    <FolderOpen size={14} />
+                  </button>
+                </div>
+                {pickDirError && (
+                  <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-failed)' }}>
+                    {pickDirError}
+                  </div>
+                )}
                 <textarea
                   className="tf-textarea"
                   rows={2}
@@ -604,13 +646,31 @@ export function Sidebar({
                           onChange={(e) => setEditGoalDesc(e.target.value)}
                           placeholder="目标描述（可选）"
                         />
-                        <input
-                          className="tf-input tf-mono"
-                          style={{ fontSize: 'var(--text-caption)' }}
-                          value={editGoalCwd}
-                          onChange={(e) => setEditGoalCwd(e.target.value)}
-                          placeholder="工作目录 cwd"
-                        />
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                          <input
+                            className="tf-input tf-mono"
+                            style={{ fontSize: 'var(--text-caption)', flex: 1, minWidth: 0 }}
+                            value={editGoalCwd}
+                            onChange={(e) => setEditGoalCwd(e.target.value)}
+                            placeholder="工作目录 cwd"
+                          />
+                          <button
+                            type="button"
+                            className="tf-icon-btn"
+                            style={{ width: 32, height: 32, flexShrink: 0 }}
+                            onClick={() => void handlePickDirectory('edit')}
+                            disabled={pickingDirTarget !== null}
+                            aria-label="在文件管理器中选择工作目录"
+                            title="在文件管理器中选择目录"
+                          >
+                            <FolderOpen size={14} />
+                          </button>
+                        </div>
+                        {pickDirError && (
+                          <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-failed)' }}>
+                            {pickDirError}
+                          </div>
+                        )}
                         <div
                           style={{
                             display: 'flex',

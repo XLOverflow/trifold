@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -17,7 +17,6 @@ import {
   Play,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
   Square,
   Terminal,
@@ -109,13 +108,18 @@ interface PointDrawerProps {
   onDeleteEdge: (edgeId: string) => Promise<void>;
 }
 
-const SESSION_PAGE_LIMIT = 80;
+const SESSION_PAGE_LIMIT = 200;
 const SESSION_STRATEGY_LABEL: Record<PointContextPlan['sessionStrategy'], string> = {
   fork_upstream: '分叉继承',
   append_upstream: '同线程续接',
   resume_self: '续跑本点',
   fresh: '洁净新会话',
 };
+
+function runStrategyLabel(run: Run) {
+  if (run.sessionStrategy) return SESSION_STRATEGY_LABEL[run.sessionStrategy];
+  return run.mode === 'fresh' ? SESSION_STRATEGY_LABEL.fresh : '会话继承/续跑';
+}
 
 export function PointDrawer({
   point,
@@ -199,19 +203,22 @@ export function PointDrawer({
   const promptDirty = promptDraft !== point.prompt;
 
   // Context composition & KV-cache inheritance preview
-  const [contextMode, setContextMode] = useState<PointContextPlan['requestedMode']>('auto');
-  const runContextMode = contextMode === 'resume' && !point.nativeSessionId ? 'auto' : contextMode;
-  const [contextPlan, setContextPlan] = useState<PointContextPlan | null>(null);
-  const cacheAttempted = contextPlan?.kvCacheAttempted ?? contextPlan?.kvCacheReuse;
+  const [nextMode, setNextMode] = useState<PointContextPlan['requestedMode'] | null>(null);
+  const runContextMode = nextMode === 'resume' && !point.nativeSessionId ? 'auto' : nextMode ?? 'auto';
+  const [preview, setPreview] = useState<PointContextPlan | null>(null);
+  const contextPlan = preview?.pointId === point.id && preview.requestedMode === runContextMode &&
+    preview.harness === point.harness ? preview : null;
+  const showHistory = !!latestRun && nextMode === null;
+  const pendingRerun = point.status === 'stale' || point.status === 'failed' || point.status === 'pending';
   const [showCompiledPrompt, setShowCompiledPrompt] = useState(false);
-  const [promptViewSource, setPromptViewSource] = useState<'next' | 'last'>('next');
+  const [promptSource, setPromptSource] = useState<'next' | 'last' | null>(null);
+  const promptViewSource = promptSource ?? (showHistory ? 'last' : 'next');
 
-  useEffect(() => {
-    setContextMode('auto');
-    setContextPlan(null);
+  useLayoutEffect(() => {
+    setNextMode(null);
     setShowCompiledPrompt(false);
-    setPromptViewSource('next');
-  }, [point.id]);
+    setPromptSource(null);
+  }, [point.id, latestRun?.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -220,10 +227,10 @@ export function PointDrawer({
       harness: point.harness,
     })
       .then((plan) => {
-        if (!cancelled) setContextPlan(plan);
+        if (!cancelled) setPreview(plan);
       })
       .catch(() => {
-        if (!cancelled) setContextPlan(null);
+        if (!cancelled) setPreview(null);
       });
     return () => {
       cancelled = true;
@@ -526,7 +533,7 @@ export function PointDrawer({
             <select
               className="tf-select tf-mono"
               style={{
-                width: 148,
+                width: 132,
                 height: 28,
                 fontSize: 'var(--text-caption)',
               }}
@@ -578,6 +585,22 @@ export function PointDrawer({
               </button>
             ) : (
               <>
+                <select
+                  className="tf-select"
+                  style={{ width: 88, height: 28, padding: '0 4px', fontSize: 'var(--text-caption)' }}
+                  aria-label="下次运行模式"
+                  title="仅影响下次手动运行"
+                  value={runContextMode}
+                  disabled={actionBusy !== null}
+                  onChange={(e) => {
+                    setNextMode(e.target.value as PointContextPlan['requestedMode']);
+                    setPromptSource('next');
+                  }}
+                >
+                  <option value="auto">自动</option>
+                  <option value="fresh">洁净新建</option>
+                  <option value="resume" disabled={!point.nativeSessionId}>续跑本点</option>
+                </select>
                 <button
                   type="button"
                   className="tf-btn tf-btn-sm tf-btn-primary"
@@ -590,43 +613,15 @@ export function PointDrawer({
                       setActionBusy(null);
                     }
                   }}
-                  title={
-                    cacheAttempted
-                      ? '尝试复用 KV Cache，实际命中以运行遥测为准'
-                      : '以洁净会话运行当前探索点'
-                  }
+                  title={contextPlan?.strategySummary}
                 >
                   {actionBusy === 'run' ? (
                     <Loader2 size={12} className="animate-spin" />
                   ) : (
                     <Play size={12} />
                   )}
-                  <span>运行</span>
+                  <span>{latestRun ? '重跑' : '运行'}</span>
                 </button>
-
-                {(point.nativeSessionId || runs.length > 0) && (
-                  <button
-                    type="button"
-                    className="tf-btn tf-btn-sm"
-                    disabled={actionBusy !== null}
-                    onClick={async () => {
-                      setActionBusy('resume');
-                      try {
-                        await onRunPoint(point.id, { mode: 'resume' });
-                      } finally {
-                        setActionBusy(null);
-                      }
-                    }}
-                    title="在已有原生会话上续跑"
-                  >
-                    {actionBusy === 'resume' ? (
-                      <Loader2 size={12} className="animate-spin" />
-                    ) : (
-                      <RotateCcw size={12} />
-                    )}
-                    <span>续跑</span>
-                  </button>
-                )}
               </>
             )}
 
@@ -810,63 +805,78 @@ export function PointDrawer({
               {point.staleReason || '上游探索点已更新，建议重新计算以同步最新上下文。'}
             </div>
           </div>
-          <button
-            type="button"
-            className="tf-btn tf-btn-sm tf-btn-stale"
-            disabled={actionBusy !== null}
-            onClick={async () => {
-              setActionBusy('rerun-stale');
-              try {
-                await onRunPoint(point.id, { mode: 'fresh' });
-              } finally {
-                setActionBusy(null);
-              }
-            }}
-          >
-            <RefreshCw size={12} />
-            <span>重跑</span>
-          </button>
         </div>
       )}
 
-      {point.status === 'failed' && (
-        <div
-          style={{
-            padding: '10px 16px',
-            borderBottom: '1px solid var(--color-danger)',
-            background: 'var(--color-danger-soft)',
-            display: 'flex',
-            alignItems: 'flex-start',
-            justifyContent: 'space-between',
-            gap: 10,
-            flexShrink: 0,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0 }}>
-            <AlertCircle
-              size={15}
-              style={{ color: 'var(--color-danger)', flexShrink: 0, marginTop: 2 }}
-            />
-            <div
-              className="tf-mono"
-              style={{
-                fontSize: 'var(--text-caption)',
-                color: 'var(--color-danger)',
-                wordBreak: 'break-word',
-              }}
-            >
-              {latestRun?.error || '上次运行失败，请切换到 Session 透视查看详细错误。'}
-            </div>
-          </div>
-          <button
-            type="button"
-            className="tf-btn tf-btn-sm"
-            onClick={() => void onRunPoint(point.id, { mode: 'fresh' })}
+      {point.status === 'failed' && (() => {
+        const interrupted = latestRun?.status === 'interrupted';
+        const canResumeInterrupted = interrupted && Boolean(point.nativeSessionId);
+        return (
+          <div
+            style={{
+              padding: '10px 16px',
+              borderBottom: '1px solid var(--color-danger)',
+              background: 'var(--color-danger-soft)',
+              display: 'flex',
+              alignItems: 'flex-start',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexShrink: 0,
+            }}
           >
-            重试
-          </button>
-        </div>
-      )}
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0 }}>
+              <AlertCircle
+                size={15}
+                style={{ color: 'var(--color-danger)', flexShrink: 0, marginTop: 2 }}
+              />
+              <div
+                style={{
+                  fontSize: 'var(--text-caption)',
+                  color: 'var(--color-danger)',
+                  lineHeight: 1.45,
+                  wordBreak: 'break-word',
+                }}
+              >
+                {interrupted ? (
+                  <>
+                    <strong>上次执行被意外中断（如服务重启）：</strong>
+                    {canResumeInterrupted
+                      ? '中断前的上下文与文件进度已保留，点「从断点续跑」可接着继续，无需重做。'
+                      : '中断时尚未生成原生会话，可直接重新运行。'}
+                  </>
+                ) : (
+                  <span className="tf-mono">
+                    {latestRun?.error || '上次运行失败，请切换到 Session 透视查看详细错误。'}
+                  </span>
+                )}
+              </div>
+            </div>
+            {canResumeInterrupted && !live && (
+              <button
+                type="button"
+                className="tf-btn tf-btn-sm tf-btn-primary"
+                style={{ flexShrink: 0 }}
+                disabled={actionBusy !== null}
+                onClick={async () => {
+                  setActionBusy('run');
+                  try {
+                    await onRunPoint(point.id, { mode: 'resume' });
+                  } finally {
+                    setActionBusy(null);
+                  }
+                }}
+              >
+                {actionBusy === 'run' ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <Play size={12} />
+                )}
+                <span>从断点续跑</span>
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Drawer Tab Bar */}
       <div
@@ -1112,8 +1122,7 @@ export function PointDrawer({
             )}
           </section>
 
-          {/* Context Composition & KV-Cache Strategy — Shown when upstreams or prior run exist */}
-          {contextPlan && (contextPlan.upstreams.length > 0 || contextPlan.lastRunPrompt || point.nativeSessionId) && (
+          {(showHistory || contextPlan) && (
             <section
               style={{
                 display: 'flex',
@@ -1123,53 +1132,32 @@ export function PointDrawer({
                 borderTop: '1px solid var(--color-border)',
               }}
             >
-              <div
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                }}
-              >
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                  <span style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-body)' }}>
-                    上下文构成
-                  </span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-body)' }}>
+                  上下文构成
+                </span>
+                {showHistory && (
+                  <span className="tf-badge">上次实际策略：{runStrategyLabel(latestRun)}</span>
+                )}
+                {contextPlan && (!showHistory || pendingRerun) && (
                   <span className="tf-badge" title={contextPlan.strategySummary}>
-                    {SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy]}
-                    {cacheAttempted && ' · 尝试复用 KV Cache'}
+                    下次运行策略：{SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy]}
                   </span>
-                </div>
-
-                {(point.nativeSessionId || contextPlan.upstreams.some((u) => u.hasNativeSession && u.harness === point.harness)) && (
-                  <div className="tf-segmented" role="group" aria-label="会话上下文模式">
-                    {(['auto', 'fresh', 'resume'] as const).map((mode) => (
-                      (mode !== 'resume' || point.nativeSessionId) && (
-                        <button
-                          key={mode}
-                          type="button"
-                          className="tf-segmented-item"
-                          aria-pressed={runContextMode === mode}
-                          data-active={runContextMode === mode}
-                          onClick={() => setContextMode(mode)}
-                        >
-                          {{ auto: '自动', fresh: '洁净新建', resume: '续跑本点' }[mode]}
-                        </button>
-                      )
-                    ))}
-                  </div>
                 )}
               </div>
 
-              {(contextPlan.hasSelfSyncDelta || contextPlan.upstreams.some((up) => up.hasSyncDelta)) && (
+              {showHistory && !pendingRerun && contextPlan && (contextPlan.upstreams.length > 0 || contextPlan.hasSelfSyncDelta) && (
+                <div className="tf-context-reason">下次运行预览</div>
+              )}
+
+              {contextPlan && (contextPlan.hasSelfSyncDelta || contextPlan.upstreams.some((up) => up.hasSyncDelta)) && (
                 <div>
-                  <span className="tf-badge tf-badge-xread">已注入人工修订增量（Sync Delta）</span>
+                  <span className="tf-badge tf-badge-xread">下次将注入人工修订增量（Sync Delta）</span>
                   {contextPlan.hasSelfSyncDelta && <span className="tf-context-reason"> · 本点</span>}
                 </div>
               )}
 
-              {contextPlan.upstreams.length > 0 && (
+              {contextPlan && contextPlan.upstreams.length > 0 && (
                 <div className="tf-context-list">
                   {contextPlan.upstreams.map((up) => (
                     <div key={up.pointId}>
@@ -1240,7 +1228,7 @@ export function PointDrawer({
 
                 {showCompiledPrompt && (
                   <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {contextPlan.lastRunPrompt && (
+                    {latestRun && contextPlan && (
                       <div style={{ display: 'flex', gap: 6 }}>
                         <button
                           type="button"
@@ -1250,7 +1238,7 @@ export function PointDrawer({
                             background:
                               promptViewSource === 'next' ? 'var(--color-surface-soft)' : 'transparent',
                           }}
-                          onClick={() => setPromptViewSource('next')}
+                          onClick={() => setPromptSource('next')}
                         >
                           下次运行预编译
                         </button>
@@ -1262,7 +1250,7 @@ export function PointDrawer({
                             background:
                               promptViewSource === 'last' ? 'var(--color-surface-soft)' : 'transparent',
                           }}
-                          onClick={() => setPromptViewSource('last')}
+                          onClick={() => setPromptSource('last')}
                         >
                           上次运行实际输入
                         </button>
@@ -1272,9 +1260,9 @@ export function PointDrawer({
                       className="tf-md-pre tf-mono"
                       style={{ maxHeight: 240, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
                     >
-                      {promptViewSource === 'last' && contextPlan.lastRunPrompt
-                        ? contextPlan.lastRunPrompt
-                        : contextPlan.compiledPrompt}
+                      {(promptViewSource === 'last' || !contextPlan) && latestRun
+                        ? latestRun.compiledPrompt
+                        : contextPlan?.compiledPrompt}
                     </pre>
                   </div>
                 )}
@@ -1487,18 +1475,46 @@ function LinkPill({
   );
 }
 
-function RunTelemetry({ run, latest }: { run: Run; latest?: boolean }) {
+function isErrorEvent(event: SessionEvent) {
+  return event.kind === 'error' || event.status === 'error';
+}
+
+function RunTelemetry({ run, latest, sessionEvents }: {
+  run: Run;
+  latest?: boolean;
+  sessionEvents?: SessionEvent[];
+}) {
   const { inputTokens, outputTokens, cachedInputTokens, ttftMs, durationMs } = run.usage ?? {};
-  const rate = cachedInputTokens !== undefined && inputTokens !== undefined &&
-    inputTokens > 0 && cachedInputTokens >= 0 && cachedInputTokens <= inputTokens
+  const comparable = cachedInputTokens != null && inputTokens != null &&
+    cachedInputTokens >= 0 && cachedInputTokens <= inputTokens;
+  const rate = comparable && inputTokens > 0
     ? ((cachedInputTokens / inputTokens) * 100).toFixed(1) + '%'
     : null;
+  const { calls, errors } = useMemo(() => {
+    let calls = 0, errors = 0;
+    for (const event of sessionEvents ?? []) {
+      if (event.kind === 'tool_call') calls++;
+      if (isErrorEvent(event)) errors++;
+    }
+    return { calls, errors };
+  }, [sessionEvents]);
   return (
     <div className="tf-run-telemetry tf-tabular">
       {latest && <strong>最近运行</strong>}
       <span title={rate ? '缓存命中率 = 缓存输入 Token / 总输入 Token' : '仅当缓存读取量是输入量的一部分时计算命中率'}>
         {rate ? '缓存命中' : '缓存读取'} <b>{cachedInputTokens?.toLocaleString() ?? '—'}</b> Token{rate && ` (${rate})`}
       </span>
+      {comparable && (
+        <span title="总输入 Token − 缓存命中 Token">
+          新增未命中 <b>{(inputTokens - cachedInputTokens).toLocaleString()}</b> Token
+        </span>
+      )}
+      {calls > 0 && (
+        <span title="仅统计当前已加载的时间线事件">工具 <b>{calls}</b> 次</span>
+      )}
+      {errors > 0 && (
+        <span title="仅统计当前已加载的时间线事件">报错 <b>{errors}</b> 次</span>
+      )}
       <span title="首个 Token 延迟">TTFT <b>{formatDuration(ttftMs)}</b></span>
       <span>耗时 <b>{formatDuration(durationMs)}</b></span>
       {(inputTokens !== undefined || outputTokens !== undefined) && (
@@ -1523,6 +1539,9 @@ function SessionPanel({
   const [follow, setFollow] = useState(true);
   const viewport = useRef<HTMLDivElement>(null);
   const live = !!run && liveRunIds.includes(run.id);
+  const timeline = useSessionTimeline(
+    point.id, run?.id, level, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0),
+  );
 
   useEffect(() => {
     const timer = window.setTimeout(() => setQuery(searchQuery.trim()), 250);
@@ -1611,7 +1630,7 @@ function SessionPanel({
             ))}
           </select>
         )}
-        {run && <RunTelemetry run={run} />}
+        {run && <RunTelemetry run={run} sessionEvents={timeline.view?.events} />}
       </div>
       <details className="tf-session-card">
         <summary>
@@ -1779,12 +1798,9 @@ function SessionPanel({
         )}
       </div>
       <SessionTimeline
-        key={JSON.stringify([run?.id, level, query])}
+        timeline={timeline}
         pointId={point.id}
-        runId={run?.id}
-        level={level}
         query={query}
-        refresh={refresh + (run?.id === runs[0]?.id ? liveEventTick : 0)}
         viewport={viewport}
         follow={live && follow && !query}
         pointsById={pointsById}
@@ -1807,23 +1823,21 @@ const EVENT_KIND_LABEL: Record<SessionEvent['kind'], string> = {
   usage: '用量',
 };
 
-function SessionTimeline({
-  pointId, runId, level, query, refresh, viewport, follow, pointsById, onNavigatePoint,
-}: {
-  pointId: string;
-  runId?: string;
-  level: 'index' | 'slice';
-  query: string;
-  refresh: number;
-  viewport: React.RefObject<HTMLDivElement | null>;
-  follow: boolean;
-  pointsById: Map<string, Point>;
-  onNavigatePoint: PointDrawerProps['onNavigatePoint'];
-}) {
+function useSessionTimeline(
+  pointId: string, runId: string | undefined, level: 'index' | 'slice', query: string, refresh: number,
+) {
+  const key = JSON.stringify([pointId, runId, level, query]);
   const [view, setView] = useState<SessionView | null>(null);
-  const [pageStart, setPageStart] = useState({ from: 0 });
+  const [pageStart, setPageStart] = useState({ key, from: 0 });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  if (pageStart.key !== key) {
+    setPageStart({ key, from: 0 });
+    setView(null);
+    setLoading(true);
+    setError(null);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -1831,7 +1845,7 @@ function SessionTimeline({
     setLoading(true);
     setError(null);
     void fetchPointSession(pointId, {
-      level, runId, query, from, limit: SESSION_PAGE_LIMIT, maxChars: 32000,
+      level, runId, query, from, limit: SESSION_PAGE_LIMIT, previewChars: 240,
     }).then(page => {
       if (cancelled) return;
       // Logs are append-only. Refresh the current page without dropping earlier pages.
@@ -1846,7 +1860,23 @@ function SessionTimeline({
     return () => { cancelled = true; };
   }, [pointId, runId, level, query, pageStart, refresh]);
 
+  return { view, loading, error, loadMore: () => setPageStart({ key, from: view?.events.length ?? 0 }) };
+}
+
+function SessionTimeline({
+  timeline, pointId, query, viewport, follow, pointsById, onNavigatePoint,
+}: {
+  timeline: ReturnType<typeof useSessionTimeline>;
+  pointId: string;
+  query: string;
+  viewport: React.RefObject<HTMLDivElement | null>;
+  follow: boolean;
+  pointsById: Map<string, Point>;
+  onNavigatePoint: PointDrawerProps['onNavigatePoint'];
+}) {
+  const { view, loading, error, loadMore } = timeline;
   const count = view?.events.length ?? 0;
+  const remaining = (view?.totalEvents ?? 0) - count;
   useEffect(() => {
     if (follow && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
   }, [count, follow, viewport]);
@@ -1869,15 +1899,15 @@ function SessionTimeline({
               onJumpTarget={id => onNavigatePoint(id, 'session', true)}
             />
           ))}
-          {count < view.totalEvents && (
+          {remaining > 0 && (
             <button
               type="button"
               className="tf-btn"
               disabled={loading}
-              onClick={() => setPageStart({ from: count })}
+              onClick={loadMore}
             >
               {loading && <Loader2 size={14} className="animate-spin" />}
-              加载更多（剩余 {view.totalEvents - count} 条）
+              {remaining <= SESSION_PAGE_LIMIT ? '加载全部' : '加载更多'}（剩余 {remaining} 条）
             </button>
           )}
         </>
@@ -1902,9 +1932,9 @@ function SessionEventRow({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const current = detail ?? event;
-  const isError = event.kind === 'error' || event.status === 'error';
+  const isError = isErrorEvent(event);
   const isCrossRead = event.kind === 'cross_read' || Boolean(event.targetPointId);
-  const preview = event.text.slice(0, 220);
+  const preview = event.text;
   const title = event.title || event.toolName;
 
   const loadDetail = async (includeRaw: boolean) => {
@@ -1914,6 +1944,7 @@ function SessionEventRow({
     try {
       const page = await fetchPointSession(pointId, {
         level: 'slice', runId: runId ?? undefined, eventIndex: event.index, includeRaw,
+        maxChars: Math.max(200_000, event.originalLength ?? event.text.length),
       });
       const full = page.events[0];
       if (page.runId !== runId || full?.index !== event.index || full.truncated) {
@@ -1987,9 +2018,7 @@ function SessionEventRow({
             </div>
           )}
           {showRaw ? (
-            current.raw !== undefined
-              ? <pre>{JSON.stringify(current.raw, null, 2)}</pre>
-              : rawRequested && '此事件没有原始 JSON。'
+            !loading && !error && <pre>{JSON.stringify(current, null, 2)}</pre>
           ) : event.kind === 'message' && !isError ? (
             <MarkdownView text={current.text} />
           ) : (

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +9,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { createRequestHandler } from '../server/src/api/router.ts';
+import { planPointContext } from '../server/src/core/context-compiler.ts';
 import { getReadyPoints } from '../server/src/core/graph.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
@@ -157,6 +158,8 @@ function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://loc
   });
   const goalId = store.createGoal({ title: 'Goal', cwd: dir }).id;
   const taskId = store.createTask({ goalId, title: 'Task' }).id;
+  const create = (title: string, ...dependsOn: string[]) =>
+    store.createPoint({ goalId, taskId, title, prompt: title, dependsOn }).point.id;
   const runner = new HarnessRunner({ store, eventBus: bus, apiUrl, cliPath: 'trifold' });
   const completed = new Promise<void>(resolve => {
     const publish = bus.publish.bind(bus);
@@ -165,7 +168,7 @@ function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://loc
       if (event.type === 'run.completed') resolve();
     };
   });
-  return { goalId, taskId, store, bus, bin, runner, completed };
+  return { goalId, taskId, store, bus, bin, runner, completed, create };
 }
 
 function isolateHome(t: TestContext, home: string) {
@@ -176,6 +179,40 @@ function isolateHome(t: TestContext, home: string) {
     else process.env.HOME = previous;
   });
 }
+
+test('install-skill copies the bundled Skill into a custom directory or the isolated default home', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'trifold-skill-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const cli = join(import.meta.dirname, '../bin/trifold.mjs');
+  const source = readFileSync(join(import.meta.dirname, '../skills/trifold/SKILL.md'), 'utf8');
+  assert.match(source, /^---\nname: trifold\ndescription: .+\n---/);
+  const install = (...args: string[]) => promisify(execFile)(process.execPath, [cli, 'install-skill', ...args], {
+    cwd: home, env: { HOME: home },
+  });
+  const custom = join(home, 'custom skills', 'trifold');
+  await install('--dir', custom);
+  assert.equal(readFileSync(join(custom, 'SKILL.md'), 'utf8'), source);
+  await install();
+  assert.equal(readFileSync(join(home, '.agents/skills/trifold/SKILL.md'), 'utf8'), source);
+});
+
+test('install-skill refuses symlinks and replaces the destination rather than writing through links', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-skill-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cli = join(import.meta.dirname, '../bin/trifold.mjs');
+  const install = () => promisify(execFile)(process.execPath, [cli, 'install-skill', '--dir', dir]);
+  const file = join(dir, 'SKILL.md'), original = join(dir, 'original');
+  writeFileSync(original, 'keep');
+  symlinkSync(original, file);
+  await assert.rejects(install(), /symlink|symbolic link/i);
+  assert.equal(readlinkSync(file), original);
+  assert.equal(readFileSync(original, 'utf8'), 'keep');
+  rmSync(file);
+  linkSync(original, file);
+  await install();
+  assert.equal(readFileSync(original, 'utf8'), 'keep');
+  assert.match(readFileSync(file, 'utf8'), /name: trifold/);
+});
 
 function seedCodexRollout(t: TestContext, home: string) {
   isolateHome(t, home);
@@ -214,6 +251,7 @@ send({type:'turn.completed',usage:{...${JSON.stringify(total)},cost_usd:0.12}});
     await completed;
     const saved = store.getRun(run.id)!;
     assert.equal(saved.status, 'done', saved.error ?? '');
+    assert.equal(saved.sessionStrategy, strategy === 'resume' ? 'resume_self' : strategy + '_upstream');
     const { ttftMs, durationMs, ...counts } = saved.usage!;
     assert.ok(ttftMs !== undefined && durationMs !== undefined && durationMs >= ttftMs);
     assert.deepEqual(counts, { inputTokens: 14632, cachedInputTokens: 14592, cacheWriteTokens: 0, outputTokens: 25, costUsd: 0.12 });
@@ -284,19 +322,132 @@ if (agy) {
   }
 });
 
+async function httpFixture(t: TestContext) {
+  const server = createServer().listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const apiUrl = 'http://127.0.0.1:' + address.port;
+  const setup = fixture(t, 'TRIFOLD_CODEX_BIN', apiUrl);
+  const { store, runner, bus } = setup;
+  server.on('request', createRequestHandler({ store, runner, eventBus: bus, apiUrl, staticDir: store.dataDir }));
+  return { ...setup, apiUrl };
+}
+
+function stubSuccessfulWorker(bin: string) {
+  writeFileSync(bin, `#!/usr/bin/env node
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+`, { mode: 0o755 });
+}
+
+test('PATCH autoAdvance starts A and each completion launches exactly the next ready Point', { timeout: 10000 }, async t => {
+  const { store, bus, bin, goalId, apiUrl, create } = await httpFixture(t);
+  const a = create('A'), b = create('B', a), c = create('C', b);
+  const stale = create('Stale');
+  store.updatePoint(stale, { status: 'stale' });
+  stubSuccessfulWorker(bin);
+  const events: string[] = [];
+  const finished = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.started' || event.type === 'run.completed') events.push(event.type + ':' + event.pointId);
+      if (event.type === 'run.completed' && event.pointId === c) resolve();
+    };
+  });
+  const response = await fetch(apiUrl + '/api/goals/' + goalId, {
+    method: 'PATCH', body: JSON.stringify({ autoAdvance: true }),
+  });
+  assert.equal(response.status, 200);
+  await finished;
+  assert.deepEqual(events, [a, b, c].flatMap(id => ['run.started:' + id, 'run.completed:' + id]));
+  for (const id of [a, b, c]) assert.equal(store.getPoint(id)?.status, 'done');
+  assert.equal(store.getPoint(stale)?.status, 'stale');
+});
+
+test('autoAdvance fills unrelated slots after early commit but waits for exit before append', { timeout: 10000 }, async t => {
+  const { store, bus, bin, goalId, create, runner } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  const a = create('Parent'), b = create('Append', a);
+  const independent = [create('Other'), create('Another')];
+  store.updateGoal(goalId, { autoAdvance: true });
+  writeFileSync(bin, `#!/usr/bin/env node
+const id = process.env.TRIFOLD_POINT_ID;
+if (id === '${a}') {
+  console.log(JSON.stringify({type:'thread.started',thread_id:'parent-session'}));
+  fetch(process.env.TRIFOLD_API_URL + '/api/points/' + id + '/agent/commit', {
+    method:'POST', body:JSON.stringify({summary:'early'}),
+  }).then(async res => {
+    if (!res.ok || (await res.json()).point.status !== 'done') process.exit(1);
+    setTimeout(() => process.exit(0), 100);
+  });
+} else {
+  if (id === '${b}' && (process.argv[3] !== 'resume' || process.argv.at(-2) !== 'parent-session')) process.exit(2);
+  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+}
+`, { mode: 0o755 });
+  const waves = t.mock.method(runner, 'runReadyPoints');
+  const pending = new Set([a, b, ...independent]);
+  let parentExitedBeforeAppend = false;
+  const finished = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.started' && event.pointId === b) parentExitedBeforeAppend = !pending.has(a);
+      if (event.type === 'run.completed' && event.pointId) pending.delete(event.pointId);
+      if (!pending.size) resolve();
+    };
+  });
+  const { run } = await runner.startPointRun({ pointId: a });
+  await finished;
+  const first = await waves.mock.calls[0].result!;
+  assert.deepEqual(first.skippedPointIds, [b]);
+  assert.deepEqual(first.startedRuns.map(run => run.pointId), independent);
+  assert.ok(parentExitedBeforeAppend);
+  assert.equal(store.getRun(run.id)?.status, 'done');
+  assert.equal(store.getRun(run.id)?.sessionStrategy, 'fresh');
+  assert.equal(store.getPoint(a)?.conclusion?.source, 'agent_commit');
+  assert.equal(store.getPoint(b)?.status, 'done');
+  assert.equal(store.listRunsForPoint(b).length, 1);
+});
+
+for (const status of ['needs_human', 'failed'] as const) {
+  test(`autoAdvance pauses on an independent ${status} Point even when a successor becomes ready`, async t => {
+    const { goalId, store, bin, runner, create, completed } = fixture(t);
+    const a = create('A'), b = create('B', a), blocker = create('Independent');
+    store.updateGoal(goalId, { autoAdvance: true });
+    stubSuccessfulWorker(bin);
+    await runner.startPointRun({ pointId: a });
+    store.updatePoint(blocker, { status });
+    await completed;
+    assert.equal(store.getPoint(a)?.status, 'done');
+    assert.equal(store.getPoint(b)?.status, 'pending');
+    assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: status });
+    assert.deepEqual(store.listRunsForPoint(b), []);
+    assert.equal(store.getGoal(goalId)?.autoAdvance, true);
+  });
+}
+
+test('answering the last human gate without rerunning resumes autoAdvance', { timeout: 10000 }, async t => {
+  const { goalId, store, bin, create, apiUrl, completed } = await httpFixture(t);
+  const gate = create('Choose'), next = create('Apply', gate);
+  store.updatePoint(gate, { status: 'needs_human' });
+  store.updateGoal(goalId, { autoAdvance: true });
+  stubSuccessfulWorker(bin);
+  const response = await fetch(apiUrl + '/api/points/' + gate + '/answer', {
+    method: 'POST', body: JSON.stringify({ answer: 'Use UTC', rerunPoint: false }),
+  });
+  assert.equal(response.status, 200);
+  await completed;
+  assert.deepEqual(store.listRunsForPoint(gate), []);
+  assert.equal(store.getPoint(next)?.status, 'done');
+});
+
 for (const source of ['stream_extract', 'agent_commit'] as const) {
   for (const change of ['upstream version', 'upstream status', 'own prompt'] as const) {
     test(`${source} retains the result but blocks C after B's ${change} changes`, async t => {
-      const server = createServer().listen(0, '127.0.0.1');
-      t.after(() => server.close());
-      await once(server, 'listening');
-      const address = server.address();
-      assert.ok(address && typeof address !== 'string');
-      const apiUrl = 'http://127.0.0.1:' + address.port;
-      const { goalId, taskId, store, bus, bin, runner, completed } = fixture(t, 'TRIFOLD_CODEX_BIN', apiUrl);
-      server.on('request', createRequestHandler({ store, runner, eventBus: bus, apiUrl, staticDir: store.dataDir }));
-      const create = (title: string, ...dependsOn: string[]) =>
-        store.createPoint({ goalId, taskId, title, prompt: title, dependsOn }).point.id;
+      const { goalId, store, bin, runner, completed, create } = await httpFixture(t);
       const a = create('A'), b = create('B', a), c = create('C', b);
       store.updatePoint(a, { status: 'done', bumpVersion: true });
       writeFileSync(bin, `#!/usr/bin/env node
@@ -327,12 +478,58 @@ finish();
       assert.equal(result.conclusion?.source, source);
       assert.equal(result.conclusion?.summary, source === 'agent_commit' ? 'audit' : 'stream');
       assert.equal(result.prompt, change === 'own prompt' ? 'revised' : 'B');
-      assert.equal(result.sessionVersion, result.version);
+      assert.equal(result.sessionVersion, change === 'own prompt' ? run.pointVersion : result.version);
+      if (change === 'own prompt') {
+        const resumed = planPointContext({
+          goal: store.getGoal(goalId)!, task: store.getTask(result.taskId)!, point: result,
+          allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+          previousRuns: store.listRunsForPoint(b), apiUrl: 'http://localhost', cliPath: 'trifold', mode: 'resume',
+        });
+        assert.equal(resumed.hasSelfSyncDelta, true);
+        assert.match(resumed.compiledPrompt, /\[SYNC DELTA[\s\S]*revised/);
+      }
       const ready = getReadyPoints(store.listPoints(goalId), store.listEdges(goalId), true);
       assert.ok(!ready.some(p => p.id === c));
     });
   }
 }
+
+test('late session binding after a stale agent_commit keeps sessionVersion at run.pointVersion', async t => {
+  const { goalId, taskId, store, bus, bin, runner, completed } = fixture(t);
+  const server = createServer(createRequestHandler({ store, eventBus: bus, runner, staticDir: store.dataDir }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const port = (server.address() as { port: number }).port;
+  const localRunner = new HarnessRunner({ store, eventBus: bus, apiUrl: `http://127.0.0.1:${port}`, cliPath: 'trifold' });
+  const b = store.createPoint({ goalId, taskId, title: 'B', prompt: 'original B' }).point.id;
+  // Stub commits BEFORE emitting thread.started (late session binding).
+  writeFileSync(bin, `#!/usr/bin/env node
+const send = v => console.log(JSON.stringify(v));
+async function run() {
+  await new Promise(r => setTimeout(r, 40));
+  const url = process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit';
+  await fetch(url, { method: 'POST', body: JSON.stringify({ summary: 'stale commit' }) });
+  send({ type: 'thread.started', thread_id: 'late-thread' });
+  send({ type: 'item.completed', item: { type: 'agent_message', text: 'done' } });
+}
+run();
+`, { mode: 0o755 });
+  const { run } = await localRunner.startPointRun({ pointId: b });
+  store.updatePoint(b, { prompt: 'revised mid-run', lockedByHuman: true, bumpVersion: true });
+  await completed;
+  const final = store.getPoint(b)!;
+  assert.equal(final.status, 'stale');
+  assert.equal(final.nativeSessionId, 'late-thread');
+  assert.equal(final.sessionVersion, run.pointVersion);
+  const resumed = planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: final,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+    previousRuns: store.listRunsForPoint(b), apiUrl: 'http://localhost', cliPath: 'trifold', mode: 'resume',
+  });
+  assert.equal(resumed.hasSelfSyncDelta, true);
+  assert.match(resumed.compiledPrompt, /\[SYNC DELTA[\s\S]*revised mid-run/);
+});
 
 test('runner coalesces interleaved AGY deltas, publishes indexed events and propagates staleness', async t => {
   const { goalId, taskId, store, bus, bin, runner, completed } = fixture(t, 'TRIFOLD_AGY_BIN');
@@ -397,9 +594,10 @@ if (process.argv.includes('--json')) {
   console.error("error: unexpected argument '--json' found");
   process.exit(2);
 }
-if (require('node:fs').readFileSync(0, 'utf8').includes('original prompt')) console.log('plain answer');
+const prompt = require('node:fs').readFileSync(0, 'utf8');
+if (prompt.includes('new instruction') && !prompt.includes('original prompt')) console.log('plain answer');
 `, { mode: 0o755 });
-  const { run } = await runner.startPointRun({ pointId: point.id, mode: 'resume' });
+  const { run } = await runner.startPointRun({ pointId: point.id, mode: 'resume', extraInstruction: 'new instruction' });
   await completed;
   assert.equal(store.getRun(run.id)?.error, null);
   assert.equal(store.getPoint(point.id)?.conclusion?.summary, 'plain answer');
@@ -476,9 +674,11 @@ test('native discovery and import expose a card and full events without acceptin
   assert.equal(session.path, path);
   await assert.rejects(runner.importNativeSession({ ...session, goalId, taskId, path: '/other' }));
   const { point, run } = await runner.importNativeSession({ ...session, goalId, taskId });
+  assert.equal(run.sessionStrategy, null);
   assert.equal(point.prompt, 'Task input');
   assert.equal(point.lastRunId, run.id);
-  assert.equal(point.sessionVersion, point.version);
+  assert.equal(point.version, 1);
+  assert.equal(point.sessionVersion, 0);
   const view = bus.buildSessionView({ point, run, crossReads: [], level: 'card' });
   assert.equal(view.card.lockedByHuman, false);
   assert.equal(view.card.conclusion?.source, 'native_import');
