@@ -1160,7 +1160,7 @@ export function PointDrawer({
                   上下文构成
                 </span>
                 {showHistory && (
-                  <span className="tf-badge">上次实际策略：{runStrategyLabel(latestRun)}</span>
+                  <span className="tf-badge">当前策略：{runStrategyLabel(latestRun)}</span>
                 )}
                 {contextPlan && (!showHistory || pendingRerun) && (
                   <span className="tf-badge" title={contextPlan.strategySummary}>

@@ -1050,15 +1050,10 @@ export function Sidebar({
           <button
             type="button"
             className="tf-btn"
-            style={{ width: '100%', justifyContent: 'center' }}
-            disabled={!selectedGoalId}
-            onClick={() => {
-              onOpenImportSession();
-              onCloseMobile();
-            }}
+            style={{ width: '100%' }}
+            onClick={onOpenImportSession}
           >
-            <Download size={14} />
-            <span>导入原生 Session</span>
+            <Download size={14} />导入本地会话
           </button>
           {health?.dataDir && (
             <div

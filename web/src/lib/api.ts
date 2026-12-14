@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { MovePointInput, MovePointResult, UpdateGoalInput } from '../../../shared/interfaces.ts';
 import type {
+  CommitOrganizedGoalsResult,
   Edge,
   Goal,
   GoalGraphSnapshot,
@@ -8,6 +9,9 @@ import type {
   HarnessKind,
   HarnessStatus,
   NativeSessionSummary,
+  OrganizedGoalDraft,
+  OrganizeSessionItem,
+  OrganizeSessionsPlan,
   PlanResult,
   Point,
   PointConclusion,
@@ -406,6 +410,28 @@ export function fetchNativeSessions(params?: {
   return requestJson<{ sessions: NativeSessionSummary[] }>(
     `/api/native-sessions${qs ? `?${qs}` : ''}`,
   );
+}
+
+export function organizeNativeSessions(body: {
+  sessions: OrganizeSessionItem[];
+  mode?: OrganizeSessionsPlan['mode'];
+  harness?: HarnessKind;
+  model?: string;
+}): Promise<{ plan: OrganizeSessionsPlan; digests: NativeSessionSummary[] }> {
+  return requestJson('/api/native-sessions/organize', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export function commitOrganizedGoals(body: {
+  goals: OrganizedGoalDraft[];
+  sessions: OrganizeSessionItem[];
+}): Promise<CommitOrganizedGoalsResult> {
+  return requestJson('/api/native-sessions/commit-goals', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
 }
 
 export function importNativeSession(

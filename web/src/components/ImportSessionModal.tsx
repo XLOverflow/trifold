@@ -1,354 +1,559 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Download, Loader2, RefreshCw, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowLeft, ChevronDown, ChevronRight, Download, Folder, Loader2, RefreshCw, Search, Sparkles, X } from 'lucide-react';
 import type {
-  HarnessKind,
-  NativeSessionSummary,
-  Task,
+  HarnessKind, HarnessStatus, NativeSessionSummary, OrganizedGoalDraft,
+  OrganizeSessionItem, OrganizeSessionsPlan, Task,
 } from '../../../shared/types.ts';
 import {
-  fetchNativeSessions,
-  formatBytes,
-  formatRelativeTime,
-  getErrorMessage,
+  fetchNativeSessions, formatBytes, formatRelativeTime, getErrorMessage, organizeNativeSessions,
+  type commitOrganizedGoals,
 } from '../lib/api.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
 
+export type ImportMode = 'organize' | 'single';
+type Action = OrganizeSessionsPlan['mode'] | 'commit' | `import:${string}`;
+type Preview = Awaited<ReturnType<typeof organizeNativeSessions>>;
+type Commit = (body: Parameters<typeof commitOrganizedGoals>[0]) => Promise<void>;
+
 interface ImportSessionModalProps {
-  open: boolean;
+  mode: ImportMode;
+  onModeChange: (mode: ImportMode) => void;
+  hasGoal: boolean;
+  harnesses: HarnessStatus[];
   tasks: Task[];
   defaultTaskId?: string | null;
   onClose: () => void;
-  onImport: (data: {
-    taskId?: string;
-    newTaskTitle?: string;
-    harness: HarnessKind;
-    sessionId: string;
-    path: string;
-    title?: string;
-  }) => Promise<void>;
+  onImport: (data: OrganizeSessionItem & { taskId?: string; newTaskTitle?: string }) => Promise<void>;
+  onCommit: Commit;
+}
+
+const selectionLimit = 50;
+
+function sessionItem({ harness, sessionId, path, title }: NativeSessionSummary): OrganizeSessionItem {
+  return { harness, sessionId, path, title };
+}
+
+function importable(session: NativeSessionSummary) {
+  return session.importable !== false && !session.path.endsWith('.db');
+}
+
+function SessionInfo({ session, single }: { session: NativeSessionSummary; single?: boolean }) {
+  const { title, lastSummary, sessionId, harness, updatedAt, sizeBytes, cwd, alreadyImported, importedGoalTitles } = session;
+  const snippet = lastSummary && !title.startsWith(lastSummary.slice(0, 40)) ? lastSummary : '';
+  return (
+    <span className="tf-import-info">
+      <span className="tf-import-line">
+        <span className="tf-badge tf-mono">{getHarnessShortName(harness)}</span>
+        <span className="tf-clamp-1" title={title}>{title || sessionId}</span>
+      </span>
+      {snippet && (
+        <span className="tf-clamp-1 tf-import-meta" title={lastSummary}>↳ {snippet}</span>
+      )}
+      <span className="tf-import-line tf-import-meta">
+        {single && <span className="tf-mono">{sessionId.slice(0, 14)}</span>}
+        <span>{formatRelativeTime(updatedAt)}</span>
+        {sizeBytes !== undefined && <span>{formatBytes(sizeBytes)}</span>}
+        {!importable(session) && <span className="tf-badge">仅元数据</span>}
+        {alreadyImported && (
+          <span className="tf-import-pill tf-clamp-1" title={importedGoalTitles?.join('、')}>
+            {importedGoalTitles?.length ? `已在「${importedGoalTitles[0]}」` : '已导入'}
+          </span>
+        )}
+      </span>
+      {single && cwd && <span className="tf-clamp-1 tf-import-meta tf-mono" title={cwd}>{cwd}</span>}
+    </span>
+  );
+}
+
+function SessionGroup({ cwd, sessions, selected, expanded, onToggleExpand, onChange }: {
+  cwd: string;
+  sessions: NativeSessionSummary[];
+  selected: Map<string, NativeSessionSummary>;
+  expanded: boolean;
+  onToggleExpand: () => void;
+  onChange: (next: Map<string, NativeSessionSummary>) => void;
+}) {
+  const items = sessions.filter(importable);
+  const count = items.filter(s => selected.has(s.path)).length;
+  const full = selected.size >= selectionLimit;
+  const name = cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd || '未识别工作目录';
+
+  function toggle(rows: NativeSessionSummary[], remove: boolean) {
+    const next = new Map(selected);
+    for (const row of rows) {
+      if (remove) next.delete(row.path);
+      else if (next.size < selectionLimit) next.set(row.path, row);
+    }
+    onChange(next);
+  }
+
+  return (
+    <section className="tf-import-group" data-expanded={expanded}>
+      <div className="tf-import-group-head">
+        <input type="checkbox" aria-label={`全选 ${name}`}
+          ref={el => { if (el) el.indeterminate = count > 0 && count < items.length; }}
+          checked={count > 0 && count === items.length}
+          disabled={!items.length || (full && !count)}
+          onChange={() => toggle(items, count === items.length || full)} />
+        <button type="button" className="tf-import-group-toggle" aria-expanded={expanded} onClick={onToggleExpand}>
+          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <Folder size={14} />
+          <strong className="tf-clamp-1 tf-import-group-name" title={name}>{name}</strong>
+          {cwd && <span className="tf-import-meta tf-mono tf-clamp-1 tf-import-group-path" title={cwd}>{cwd}</span>}
+          {count > 0 && <span className="tf-import-pill">已选 {count}</span>}
+          <span className="tf-import-meta">{sessions.length} 条</span>
+        </button>
+      </div>
+      {expanded && sessions.map(s => (
+        <label key={s.path} className="tf-import-row">
+          <input type="checkbox" checked={selected.has(s.path)}
+            disabled={!importable(s) || (full && !selected.has(s.path))}
+            onChange={() => toggle([s], selected.has(s.path))} />
+          <SessionInfo session={s} />
+        </label>
+      ))}
+    </section>
+  );
 }
 
 export function ImportSessionModal({
-  open,
-  tasks,
-  defaultTaskId,
-  onClose,
-  onImport,
+  mode, onModeChange, hasGoal, tasks, harnesses, defaultTaskId, onClose, onImport, onCommit,
 }: ImportSessionModalProps) {
-  const [filterHarness, setFilterHarness] = useState<'all' | HarnessKind>('all');
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [filter, setFilter] = useState<'all' | HarnessKind>('all');
+  const [query, setQuery] = useState('');
+  const [hideImported, setHideImported] = useState(true);
   const [sessions, setSessions] = useState<NativeSessionSummary[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [selectedTaskId, setSelectedTaskId] = useState<string>('');
+  const [selected, setSelected] = useState(new Map<string, NativeSessionSummary>());
+  const [expandAll, setExpandAll] = useState(false);
+  const [toggledGroups, setToggledGroups] = useState(new Set<string>());
+  const [refresh, setRefresh] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [scanError, setScanError] = useState('');
+  const [error, setError] = useState('');
+  const [taskId, setTaskId] = useState(defaultTaskId);
   const [newTaskTitle, setNewTaskTitle] = useState('导入的原生会话');
-  const [importingId, setImportingId] = useState<string | null>(null);
+  const [planner, setPlanner] = useState<HarnessKind>('codex');
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [busy, setBusy] = useState<Action | null>(null);
+  const batch = mode === 'organize';
+  const editing = batch && !!preview;
+  const writing = busy === 'commit' || busy?.startsWith('import:');
+  const available = harnesses.filter(h => h.available);
+  const harness = available.find(h => h.kind === planner)?.kind ?? available[0]?.kind;
+  const target = tasks.find(task => task.id === taskId) ?? tasks[0];
 
   useEffect(() => {
-    if (!open) return;
-    if (defaultTaskId && tasks.some((t) => t.id === defaultTaskId)) {
-      setSelectedTaskId(defaultTaskId);
-    } else if (tasks[0]) {
-      setSelectedTaskId(tasks[0].id);
-    } else {
-      setSelectedTaskId('');
-    }
-  }, [open, defaultTaskId, tasks]);
+    const el = dialog.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
 
-  const loadSessions = useCallback(async () => {
+  useEffect(() => {
+    let active = true;
     setLoading(true);
-    setError(null);
-    try {
-      const res = await fetchNativeSessions({
-        harness: filterHarness,
-        limit: 30,
-      });
-      setSessions(res.sessions);
-    } catch (err) {
-      setError(getErrorMessage(err));
-    } finally {
-      setLoading(false);
+    setScanError('');
+    fetchNativeSessions({ harness: filter, limit: 600 })
+      .then(({ sessions }) => { if (active) setSessions(sessions); })
+      .catch(err => { if (active) setScanError(getErrorMessage(err)); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [filter, refresh]);
+
+  const search = query.trim().toLowerCase();
+  const visibleSessions: NativeSessionSummary[] = [];
+  const groups = new Map<string, NativeSessionSummary[]>();
+  let hiddenCount = selected.size;
+  let importedTotal = 0;
+  let unimportableCount = 0;
+  if (!editing) {
+    for (const session of sessions) {
+      if (!importable(session)) {
+        unimportableCount++;
+        continue;
+      }
+      if (session.alreadyImported) {
+        importedTotal++;
+        if (hideImported) continue;
+      }
+      const cwd = session.cwd ?? '';
+      if (search && ![session.title, session.firstPrompt ?? '', session.lastSummary ?? '', cwd].some(
+        value => value.toLowerCase().includes(search),
+      )) continue;
+      visibleSessions.push(session);
+      if (batch) {
+        if (selected.has(session.path)) hiddenCount--;
+        const group = groups.get(cwd);
+        if (group) group.push(session);
+        else groups.set(cwd, [session]);
+      }
     }
-  }, [filterHarness]);
+  }
 
-  useEffect(() => {
-    if (!open) return;
-    void loadSessions();
-  }, [open, loadSessions]);
+  const groupKeys = [...groups.keys()];
+  const isGroupExpanded = (key: string) => Boolean(search) || (expandAll ? !toggledGroups.has(key) : toggledGroups.has(key));
+  const allExpanded = groupKeys.length > 0 && groupKeys.every(isGroupExpanded);
 
-  if (!open) return null;
+  function toggleGroup(key: string) {
+    setToggledGroups(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
 
-  const handleImportRow = async (s: NativeSessionSummary) => {
-    if (importingId) return;
-    setImportingId(s.sessionId);
-    try {
+  function toggleAllGroups() {
+    setExpandAll(!allExpanded);
+    setToggledGroups(new Set());
+  }
+
+  async function run(action: Action, work: () => Promise<void>) {
+    if (busy) return;
+    setBusy(action);
+    setError('');
+    try { await work(); }
+    catch (err) { setError(getErrorMessage(err)); }
+    finally { setBusy(null); }
+  }
+
+  function organize(kind: OrganizeSessionsPlan['mode']) {
+    return run(kind, async () => {
+      const sessions = [...selected.values()].map(sessionItem);
+      setPreview(await organizeNativeSessions({ sessions, mode: kind, harness: kind === 'ai' ? harness : undefined }));
+    });
+  }
+
+  function importOne(session: NativeSessionSummary) {
+    return run(`import:${session.path}`, async () => {
       await onImport({
-        taskId: selectedTaskId || undefined,
-        newTaskTitle: !selectedTaskId
-          ? newTaskTitle.trim() || '导入的原生会话'
-          : undefined,
-        harness: s.harness,
-        sessionId: s.sessionId,
-        path: s.path,
-        title: s.title,
+        ...sessionItem(session), taskId: target?.id,
+        newTaskTitle: target ? undefined : newTaskTitle.trim() || '导入的原生会话',
       });
       onClose();
-    } finally {
-      setImportingId(null);
-    }
-  };
+    });
+  }
+
+  const canOrganize = !busy && !loading && selected.size > 0;
+  const heading = !batch ? '导入本机原生 Session' : editing ? '编辑预览' : '选择历史会话';
+  return (
+    <dialog className="tf-modal-backdrop tf-import-dialog" ref={dialog} aria-label="导入本机 Codex / AGY 原生 Session"
+      onCancel={e => { e.preventDefault(); if (!writing) onClose(); }}
+      onClick={e => { if (e.target === e.currentTarget && !writing) onClose(); }}>
+      <div className="tf-modal tf-import" aria-busy={!!busy}>
+        <header className="tf-import-header">
+          <h2>{batch && <span className="tf-mono tf-import-meta">{editing ? '2' : '1'} / 2</span>}{heading}</h2>
+          <div className="tf-segmented" role="tablist" aria-label="导入方式">
+            {(['organize', 'single'] as const).map(tab => (
+              <button key={tab} type="button" role="tab" className="tf-segmented-item"
+                data-active={mode === tab} aria-selected={mode === tab}
+                disabled={!!busy || (tab === 'single' && !hasGoal)}
+                onClick={() => { onModeChange(tab); setError(''); }}>
+                {tab === 'organize' ? '组织成 Goal' : '导入到当前目标'}
+              </button>
+            ))}
+          </div>
+          <button className="tf-icon-btn" aria-label="关闭窗口" disabled={writing} onClick={onClose}><X size={16} /></button>
+        </header>
+
+        {!editing && (
+          <>
+            <fieldset className="tf-import-filters" disabled={!!busy}>
+              <div className="tf-segmented" role="tablist" aria-label="按执行器筛选">
+                {(['all', 'codex', 'agy'] as const).map(kind => (
+                  <button key={kind} type="button" role="tab" className="tf-segmented-item"
+                    aria-selected={filter === kind} data-active={filter === kind}
+                    onClick={() => { setFilter(kind); setError(''); }}>
+                    {kind === 'all' ? '全部' : getHarnessShortName(kind)}
+                  </button>
+                ))}
+              </div>
+              <label className="tf-import-search">
+                <Search size={14} />
+                <input className="tf-input" type="search" value={query} placeholder="搜索标题、摘要或目录"
+                  aria-label="搜索标题、摘要或目录" onChange={e => setQuery(e.target.value)} />
+              </label>
+              <label className="tf-import-line">
+                <input type="checkbox" checked={hideImported} onChange={e => setHideImported(e.target.checked)} />
+                {importedTotal > 0 ? `隐藏已导入 (${importedTotal})` : '隐藏已导入'}
+              </label>
+              {batch && groupKeys.length > 1 && !search && (
+                <button type="button" className="tf-btn tf-btn-ghost tf-btn-sm" onClick={toggleAllGroups}>
+                  {allExpanded ? '全部折叠' : '全部展开'}
+                </button>
+              )}
+              {!batch && (
+                <label className="tf-import-target">
+                  导入到任务
+                  {target ? (
+                    <select id="import-target-task" className="tf-select" value={target.id} onChange={e => setTaskId(e.target.value)}>
+                      {tasks.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}
+                    </select>
+                  ) : (
+                    <input id="import-target-task" className="tf-input" value={newTaskTitle}
+                      onChange={e => setNewTaskTitle(e.target.value)} placeholder="自动新建任务名称" />
+                  )}
+                </label>
+              )}
+              <button className="tf-icon-btn" disabled={loading} aria-label="刷新本地会话列表" title="刷新"
+                onClick={() => { setRefresh(n => n + 1); setError(''); }}>
+                <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+              </button>
+            </fieldset>
+            <fieldset className="tf-import-scroll" key={mode + filter} disabled={!!busy}>
+              {loading ? (
+                <div className="tf-import-empty" role="status"><Loader2 size={16} className="animate-spin" />正在扫描本地会话…</div>
+              ) : scanError ? (
+                <div className="tf-import-error" role="alert">读取本地会话失败：{scanError}</div>
+              ) : !sessions.length ? (
+                <div className="tf-import-empty">未发现可导入的本地原生会话。</div>
+              ) : !visibleSessions.length ? (
+                <div className="tf-import-empty">
+                  {hideImported && importedTotal > 0 && !search
+                    ? `全部 ${importedTotal} 条可导入会话均已在 Trifold 中（可取消勾选「隐藏已导入」查看）。`
+                    : '没有匹配的会话，请调整搜索或筛选条件。'}
+                </div>
+              ) : batch ? (
+                <>
+                  {[...groups].map(([cwd, rows]) => (
+                    <SessionGroup
+                      key={cwd}
+                      cwd={cwd}
+                      sessions={rows}
+                      selected={selected}
+                      expanded={isGroupExpanded(cwd)}
+                      onToggleExpand={() => toggleGroup(cwd)}
+                      onChange={setSelected}
+                    />
+                  ))}
+                  {unimportableCount > 0 && (
+                    <p className="tf-import-meta" style={{ padding: '10px 8px' }}>
+                      已自动忽略 {unimportableCount} 条仅含元数据的本地记录（不含对话日志）
+                    </p>
+                  )}
+                </>
+              ) : (
+                <>
+                  {visibleSessions.map(s => (
+                    <div className="tf-import-row" key={s.path}>
+                      <SessionInfo session={s} single />
+                      <button className="tf-btn tf-btn-sm" disabled={!importable(s)} onClick={() => importOne(s)}>
+                        {busy === 'import:' + s.path ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                        导入
+                      </button>
+                    </div>
+                  ))}
+                  {unimportableCount > 0 && (
+                    <p className="tf-import-meta" style={{ padding: '10px 8px' }}>
+                      已自动忽略 {unimportableCount} 条仅含元数据的本地记录（不含对话日志）
+                    </p>
+                  )}
+                </>
+              )}
+            </fieldset>
+          </>
+        )}
+
+        {error && <div className="tf-import-error" role="alert">{error}</div>}
+        {batch && !preview && (
+          <footer className="tf-import-footer">
+            <div className="tf-import-line">
+              <span className="tf-tabular" aria-live="polite">已选 {selected.size} 条会话</span>
+              {hiddenCount > 0 && <span className="tf-import-meta">含 {hiddenCount} 条隐藏</span>}
+              {selected.size > 0 && <button className="tf-btn tf-btn-sm tf-btn-ghost" disabled={!!busy}
+                onClick={() => { setSelected(new Map()); setError(''); }}>清空</button>}
+            </div>
+            {available.length > 1 && (
+              <select className="tf-select" aria-label="AI 执行器" value={harness} disabled={!!busy}
+                onChange={e => setPlanner(e.target.value as HarnessKind)}>
+                {available.map(h => <option key={h.kind} value={h.kind}>{getHarnessShortName(h.kind)}</option>)}
+              </select>
+            )}
+            <div className="tf-import-actions">
+              <button className="tf-btn" disabled={!canOrganize} onClick={() => organize('deterministic')}>
+                {busy === 'deterministic' && <Loader2 size={14} className="animate-spin" />}按目录组织（0 Token）
+              </button>
+              <button className="tf-btn tf-btn-primary" disabled={!canOrganize || !harness} onClick={() => organize('ai')}>
+                {busy === 'ai' ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
+                {busy === 'ai' ? '整理中…' : 'AI 智能整理'}
+              </button>
+            </div>
+            <span className="tf-import-hint tf-import-meta">
+              {selected.size === selectionLimit ? '已达上限' : `每批最多 ${selectionLimit} 条`} · {harness ? `AI 仅向 ${getHarnessShortName(harness)} 发送会话摘要，可能产生费用` : '暂无可用的 AI 执行器'}
+            </span>
+          </footer>
+        )}
+        {preview && (
+          <PreviewEditor preview={preview} active={editing} saving={busy === 'commit'}
+            onBack={() => { setPreview(null); setError(''); }} onClose={onClose}
+            onCommit={body => run('commit', () => onCommit(body))} />
+        )}
+      </div>
+    </dialog>
+  );
+}
+
+function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
+  preview: Preview;
+  active: boolean;
+  saving: boolean;
+  onBack: () => void;
+  onClose: () => void;
+  onCommit: Commit;
+}) {
+  const { plan, digests } = preview;
+  const [draft, setDraft] = useState(plan.goals);
+  const [unchecked, setUnchecked] = useState(new Set<string>());
+  if (!active) return null;
+
+  function edit(change: (goals: OrganizedGoalDraft[]) => void) {
+    const next = structuredClone(draft);
+    change(next);
+    setDraft(next);
+  }
+
+  function move(id: string, source: number, task: number, destination: string) {
+    const [goalIndex, taskIndex] = destination.split(':').map(Number);
+    edit(goals => {
+      const from = goals[source].tasks[task];
+      from.sessionIds = from.sessionIds.filter(item => item !== id);
+      goals[goalIndex].tasks[taskIndex].sessionIds.push(id);
+    });
+  }
+
+  const sessions = new Map(digests.map(s => [s.sessionId, s]));
+  const destinations = draft.flatMap((goal, i) => goal.tasks.map((task, j) => ({
+    value: `${i}:${j}`, label: `${goal.title} / ${task.title}`,
+  })));
+  // Keep empty destinations available for moving back. Only count and submit non-empty tasks.
+  const edges = plan.goals.flatMap(goal => goal.tasks.flatMap(task => task.edges ?? []));
+  const cards = draft.map((goal, i) => {
+    const ids = new Set(goal.tasks.flatMap(task => task.sessionIds));
+    const original = plan.goals[i];
+    const originalIds = original.tasks.flatMap(task => task.sessionIds);
+    const moved = ids.size !== originalIds.length || originalIds.some(id => !ids.has(id));
+    const directories = new Set([...ids].map(id => sessions.get(id)?.cwd).filter((cwd): cwd is string => !!cwd));
+    // The server normalizes its suggested directory (e.g. a trailing slash in a transcript).
+    if (!moved || !directories.size) directories.add(original.cwd);
+    const cwd = goal.cwd.trim();
+    const tasks = goal.tasks.map((task, j) => ({
+      ...task,
+      title: task.title.trim(),
+      description: undefined,
+      edges: edges.filter(edge => ids.has(edge.from) && task.sessionIds.includes(edge.to)),
+      followUps: (task.followUps ?? []).flatMap((step, k) => {
+        if (unchecked.has(`${i}:${j}:${k}`) || !task.sessionIds.length) return [];
+        return [{ ...step, dependsOn: step.dependsOn?.filter(id => ids.has(id)) }];
+      }),
+    }));
+    const edgeCount = tasks.reduce((n, task) => n + task.edges.length +
+      task.followUps.reduce((sum, step) => sum + (step.dependsOn?.length ?? 0), 0), 0);
+    const output = {
+      ...goal, title: goal.title.trim(), cwd, tasks: tasks.filter(task => task.sessionIds.length),
+      description: plan.mode === 'deterministic' && !moved ? goal.description : undefined,
+    };
+    return { output, directories: [...directories], validCwd: directories.has(cwd), count: ids.size, edgeCount, moved };
+  });
+  const goals = cards.filter(card => card.count).map(card => card.output);
+  const pointCount = goals.reduce((n, goal) =>
+    n + goal.tasks.reduce((sum, task) => sum + task.sessionIds.length + task.followUps.length, 0), 0);
+  const invalid = cards.some(({ count, output, validCwd }) => count &&
+    (!validCwd || !output.title || output.tasks.some(task => !task.title)));
 
   return (
-    <div
-      className="tf-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="导入本机 Codex / AGY 原生 Session"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="tf-modal" style={{ maxWidth: 660 }}>
-        {/* Header */}
-        <div
-          style={{
-            padding: '14px 18px',
-            borderBottom: '1px solid var(--color-border)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-          }}
-        >
-          <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
-            导入本机原生 Session
-          </h2>
-          <button
-            type="button"
-            className="tf-icon-btn"
-            onClick={onClose}
-            aria-label="关闭窗口"
-          >
-            <X size={16} />
-          </button>
-        </div>
-
-        {/* Target Task + Harness Filter Bar */}
-        <div
-          style={{
-            padding: '12px 18px',
-            borderBottom: '1px solid var(--color-border)',
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            background: 'var(--color-canvas)',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <div className="tf-segmented" role="tablist" aria-label="按执行器筛选">
-              {(['all', 'codex', 'agy'] as const).map((h) => (
-                <button
-                  key={h}
-                  type="button"
-                  role="tab"
-                  aria-selected={filterHarness === h}
-                  className="tf-segmented-item"
-                  data-active={filterHarness === h ? 'true' : 'false'}
-                  onClick={() => setFilterHarness(h)}
-                >
-                  {h === 'all' ? '全部' : getHarnessShortName(h)}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              className="tf-icon-btn"
-              onClick={() => void loadSessions()}
-              disabled={loading}
-              aria-label="刷新本地会话列表"
-              title="刷新"
-            >
-              <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
-            </button>
-          </div>
-
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              minWidth: 220,
-            }}
-          >
-            <label
-              htmlFor="import-target-task"
-              style={{
-                fontSize: 'var(--text-caption)',
-                color: 'var(--color-muted)',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              导入到任务
-            </label>
-            {tasks.length > 0 ? (
-              <select
-                id="import-target-task"
-                className="tf-select"
-                style={{ width: 180 }}
-                value={selectedTaskId}
-                onChange={(e) => setSelectedTaskId(e.target.value)}
-              >
-                {tasks.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.title}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input
-                id="import-target-task"
-                className="tf-input"
-                style={{ width: 180 }}
-                value={newTaskTitle}
-                onChange={(e) => setNewTaskTitle(e.target.value)}
-                placeholder="自动新建任务名称"
-              />
-            )}
-          </div>
-        </div>
-
-        {/* Session List */}
-        <div
-          style={{
-            flex: 1,
-            minHeight: 240,
-            overflowY: 'auto',
-            padding: '12px 18px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 8,
-          }}
-        >
-          {error && (
-            <div
-              style={{
-                padding: '10px 12px',
-                borderRadius: 'var(--radius-tight)',
-                border: '1px solid var(--color-danger)',
-                background: 'var(--color-danger-soft)',
-                color: 'var(--color-danger)',
-                fontSize: 'var(--text-caption)',
-              }}
-            >
-              读取本地 Session 失败：{error}
-            </div>
-          )}
-
-          {loading ? (
-            <div
-              style={{
-                padding: '36px 0',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 8,
-                color: 'var(--color-muted)',
-              }}
-            >
-              <Loader2 size={16} className="animate-spin" />
-              <span>正在扫描本地 Codex / AGY 会话…</span>
-            </div>
-          ) : sessions.length === 0 ? (
-            <div
-              style={{
-                padding: '36px 0',
-                textAlign: 'center',
-                color: 'var(--color-muted)',
-              }}
-            >
-              未发现可导入的本地原生会话。
-            </div>
-          ) : (
-            sessions.map((s) => {
-              const busy = importingId === s.sessionId;
-              return (
-                <div
-                  key={`${s.harness}:${s.sessionId}`}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 12,
-                    padding: '10px 12px',
-                    borderRadius: 'var(--radius-tight)',
-                    border: '1px solid var(--color-border)',
-                    background: 'var(--color-surface)',
-                  }}
-                >
-                  <div
-                    style={{
-                      minWidth: 0,
-                      flex: 1,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 4,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span className="tf-badge tf-mono">
-                        {getHarnessShortName(s.harness)}
-                      </span>
-                      <span
-                        className="tf-clamp-1"
-                        style={{ fontWeight: 500, color: 'var(--color-ink)' }}
-                      >
-                        {s.title || s.sessionId}
-                      </span>
-                    </div>
-                    <div
-                      className="tf-mono"
-                      style={{
-                        display: 'flex',
-                        flexWrap: 'wrap',
-                        alignItems: 'center',
-                        gap: 10,
-                        fontSize: 'var(--text-caption)',
-                        color: 'var(--color-muted)',
-                      }}
-                    >
-                      <span>{s.sessionId.slice(0, 14)}</span>
-                      <span>{formatRelativeTime(s.updatedAt)}</span>
-                      {s.sizeBytes !== undefined && (
-                        <span>{formatBytes(s.sizeBytes)}</span>
-                      )}
-                      {s.cwd && (
-                        <span className="tf-clamp-1" title={s.cwd}>
-                          {s.cwd}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    className="tf-btn tf-btn-sm"
-                    disabled={importingId !== null}
-                    onClick={() => void handleImportRow(s)}
-                  >
-                    {busy ? (
-                      <Loader2 size={13} className="animate-spin" />
-                    ) : (
-                      <Download size={13} />
-                    )}
-                    <span>{busy ? '导入中…' : '导入'}</span>
-                  </button>
-                </div>
-              );
-            })
-          )}
-        </div>
+    <>
+      <div className="tf-import-back">
+        <button className="tf-btn tf-btn-ghost tf-btn-sm" disabled={saving} onClick={onBack}>
+          <ArrowLeft size={14} />返回重选
+        </button>
+        <span className="tf-import-meta">{plan.mode === 'ai' ? 'AI 智能整理' : '按目录组织'} · {digests.length} 条会话</span>
       </div>
-    </div>
+      <fieldset className="tf-import-scroll tf-import-preview" disabled={saving}>
+        {plan.warnings.length > 0 && (
+          <div className="tf-import-notice" role="status">
+            {plan.warnings.map((warning, i) => <p key={i}>{warning}</p>)}
+          </div>
+        )}
+        {cards.some((card, i) => card.moved || card.output.tasks.length !== draft[i].tasks.length) && (
+          <div className="tf-import-notice">空任务和空目标不会创建，跨目标的依赖会自动移除。</div>
+        )}
+        {draft.map((goal, i) => {
+          const { count, edgeCount, validCwd, directories } = cards[i];
+          return (
+            <section className="tf-import-card" key={i}>
+              <div className="tf-import-fields">
+                <div className="tf-import-line">
+                  <input className="tf-input" aria-label="目标标题" placeholder="目标标题" value={goal.title}
+                    onChange={e => edit(goals => { goals[i].title = e.target.value; })} />
+                  <span className="tf-badge">{count} 条会话 · 依赖边 {edgeCount} 条</span>
+                </div>
+                <label className="tf-import-line tf-import-meta">
+                  工作目录
+                  <input className="tf-input tf-mono" aria-label="工作目录" list={`import-dirs-${i}`} value={goal.cwd}
+                    aria-invalid={!!count && !validCwd} onChange={e => edit(goals => { goals[i].cwd = e.target.value; })} />
+                </label>
+                <datalist id={`import-dirs-${i}`}>
+                  {directories.map(path => <option key={path} value={path} />)}
+                </datalist>
+                {!!count && !validCwd && (
+                  <div className="tf-import-line tf-import-meta" role="alert">
+                    请选择本组会话的工作目录
+                    <button className="tf-btn tf-btn-sm" onClick={() => edit(goals => {
+                      goals[i].cwd = directories[0];
+                    })}>恢复目录</button>
+                  </div>
+                )}
+              </div>
+              {goal.tasks.map((task, j) => (
+                <div className="tf-import-task" key={j}>
+                  <label className="tf-import-line tf-import-meta">
+                    任务
+                    <input className="tf-input" aria-label="任务标题" placeholder="任务标题" value={task.title}
+                      onChange={e => edit(goals => { goals[i].tasks[j].title = e.target.value; })} />
+                  </label>
+                  {task.sessionIds.map(id => {
+                    const session = sessions.get(id)!;
+                    return (
+                      <div className="tf-import-assignment" key={id}>
+                        <span className="tf-badge tf-mono">{getHarnessShortName(session.harness)}</span>
+                        <span className="tf-clamp-1" title={session.title}>{session.title}</span>
+                        {destinations.length > 1 && (
+                          <select className="tf-select" aria-label={`调整会话归属：${session.title}`}
+                            value={`${i}:${j}`} onChange={e => move(id, i, j, e.target.value)}>
+                            {destinations.map(d => <option key={d.value} value={d.value}>{d.label}</option>)}
+                          </select>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {!!task.sessionIds.length && task.followUps?.map((step, k) => {
+                    const key = `${i}:${j}:${k}`;
+                    return (
+                      <label className="tf-import-follow" key={key}>
+                        <input type="checkbox" checked={!unchecked.has(key)} onChange={e => {
+                          const next = new Set(unchecked);
+                          if (e.target.checked) next.delete(key);
+                          else next.add(key);
+                          setUnchecked(next);
+                        }} />
+                        <span>待办 · {step.title}<span className="tf-import-meta">{step.prompt}</span></span>
+                      </label>
+                    );
+                  })}
+                </div>
+              ))}
+            </section>
+          );
+        })}
+      </fieldset>
+      <footer className="tf-import-footer">
+        <button className="tf-btn" disabled={saving} onClick={onClose}>取消</button>
+        <button className="tf-btn tf-btn-primary" disabled={invalid || saving || !goals.length}
+          onClick={() => onCommit({ goals, sessions: digests.map(sessionItem) })}>
+          {saving && <Loader2 size={14} className="animate-spin" />}
+          确认创建 {goals.length} 个 Goal（共 {pointCount} 个点）
+        </button>
+      </footer>
+    </>
   );
 }

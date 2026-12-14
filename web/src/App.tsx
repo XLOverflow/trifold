@@ -24,6 +24,7 @@ import type {
 import {
   answerPoint,
   applyGoalPatch,
+  commitOrganizedGoals,
   createEdge,
   createGoal,
   createPoint,
@@ -55,7 +56,7 @@ import { GraphCanvas } from './components/GraphCanvas.tsx';
 import { InboxView } from './components/InboxView.tsx';
 import { ListView, summarizeTokens } from './components/ListView.tsx';
 import { PointDrawer } from './components/PointDrawer.tsx';
-import { ImportSessionModal } from './components/ImportSessionModal.tsx';
+import { ImportSessionModal, type ImportMode } from './components/ImportSessionModal.tsx';
 import { CreatePointModal } from './components/CreatePointModal.tsx';
 
 type ViewMode = 'graph' | 'inbox' | 'list';
@@ -120,7 +121,7 @@ export function App() {
     open: boolean;
     taskId?: string | null;
   }>({ open: false });
-  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importMode, setImportMode] = useState<ImportMode | null>(null);
 
   const [previewPlan, setPreviewPlan] = useState<PlanResult | null>(null);
   const [planning, setPlanning] = useState(false);
@@ -255,10 +256,7 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (importModalOpen) {
-        setImportModalOpen(false);
-        return;
-      }
+      if (importMode) return; // The native dialog handles Escape and guards in-flight writes.
       if (createPointModal.open) {
         setCreatePointModal({ open: false });
         return;
@@ -274,7 +272,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [importModalOpen, createPointModal.open, selectedPointId, previewPlan]);
+  }, [importMode, createPointModal.open, selectedPointId, previewPlan]);
 
   // Derived graph collections
   const tasks = snapshot?.tasks ?? [];
@@ -694,6 +692,30 @@ export function App() {
     }
   };
 
+  const handleCommitGoals = async (body: Parameters<typeof commitOrganizedGoals>[0]) => {
+    const result = await commitOrganizedGoals(body);
+    const firstId = result.goals[0].goal.id;
+    const created = result.goals.filter(entry => entry.created).length;
+    // A failed list refresh must not offer to repeat a successful, non-idempotent commit.
+    try {
+      setGoals((await fetchGoals()).goals);
+    } catch (err) {
+      const affected = result.goals.map(entry => entry.goal);
+      setGoals(prev => [...affected, ...prev.filter(g => !affected.some(a => a.id === g.id))]);
+      pushToast(`刷新目标列表失败：${getErrorMessage(err)}`, 'warning');
+    }
+    setImportMode(null);
+    setActiveView('graph');
+    if (firstId === selectedGoalId) {
+      setFocusedTaskId(null);
+      setSelectedPointId(null);
+      void refreshGraph(firstId);
+    } else {
+      setSelectedGoalId(firstId);
+    }
+    pushToast(`已创建 ${created} 个目标，导入 ${result.totalImportedPoints} 个历史会话`);
+  };
+
   const handleImportNativeSession = async (data: {
     taskId?: string;
     newTaskTitle?: string;
@@ -703,28 +725,23 @@ export function App() {
     title?: string;
   }) => {
     if (!selectedGoalId) return;
-    try {
-      let targetTaskId = data.taskId;
-      if (!targetTaskId) {
-        const { task } = await createTask(selectedGoalId, {
-          title: data.newTaskTitle || '导入的原生会话',
-        });
-        targetTaskId = task.id;
-      }
-      const res = await importNativeSession(selectedGoalId, {
-        taskId: targetTaskId,
-        harness: data.harness,
-        sessionId: data.sessionId,
-        path: data.path,
-        title: data.title,
+    let targetTaskId = data.taskId;
+    if (!targetTaskId) {
+      const { task } = await createTask(selectedGoalId, {
+        title: data.newTaskTitle || '导入的原生会话',
       });
-      await refreshGraph(selectedGoalId, { silent: true });
-      handleSelectPoint(res.point.id, 'session');
-      pushToast(`已导入原生 Session「${res.point.title}」`);
-    } catch (err) {
-      pushToast(`导入原生 Session 失败：${getErrorMessage(err)}`, 'error');
-      throw err;
+      targetTaskId = task.id;
     }
+    const res = await importNativeSession(selectedGoalId, {
+      taskId: targetTaskId,
+      harness: data.harness,
+      sessionId: data.sessionId,
+      path: data.path,
+      title: data.title,
+    });
+    await refreshGraph(selectedGoalId, { silent: true });
+    handleSelectPoint(res.point.id, 'session');
+    pushToast(`已导入原生 Session「${res.point.title}」`);
   };
 
   const handleUpdateSettings = useCallback(
@@ -774,7 +791,10 @@ export function App() {
         onOpenCreatePoint={(taskId) =>
           setCreatePointModal({ open: true, taskId })
         }
-        onOpenImportSession={() => setImportModalOpen(true)}
+        onOpenImportSession={() => {
+          setSidebarOpen(false);
+          setImportMode('organize');
+        }}
       />
 
       <main className="tf-main">
@@ -1119,13 +1139,19 @@ export function App() {
         onCreate={handleCreatePoint}
       />
 
-      <ImportSessionModal
-        open={importModalOpen}
-        tasks={tasks}
-        defaultTaskId={focusedTaskId}
-        onClose={() => setImportModalOpen(false)}
-        onImport={handleImportNativeSession}
-      />
+      {importMode && (
+        <ImportSessionModal
+          mode={importMode}
+          onModeChange={setImportMode}
+          hasGoal={!!selectedGoalId}
+          tasks={tasks}
+          harnesses={health?.harnesses ?? []}
+          defaultTaskId={focusedTaskId}
+          onClose={() => setImportMode(null)}
+          onImport={handleImportNativeSession}
+          onCommit={handleCommitGoals}
+        />
+      )}
 
       {/* Non-intrusive Hairline Toast Stack */}
       {toasts.length > 0 && (
