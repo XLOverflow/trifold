@@ -64,6 +64,17 @@ Open `http://127.0.0.1:4319` and select the final Point in the starter graph to 
 
 Run agents only in a trusted workspace: they can execute shell commands and edit files without per-step confirmation prompts.
 
+## Research Directions
+
+Trifold is both a usable local tool and an open testbed for graph-native agent orchestration. Active research tracks live in GitHub Issues:
+
+| Track | Focus | Status |
+| --- | --- | --- |
+| [KV Cache vs. Compaction](https://github.com/liubf21/trifold/issues/1) | Measured prefix reuse (97.3% hit / -89.7% uncached prefill on `append_upstream`) vs. lossy native compaction | Measuring |
+| [Causal DAGs & Human Sovereignty](https://github.com/liubf21/trifold/issues/2) | Snapshot-checked parallel commits, human locks, and conflict handling across concurrent branches | Shipped V0.4 / Exploring |
+| [Universal Multi-Harness](https://github.com/liubf21/trifold/issues/3) | Extending beyond Codex & Antigravity to Claude Code, Cursor, and other local CLIs via portable `SKILL.md` | Planned |
+| [Trajectory Diagnostics & Safe RSI](https://github.com/liubf21/trifold/issues/4) | Zero-token telemetry diagnostics and safe self-bootstrapping workflows | Active |
+
 ## For AI Agents
 
 Start with [AGENTS.md](./AGENTS.md) for repository invariants and the [Agent Playbook](./docs/agent-playbook.md) for the HTTP API, CLI, MCP, and RSI (self-bootstrapping) workflow.

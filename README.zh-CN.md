@@ -64,6 +64,17 @@ npm start
 
 请仅在可信的工作目录中运行 Agent：执行过程中 Agent 可直接运行命令并修改文件，不会逐次弹窗确认。
 
+## 研究方向
+
+Trifold 既是可直接使用的本地工具，也是验证“图式 Agent 范式”的开放实验场。核心研究议题同步在 GitHub Issues 中公开讨论：
+
+| 方向 | 关注问题 | 状态 |
+| --- | --- | --- |
+| [KV Cache 复用与防压缩](https://github.com/liubf21/trifold/issues/1) | 实测同线继承（`append_upstream` 97.3% 缓存命中 / 未命中预填充 -89.7%）与原生有损压缩的边界对比 | 实测中 |
+| [并行因果一致性与人类主权](https://github.com/liubf21/trifold/issues/2) | 依赖快照防漂移、人工思想钢印锁定，以及并行分支冲突检测与最小重算边界 | V0.4 已落地 / 探索中 |
+| [多执行器通用编排](https://github.com/liubf21/trifold/issues/3) | 基于可移植 `SKILL.md` 与极简适配器，在 Codex、Antigravity 之外拓展 Claude Code、Cursor 等主流 CLI | 规划中 |
+| [零成本轨迹诊断与安全自举（RSI）](https://github.com/liubf21/trifold/issues/4) | 基于确定性遥测诊断冗余循环，以及 Agent 团队安全自举迭代协议 | 进行中 |
+
 ## 面向 AI Agent
 
 仓库约定见 [AGENTS.md](./AGENTS.md)，HTTP API、CLI、MCP 与自举迭代（RSI）操作流程见 [Agent 操作手册](./docs/agent-playbook.md)。
