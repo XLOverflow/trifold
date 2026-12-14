@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
-import type { HarnessKind, HarnessStatus } from '../../../shared/types.ts';
+import type { HarnessKind, HarnessStatus, ReasoningEffort, TrifoldSettings } from '../../../shared/types.ts';
 
 function executable(candidates: (string | undefined)[]): string | null {
   for (const path of candidates) {
@@ -68,29 +68,53 @@ function runCli(bin: string, args: string[], timeout = 1500): Promise<string> {
   });
 }
 
-async function discoverAgyModels(bin: string): Promise<{ models: string[]; defaultModel: string }> {
-  try {
-    const out = await runCli(bin, ['models'], 3000);
-    const found: string[] = [];
-    for (const rawLine of out.split('\n')) {
-      const line = rawLine.trim();
-      if (!line || /^fetching\b/i.test(line)) continue;
-      const token = line.split(/\s+/)[0];
-      if (token && /^[a-z0-9][a-z0-9._-]*$/i.test(token) && !found.includes(token)) {
-        found.push(token);
-      }
+export function pickDefaultModelForEffort(models: string[], effort: ReasoningEffort = 'high'): string {
+  const suffix = `-${effort.toLowerCase()}`;
+  const preferred = models.find(model => model.toLowerCase().endsWith(suffix));
+  return preferred || models[0] || '';
+}
+
+let cachedAgyModels: { bin: string; models: string[]; fetchedAt: number } | null = null;
+const AGY_MODEL_CACHE_TTL_MS = 30_000;
+
+export function parseAgyModelsOutput(out: string): string[] {
+  const found: string[] = [];
+  for (const rawLine of out.split('\n')) {
+    const cleaned = (rawLine.split('\r').pop() ?? '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
+    if (!cleaned || /^fetching\b/i.test(cleaned)) continue;
+    const token = cleaned.split(/\s+/)[0];
+    if (token && /^[a-z0-9][a-z0-9._-]*$/i.test(token) && !found.includes(token)) {
+      found.push(token);
     }
-    return { models: found, defaultModel: found[0] || '' };
+  }
+  return found;
+}
+
+async function discoverAgyModels(bin: string, effort: ReasoningEffort = 'high'): Promise<{ models: string[]; defaultModel: string }> {
+  if (cachedAgyModels && cachedAgyModels.bin === bin && Date.now() - cachedAgyModels.fetchedAt < AGY_MODEL_CACHE_TTL_MS) {
+    return {
+      models: cachedAgyModels.models,
+      defaultModel: pickDefaultModelForEffort(cachedAgyModels.models, effort),
+    };
+  }
+  try {
+    const out = await runCli(bin, ['models'], 8000);
+    const found = parseAgyModelsOutput(out);
+    if (found.length) {
+      cachedAgyModels = { bin, models: found, fetchedAt: Date.now() };
+    }
+    return { models: found, defaultModel: pickDefaultModelForEffort(found, effort) };
   } catch {
     return { models: [], defaultModel: '' };
   }
 }
 
-async function detect(kind: HarnessKind): Promise<HarnessStatus> {
+async function detect(kind: HarnessKind, settings?: TrifoldSettings): Promise<HarnessStatus> {
   const status: HarnessStatus = {
     kind, models: [], defaultModel: '',
     available: false, binaryPath: null, version: null,
   };
+  const effort: ReasoningEffort = settings?.defaultEffort ?? 'high';
   try {
     const bin = kind === 'codex' ? resolveCodexBin() : resolveAgyBin();
     status.binaryPath = bin;
@@ -99,9 +123,9 @@ async function detect(kind: HarnessKind): Promise<HarnessStatus> {
     status.version = versionOut.split('\n')[0] || null;
     status.available = Boolean(status.version);
     if (status.available) {
-      const discovered = kind === 'codex' ? discoverCodexModels() : await discoverAgyModels(bin);
+      const discovered = kind === 'codex' ? discoverCodexModels() : await discoverAgyModels(bin, effort);
       status.models = discovered.models;
-      status.defaultModel = discovered.defaultModel;
+      status.defaultModel = settings?.defaultModels?.[kind] || discovered.defaultModel;
     }
   } catch (error) {
     status.detail = String(error).slice(0, 500);
@@ -109,6 +133,6 @@ async function detect(kind: HarnessKind): Promise<HarnessStatus> {
   return status;
 }
 
-export function detectHarnesses(): Promise<HarnessStatus[]> {
-  return Promise.all([detect('codex'), detect('agy')]);
+export function detectHarnesses(settings?: TrifoldSettings): Promise<HarnessStatus[]> {
+  return Promise.all([detect('codex', settings), detect('agy', settings)]);
 }

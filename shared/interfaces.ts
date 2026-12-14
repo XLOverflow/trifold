@@ -12,12 +12,14 @@ import type {
   PointConclusion,
   PointQuestion,
   PointStatus,
+  ReasoningEffort,
   Run,
   RunStatus,
   RunUsage,
   SessionEvent,
   SessionView,
   Task,
+  TrifoldSettings,
   TrifoldSseEvent,
 } from './types.ts';
 
@@ -101,11 +103,18 @@ export interface EventBusLike {
   }): SessionView;
 }
 
+export interface UpdateSettingsInput {
+  defaultEffort?: ReasoningEffort;
+  defaultModels?: Partial<Record<HarnessKind, string | null>>;
+}
+
 export interface StoreLike {
   readonly dataDir: string;
   readonly runsDir: string;
   close(): void;
   reconcileOrphanedRuns(): string[];
+  getSettings(): TrifoldSettings;
+  updateSettings(input: UpdateSettingsInput): TrifoldSettings;
 
   listGoals(): Goal[];
   getGoal(id: string): Goal | null;
@@ -152,13 +161,14 @@ export interface StoreLike {
 }
 
 export interface HarnessRunnerLike {
-  detectHarnesses(): Promise<HarnessStatus[]>;
+  detectHarnesses(settings?: TrifoldSettings): Promise<HarnessStatus[]>;
   getLiveRunIds(): string[];
   startPointRun(args: {
     pointId: string;
     mode?: 'auto' | 'fresh' | 'resume';
     harness?: HarnessKind;
     model?: string;
+    effort?: ReasoningEffort;
     inheritFromPointId?: string | null;
     extraInstruction?: string;
   }): Promise<{ run: Run; point: Point }>;

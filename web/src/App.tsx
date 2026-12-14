@@ -16,6 +16,7 @@ import type {
   PlanResult,
   Point,
   PointConclusion,
+  ReasoningEffort,
   TrifoldSseEvent,
 } from '../../shared/types.ts';
 import {
@@ -40,6 +41,7 @@ import {
   stopPoint,
   updateGoal,
   updatePoint,
+  updateSettings,
   useTrifoldEvents,
   type HealthResponse,
 } from './lib/api.ts';
@@ -717,6 +719,26 @@ export function App() {
     }
   };
 
+  const handleUpdateSettings = useCallback(
+    async (body: {
+      defaultEffort?: ReasoningEffort;
+      defaultModels?: Partial<Record<HarnessKind, string | null>>;
+    }) => {
+      try {
+        const res = await updateSettings(body);
+        setHealth((prev) =>
+          prev
+            ? { ...prev, settings: res.settings, harnesses: res.harnesses }
+            : { ok: true, settings: res.settings, harnesses: res.harnesses, dataDir: '' },
+        );
+        pushToast(`已更新默认配置（强度：${res.settings.defaultEffort}）`);
+      } catch (err) {
+        pushToast(`更新配置失败：${getErrorMessage(err)}`, 'error');
+      }
+    },
+    [pushToast],
+  );
+
   const selectedGoal =
     snapshot?.goal ?? goals.find((g) => g.id === selectedGoalId) ?? null;
 
@@ -729,6 +751,7 @@ export function App() {
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         health={health}
         healthError={healthError}
+        onUpdateSettings={handleUpdateSettings}
         sseState={sseState}
         goals={goals}
         selectedGoalId={selectedGoalId}
@@ -1030,6 +1053,7 @@ export function App() {
                   crossReads={crossReads}
                   liveRunIds={liveRunIds}
                   harnesses={health?.harnesses ?? []}
+                  defaultEffort={health?.settings?.defaultEffort ?? 'high'}
                   initialTab={drawerInitialTab}
                   liveEventTick={liveEventTick}
                   jumpBackPoint={
@@ -1064,6 +1088,7 @@ export function App() {
         tasks={tasks}
         points={points}
         harnesses={health?.harnesses ?? []}
+        defaultEffort={health?.settings?.defaultEffort ?? 'high'}
         defaultTaskId={createPointModal.taskId}
         onClose={() => setCreatePointModal({ open: false })}
         onCreate={handleCreatePoint}

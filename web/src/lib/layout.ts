@@ -8,7 +8,7 @@ import type {
 } from '../../../shared/types.ts';
 
 export const NODE_WIDTH = 276;
-export const NODE_HEIGHT = 114;
+export const NODE_HEIGHT = 124;
 export const COL_GAP = 88;
 export const ROW_GAP = 24;
 export const LANE_PADDING_X = 24;
@@ -316,7 +316,10 @@ function buildEdgePath(from: LayoutNode, to: LayoutNode): {
     const x1 = from.x + from.width;
     const y1 = from.y + from.height / 2;
     const x2 = to.x;
-    const y2 = to.y + to.height / 2;
+    // Separate converging arrowheads without moving them onto the rounded corners.
+    const inset = to.height / 3;
+    const offset = Math.max(-inset, Math.min(inset, (from.y - to.y) / 10));
+    const y2 = to.y + to.height / 2 + offset;
     const dx = Math.max(40, (x2 - x1) * 0.48);
     return {
       path: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`,

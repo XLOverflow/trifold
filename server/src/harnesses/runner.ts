@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { EventBusLike, HarnessRunnerLike, StoreLike, UpdatePointInput } from '../../../shared/interfaces.ts';
-import type { HarnessKind, Point, Run, RunUsage, SessionEvent } from '../../../shared/types.ts';
+import type { HarnessKind, Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
 import { getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale } from '../core/graph.ts';
 import { detectHarnesses, resolveAgyBin, resolveCodexBin } from './detect.ts';
@@ -29,7 +29,8 @@ type Args<K extends keyof HarnessRunnerLike> = Parameters<HarnessRunnerLike[K]>[
 type Active = { child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void> };
 type Result = { message: string; usage?: RunUsage; error?: string };
 type Invocation = {
-  harness: HarnessKind; model: string; cwd: string; prompt: string; resumeId?: string; forkId?: string;
+  harness: HarnessKind; model: string; effort: ReasoningEffort; explicitEffort?: boolean;
+  cwd: string; prompt: string; resumeId?: string; forkId?: string;
   env?: NodeJS.ProcessEnv; planning?: boolean;
   onSpawn?: (child: ChildProcess) => void;
   onSession?: (id: string) => void;
@@ -43,14 +44,21 @@ function nativeFile(harness: HarnessKind, id: string) {
 }
 
 function command(args: Invocation, plain: boolean) {
-  const { harness, model, prompt, resumeId, forkId, cwd, planning } = args;
+  const { harness, model, effort, explicitEffort, prompt, resumeId, forkId, cwd, planning } = args;
   const useModel = Boolean(model && model !== 'default');
   if (harness === 'agy') {
-    return ['--output-format', 'stream-json', ...(useModel ? ['--model', model] : []), '--mode',
+    const modelHasEffortSuffix = useModel && /-(?:none|low|medium|high|xhigh|max)$/i.test(model);
+    const effortArgs = (!modelHasEffortSuffix || explicitEffort) ? ['--effort', effort] : [];
+    return ['--output-format', 'stream-json', ...(useModel ? ['--model', model] : []), ...effortArgs, '--mode',
       ...(planning ? ['plan', '--sandbox', '--disable-slash-commands'] : ['auto', '--dangerously-skip-permissions']),
       ...(resumeId ? ['--conversation', resumeId] : []), '-p=' + prompt];
   }
-  const approval = ['-c', 'approval_policy="never"', '-c', 'sandbox_workspace_write.network_access=true'];
+  const approval = [
+    '-c', 'approval_policy="never"',
+    '-c', `sandbox_mode="${planning ? 'read-only' : 'workspace-write'}"`,
+    '-c', 'sandbox_workspace_write.network_access=true',
+    '-c', `model_reasoning_effort="${effort}"`,
+  ];
   if (forkId) return ['exec', 'fork', ...(useModel ? ['-m', model] : []), ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), forkId, '-'];
   if (resumeId) return ['exec', 'resume', ...approval, ...(plain ? [] : ['--json']), resumeId, '-'];
   return ['exec', ...(useModel ? ['-m', model] : []), ...approval, '--sandbox', planning ? 'read-only' : 'workspace-write',
@@ -181,7 +189,8 @@ export class HarnessRunner implements HarnessRunnerLike {
     this.options = options;
   }
 
-  detectHarnesses = detectHarnesses;
+  detectHarnesses = (settings?: TrifoldSettings) =>
+    detectHarnesses(settings ?? this.options.store.getSettings());
   listNativeSessions = listNativeSessions;
 
   getLiveRunIds() {
@@ -216,7 +225,10 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (!goal || !task) throw new Error('Goal or task not found');
     const harness = args.harness ?? point.harness;
     if (harness !== 'codex' && harness !== 'agy') throw new Error('Invalid harness');
-    const model = args.model || (point.harness === harness && point.model) || 'default';
+    const settings = store.getSettings();
+    const effort: ReasoningEffort = args.effort ?? settings.defaultEffort;
+    const explicitEffort = Boolean(args.effort);
+    const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
     if (mode === 'resume' && (!point.nativeSessionId || !/^[\w][\w-]*$/.test(point.nativeSessionId) || harness !== point.harness)) {
       throw new Error('Resume requires a native session for the selected harness');
     }
@@ -254,7 +266,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const ids = { goalId, pointId, runId: run.id };
     let active: Active | undefined;
     const execution = execute({
-      harness, model, prompt: compiledPrompt,
+      harness, model, effort, explicitEffort, prompt: compiledPrompt,
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined,
       cwd: goal.cwd,
@@ -361,7 +373,15 @@ export class HarnessRunner implements HarnessRunnerLike {
       'Graph: ' + JSON.stringify({ goal, tasks, points, edges, liveRunIds }),
       'Instruction: ' + instruction,
     ].join('\n');
-    const result = await execute({ harness, model: 'default', prompt, cwd: goal.cwd, planning: true });
+    const settings = this.options.store.getSettings();
+    const result = await execute({
+      harness,
+      model: settings.defaultModels[harness] || 'default',
+      effort: settings.defaultEffort,
+      prompt,
+      cwd: goal.cwd,
+      planning: true,
+    });
     if (result.error) throw new Error(result.error);
     const plan = extractJsonFromText(result.message);
     if (!plan || typeof plan !== 'object' || !('summary' in plan) || typeof plan.summary !== 'string' ||

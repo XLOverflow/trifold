@@ -3,9 +3,9 @@ import http from 'node:http';
 import path from 'node:path';
 import { URL } from 'node:url';
 import type {
-  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, UpdateGoalInput, UpdatePointInput,
+  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
-import type { Edge, HarnessKind } from '../../../shared/types.ts';
+import { REASONING_EFFORTS, type Edge, type HarnessKind, type ReasoningEffort } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
 import {
   applyGraphPatch,
@@ -139,8 +139,43 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
       // GET /api/health
       if (method === 'GET' && pathname === '/api/health') {
-        const harnesses = await runner.detectHarnesses();
-        sendJson(res, 200, { ok: true, harnesses, dataDir: store.dataDir });
+        const settings = store.getSettings();
+        const harnesses = await runner.detectHarnesses(settings);
+        sendJson(res, 200, { ok: true, harnesses, settings, dataDir: store.dataDir });
+        return;
+      }
+
+      // GET /api/settings
+      if (method === 'GET' && pathname === '/api/settings') {
+        sendJson(res, 200, { settings: store.getSettings() });
+        return;
+      }
+
+      // PATCH /api/settings
+      if (method === 'PATCH' && pathname === '/api/settings') {
+        const body = await readJsonBody<UpdateSettingsInput>(req);
+        if (
+          body.defaultEffort !== undefined &&
+          !(REASONING_EFFORTS as readonly string[]).includes(body.defaultEffort)
+        ) {
+          return sendError(res, 400, `defaultEffort must be one of: ${REASONING_EFFORTS.join(', ')}`);
+        }
+        if (body.defaultModels !== undefined) {
+          if (!body.defaultModels || typeof body.defaultModels !== 'object' || Array.isArray(body.defaultModels)) {
+            return sendError(res, 400, 'defaultModels must be an object');
+          }
+          for (const [k, v] of Object.entries(body.defaultModels)) {
+            if (k !== 'codex' && k !== 'agy') {
+              return sendError(res, 400, `Invalid harness in defaultModels: ${k}`);
+            }
+            if (v !== null && v !== undefined && typeof v !== 'string') {
+              return sendError(res, 400, `defaultModels.${k} must be a string or null`);
+            }
+          }
+        }
+        const settings = store.updateSettings(body);
+        const harnesses = await runner.detectHarnesses(settings);
+        sendJson(res, 200, { settings, harnesses });
         return;
       }
 
@@ -531,14 +566,22 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             mode?: 'auto' | 'fresh' | 'resume';
             harness?: HarnessKind;
             model?: string;
+            effort?: ReasoningEffort;
             inheritFromPointId?: string | null;
             extraInstruction?: string;
           }>(req);
+          if (
+            body.effort !== undefined &&
+            !(REASONING_EFFORTS as readonly string[]).includes(body.effort)
+          ) {
+            return sendError(res, 400, `effort must be one of: ${REASONING_EFFORTS.join(', ')}`);
+          }
           const started = await runner.startPointRun({
             pointId,
             mode: body.mode || 'auto',
             harness: body.harness,
             model: body.model,
+            effort: body.effort,
             inheritFromPointId: body.inheritFromPointId,
             extraInstruction: body.extraInstruction,
           });

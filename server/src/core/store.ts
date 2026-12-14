@@ -6,9 +6,13 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type {
   CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, StoreLike,
-  UpdateGoalInput, UpdatePointInput, UpdateRunInput,
+  UpdateGoalInput, UpdatePointInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
-import type { CrossReadRecord, Edge, Goal, GoalGraphSnapshot, Point, Run, Task } from '../../../shared/types.ts';
+import {
+  REASONING_EFFORTS,
+  type CrossReadRecord, type Edge, type Goal, type GoalGraphSnapshot, type HarnessKind,
+  type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings,
+} from '../../../shared/types.ts';
 import { EdgeConflictError, wouldCreateCycle } from './graph.ts';
 
 type RuntimePatch = Pick<UpdatePointInput,
@@ -18,6 +22,15 @@ type RuntimePatch = Pick<UpdatePointInput,
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
 const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage']);
+const effortSet = new Set<string>(REASONING_EFFORTS);
+
+function parseEffort(value: unknown): ReasoningEffort | null {
+  return typeof value === 'string' && effortSet.has(value) ? (value as ReasoningEffort) : null;
+}
+
+function defaultEnvEffort(): ReasoningEffort {
+  return parseEffort(process.env.TRIFOLD_DEFAULT_EFFORT?.trim()) ?? 'high';
+}
 
 function hydrate<T>(row: Record<string, SQLOutputValue>): T {
   const { locked_by_human, pins_json, constraints_json, ...data }: Record<string, unknown> = row;
@@ -115,6 +128,9 @@ export class TrifoldStore implements StoreLike {
         level TEXT NOT NULL CHECK(level IN ('card','index','slice')), query TEXT, createdAt TEXT NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS reads_by_caller ON cross_reads(callerPointId);
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL, updatedAt TEXT NOT NULL
+      ) STRICT;
     `);
 
     if (!this.columns('points').has('locked_by_human')) {
@@ -245,6 +261,51 @@ export class TrifoldStore implements StoreLike {
     if (bumpVersion) fields.push('version = version + 1');
     if (!fields.length) return this.one<T>(`SELECT * FROM ${table} WHERE id = ?`, key);
     return this.one<T>(`UPDATE ${table} SET ${fields.join(', ')} WHERE id = ? RETURNING *`, ...values, key);
+  }
+
+  getSettings(): TrifoldSettings {
+    const rows = this.db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
+    const map = new Map(rows.map(row => [row.key, row.value]));
+    const defaultEffort = parseEffort(map.get('defaultEffort')) ?? defaultEnvEffort();
+    const defaultModels: Partial<Record<HarnessKind, string>> = {};
+    const rawModels = map.get('defaultModels');
+    if (rawModels) {
+      try {
+        const parsed = JSON.parse(rawModels) as Record<string, unknown>;
+        for (const harness of ['codex', 'agy'] as const) {
+          const model = parsed?.[harness];
+          if (typeof model === 'string' && model.trim()) defaultModels[harness] = model.trim();
+        }
+      } catch { /* Ignore corrupted setting JSON and fall back cleanly. */ }
+    }
+    return { defaultEffort, defaultModels };
+  }
+
+  updateSettings(input: UpdateSettingsInput): TrifoldSettings {
+    return this.transaction(() => {
+      const current = this.getSettings();
+      const timestamp = now();
+      const upsert = this.db.prepare(`
+        INSERT INTO settings (key, value, updatedAt) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt
+      `);
+      if (input.defaultEffort !== undefined) {
+        const effort = parseEffort(input.defaultEffort);
+        if (!effort) throw new Error('Invalid defaultEffort');
+        upsert.run('defaultEffort', effort, timestamp);
+      }
+      if (input.defaultModels !== undefined) {
+        const next: Partial<Record<HarnessKind, string>> = { ...current.defaultModels };
+        for (const harness of ['codex', 'agy'] as const) {
+          if (!(harness in input.defaultModels)) continue;
+          const val = input.defaultModels[harness];
+          if (typeof val === 'string' && val.trim()) next[harness] = val.trim();
+          else delete next[harness];
+        }
+        upsert.run('defaultModels', JSON.stringify(next), timestamp);
+      }
+      return this.getSettings();
+    });
   }
 
   reconcileOrphanedRuns(): string[] {

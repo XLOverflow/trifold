@@ -1,19 +1,29 @@
 import { Fragment, type ReactNode } from 'react';
 
+const inlinePattern =
+  /`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|\[([^\]]+)\]\(([^\s)]+)\)/g;
+
+export function markdownPreview(text: string): string {
+  return text.trim().split('\n', 1)[0]!
+    .replace(/^(?:#{1,6}|>|[-*])\s+/, '')
+    .replace(inlinePattern, (token, label) => {
+      if (label) return label;
+      const marker = token.startsWith('**') || token.startsWith('__') ? 2 : 1;
+      return token.slice(marker, -marker);
+    });
+}
+
 function renderInline(text: string): ReactNode[] {
-  // Tokenize inline code, bold, italic, and https/http markdown links safely without dangerouslySetInnerHTML.
-  const pattern =
-    /(`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+  // Tokenize inline code, emphasis, and links safely without dangerouslySetInnerHTML.
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
-  let match: RegExpExecArray | null;
   let key = 0;
 
-  while ((match = pattern.exec(text)) !== null) {
+  for (const match of text.matchAll(inlinePattern)) {
     if (match.index > lastIndex) {
       nodes.push(<Fragment key={key++}>{text.slice(lastIndex, match.index)}</Fragment>);
     }
-    const token = match[0];
+    const [token, label, target] = match;
     if (token.startsWith('`') && token.endsWith('`')) {
       nodes.push(
         <code key={key++} className="tf-md-code">
@@ -27,22 +37,28 @@ function renderInline(text: string): ReactNode[] {
       nodes.push(<strong key={key++}>{renderInline(token.slice(2, -2))}</strong>);
     } else if (token.startsWith('*') && token.endsWith('*')) {
       nodes.push(<em key={key++}>{renderInline(token.slice(1, -1))}</em>);
-    } else if (match[2] && match[3]) {
+    } else if (target && /^https?:\/\//i.test(target)) {
       nodes.push(
         <a
           key={key++}
-          href={match[3]}
+          href={target}
           target="_blank"
           rel="noopener noreferrer"
           className="tf-md-link"
         >
-          {match[2]}
+          {label}
         </a>,
+      );
+    } else if (label && target && !/^(?:[a-z][a-z0-9+.-]*:|[/?#])/i.test(target)) {
+      nodes.push(
+        <code key={key++} className="tf-md-code" title={target}>
+          {label.replace(/^`([^`]+)`$/, '$1')}
+        </code>,
       );
     } else {
       nodes.push(<Fragment key={key++}>{token}</Fragment>);
     }
-    lastIndex = pattern.lastIndex;
+    lastIndex = match.index + token.length;
   }
 
   if (lastIndex < text.length) {

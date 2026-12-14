@@ -3,6 +3,14 @@
 
 export type HarnessKind = 'codex' | 'agy';
 
+export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+
+export interface TrifoldSettings {
+  defaultEffort: ReasoningEffort;
+  defaultModels: Partial<Record<HarnessKind, string>>;
+}
+
 export type PointStatus =
   | 'pending'
   | 'running'

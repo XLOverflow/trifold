@@ -570,3 +570,47 @@ test('planPointContext distinguishes KV-cache fork/append, inline human decision
   assert.equal(agySamePlan.sessionStrategy, 'append_upstream');
   assert.equal(agySamePlan.kvCacheReuse, true);
 });
+
+test('settings default to high effort, persist updates, and validate API inputs', async t => {
+  const { store } = fixture(t);
+  const eventBus = new TrifoldEventBus();
+  const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl: 'http://localhost' });
+  const handle = createRequestHandler({ store, eventBus, runner, staticDir: store.dataDir });
+  async function request(method: string, path: string, body?: object, status = 200) {
+    const req = new IncomingMessage(new Socket());
+    req.method = method;
+    req.url = '/api/' + path;
+    if (body !== undefined) req.push(Buffer.from(JSON.stringify(body)));
+    req.push(null);
+    const res = new ServerResponse(req);
+    const end = t.mock.method(res, 'end', () => res);
+    await handle(req, res);
+    const json = JSON.parse(String(end.mock.calls[0].arguments[0]));
+    assert.equal(res.statusCode, status, JSON.stringify(json));
+    return json;
+  }
+
+  const initial = await request('GET', 'settings');
+  assert.equal(initial.settings.defaultEffort, 'high');
+  assert.deepEqual(initial.settings.defaultModels, {});
+
+  const health = await request('GET', 'health');
+  assert.equal(health.settings.defaultEffort, 'high');
+
+  const updated = await request('PATCH', 'settings', {
+    defaultEffort: 'xhigh',
+    defaultModels: { codex: 'custom-codex', agy: 'custom-agy' },
+  });
+  assert.equal(updated.settings.defaultEffort, 'xhigh');
+  assert.deepEqual(updated.settings.defaultModels, { codex: 'custom-codex', agy: 'custom-agy' });
+
+  const cleared = await request('PATCH', 'settings', {
+    defaultEffort: 'medium',
+    defaultModels: { agy: null },
+  });
+  assert.equal(cleared.settings.defaultEffort, 'medium');
+  assert.deepEqual(cleared.settings.defaultModels, { codex: 'custom-codex' });
+
+  await request('PATCH', 'settings', { defaultEffort: 'invalid' }, 400);
+  await request('PATCH', 'settings', { defaultModels: { unknown: 'x' } }, 400);
+});

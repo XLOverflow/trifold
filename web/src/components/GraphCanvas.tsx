@@ -19,12 +19,14 @@ import type {
   Task,
 } from '../../../shared/types.ts';
 import {
+  CANVAS_PAD,
   computeFocusLineage,
   computeGraphLayout,
   getHarnessShortName,
   getStatusPresentation,
   isPointLive,
 } from '../lib/layout.ts';
+import { markdownPreview } from './MarkdownView.tsx';
 
 interface GraphCanvasProps {
   goalId: string;
@@ -73,6 +75,7 @@ export function GraphCanvas({
   } | null>(null);
   const [hoveredPointId, setHoveredPointId] = useState<string | null>(null);
   const fittedGoalRef = useRef<string | null>(null);
+  const autoFit = useRef(true);
 
   const layout = useMemo(
     () => computeGraphLayout(tasks, points, edges, crossReads),
@@ -112,18 +115,20 @@ export function GraphCanvas({
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
-    const pad = rect.width < 640 ? 8 : 24;
+    const pad = rect.width < 640 ? 8 : 16;
     const availW = Math.max(200, rect.width - pad * 2);
     const availH = Math.max(200, rect.height - pad * 2);
-    const scaleX = availW / Math.max(layout.width, 1);
+    // The world already includes a margin on each side of the lanes.
+    const scaleX = availW / (layout.width - 2 * CANVAS_PAD);
     const scaleY = availH / Math.max(layout.height, 1);
     const scale = Math.min(1, Math.max(0.35, Math.min(scaleX, scaleY)));
-    const x = (rect.width - layout.width * scale) / 2;
-    const y = Math.max(pad, Math.min(48, (rect.height - layout.height * scale) / 2));
+    const x = Math.round((rect.width - layout.width * scale) / 2);
+    const y = Math.round(Math.max(pad, Math.min(48, (rect.height - layout.height * scale) / 2)));
+    autoFit.current = true;
     setTransform({ x, y, scale });
   }, [layout.width, layout.height]);
 
-  // Fit cleanly once per Goal load and whenever viewport crosses desktop/mobile widths
+  // Keep fitted graphs visible beside the drawer without resetting manual pan/zoom.
   useEffect(() => {
     if (points.length === 0 && tasks.length === 0) return;
     if (fittedGoalRef.current === goalId) return;
@@ -135,13 +140,11 @@ export function GraphCanvas({
   useEffect(() => {
     const el = containerRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    let lastBucket = el.clientWidth < 640 ? 'narrow' : 'wide';
+    let width = el.clientWidth;
     const ro = new ResizeObserver(() => {
-      const nextBucket = el.clientWidth < 640 ? 'narrow' : 'wide';
-      if (nextBucket !== lastBucket) {
-        lastBucket = nextBucket;
-        fitView();
-      }
+      if (width === el.clientWidth) return;
+      width = el.clientWidth;
+      if (autoFit.current) fitView();
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -153,6 +156,7 @@ export function GraphCanvas({
     const lane = layout.lanes.find((l) => l.taskId === focusedTaskId);
     const el = containerRef.current;
     if (!lane || !el) return;
+    autoFit.current = false;
     const rect = el.getBoundingClientRect();
     setTransform((prev) => ({
       ...prev,
@@ -167,6 +171,7 @@ export function GraphCanvas({
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      autoFit.current = false;
       const rect = el.getBoundingClientRect();
       if (e.ctrlKey || e.metaKey) {
         const pointerX = e.clientX - rect.left;
@@ -196,6 +201,7 @@ export function GraphCanvas({
   const zoomBy = (factor: number) => {
     const el = containerRef.current;
     if (!el) return;
+    autoFit.current = false;
     const rect = el.getBoundingClientRect();
     const cx = rect.width / 2;
     const cy = rect.height / 2;
@@ -229,6 +235,7 @@ export function GraphCanvas({
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const start = panStartRef.current;
     if (!start || start.pointerId !== e.pointerId) return;
+    autoFit.current = false;
     const dx = e.clientX - start.clientX;
     const dy = e.clientY - start.clientY;
     setTransform((prev) => ({
@@ -434,7 +441,7 @@ export function GraphCanvas({
               markerHeight="5.5"
               orient="auto-start-reverse"
             >
-              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--color-border-strong)" />
+              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--color-edge)" />
             </marker>
             <marker
               id="tf-arrow-ink"
@@ -483,7 +490,7 @@ export function GraphCanvas({
               focusLineage.downstreamBlastIds.has(edge.toPointId);
             const dimmed = focusLineage !== null && !isHighlighted;
 
-            let stroke = 'var(--color-border-strong)';
+            let stroke = 'var(--color-edge)';
             let marker = 'url(#tf-arrow-default)';
             let strokeWidth = 1;
             let opacity = 0.9;
@@ -517,7 +524,7 @@ export function GraphCanvas({
                 strokeWidth={strokeWidth}
                 markerEnd={marker}
                 opacity={opacity}
-                style={{ transition: 'opacity 140ms ease, stroke 140ms ease' }}
+                style={{ transition: 'opacity 160ms ease, stroke 160ms ease, stroke-width 160ms ease' }}
               />
             );
           })}
@@ -574,10 +581,7 @@ export function GraphCanvas({
             previewText = point.staleReason;
             previewTone = 'stale';
           } else if (point.conclusion?.summary) {
-            previewText = point.conclusion.summary
-              .replace(/[#*`>_]+/g, '')
-              .replace(/\s+/g, ' ')
-              .trim();
+            previewText = markdownPreview(point.conclusion.summary);
             previewTone = 'default';
           } else {
             previewText = point.prompt;
@@ -705,23 +709,27 @@ export function GraphCanvas({
 
               {/* Card Title */}
               <div
-                className="tf-clamp-1"
+                className="tf-clamp-2"
                 style={{
                   fontWeight: 600,
                   color: 'var(--color-ink)',
                   fontSize: 'var(--text-body)',
-                  lineHeight: 1.35,
+                  lineHeight: 'var(--leading-body)',
+                  marginTop: 'auto',
+                  textWrap: 'balance',
                   width: '100%',
                 }}
               >
                 {point.title}
               </div>
 
-              {/* 1-Line Conclusion / Question / Prompt Preview */}
+              {/* Conclusion / Question / Prompt Preview */}
               <div
-                className="tf-clamp-1"
+                className="tf-clamp-2"
                 style={{
                   fontSize: 'var(--text-caption)',
+                  lineHeight: 'var(--leading-caption)',
+                  marginBottom: 'auto',
                   width: '100%',
                   color:
                     previewTone === 'warning' || previewTone === 'stale'

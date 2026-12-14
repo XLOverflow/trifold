@@ -7,7 +7,7 @@ import type { TestContext } from 'node:test';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
-import { detectHarnesses } from '../server/src/harnesses/detect.ts';
+import { detectHarnesses, parseAgyModelsOutput, pickDefaultModelForEffort } from '../server/src/harnesses/detect.ts';
 import {
   extractJsonFromText, parseAgyNativeTranscript, parseAgyStreamLine,
   parseCodexNativeRollout, parseCodexStreamLine,
@@ -264,4 +264,78 @@ test('native discovery and import expose a card and full events without acceptin
   assert.equal(view.card.conclusion?.source, 'native_import');
   assert.equal(view.card.conclusion?.summary, 'Native answer');
   assert.equal(bus.readSessionEvents(run.eventsPath).at(-1)?.text, 'Native answer');
+});
+
+test('effort selection defaults to high and honors user settings and overrides', async t => {
+  assert.deepEqual(
+    parseAgyModelsOutput('\r⠋ Fetching available models...\rmodel-alpha-high   Alpha (High)\nmodel-alpha-low    Alpha (Low)\n'),
+    ['model-alpha-high', 'model-alpha-low'],
+  );
+  assert.equal(
+    pickDefaultModelForEffort(['model-alpha-low', 'model-alpha-medium', 'model-alpha-high'], 'high'),
+    'model-alpha-high',
+  );
+  assert.equal(
+    pickDefaultModelForEffort(['model-alpha-low', 'model-alpha-medium'], 'xhigh'),
+    'model-alpha-low',
+  );
+
+  // Codex receives model_reasoning_effort="high" by default and updates when settings change
+  {
+    const { goalId, taskId, store, bin, runner, completed } = fixture(t, 'TRIFOLD_CODEX_BIN');
+    writeFileSync(bin, `#!/usr/bin/env node
+const args = process.argv.slice(2).join(' ');
+if (!args.includes('model_reasoning_effort="high"')) process.exit(11);
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'codex high ok'}}));
+`, { mode: 0o755 });
+    const p = store.createPoint({ goalId, taskId, title: 'C', prompt: 'Hi', harness: 'codex' }).point;
+    await runner.startPointRun({ pointId: p.id });
+    await completed;
+    assert.equal(store.getPoint(p.id)?.conclusion?.summary, 'codex high ok');
+  }
+
+  // AGY receives --effort high by default, uses configured default model/effort, and avoids redundant --effort for suffixed models
+  {
+    const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
+    const seenArgs: string[][] = [];
+    writeFileSync(bin, `#!/usr/bin/env node
+const send = v => console.log(JSON.stringify(v));
+send({event:'result',result:{status:'SUCCESS',response:JSON.stringify(process.argv.slice(2))}});
+`, { mode: 0o755 });
+    const runAndRead = async (pointId: string, opts?: { effort?: 'low' | 'medium' | 'high' | 'xhigh' }) => {
+      const done = new Promise<void>(resolve => {
+        const orig = bus.publish.bind(bus);
+        bus.publish = ev => {
+          orig(ev);
+          if (ev.type === 'run.completed' && ev.pointId === pointId) resolve();
+        };
+      });
+      await runner.startPointRun({ pointId, ...opts });
+      await done;
+      const args = JSON.parse(store.getPoint(pointId)!.conclusion!.summary) as string[];
+      seenArgs.push(args);
+      return args;
+    };
+
+    const pDefault = store.createPoint({ goalId, taskId, title: 'A1', prompt: 'Hi', harness: 'agy' }).point;
+    const argsDefault = await runAndRead(pDefault.id);
+    assert.ok(argsDefault.includes('--effort') && argsDefault[argsDefault.indexOf('--effort') + 1] === 'high');
+
+    store.updateSettings({ defaultEffort: 'xhigh', defaultModels: { agy: 'custom-agent' } });
+    const pConfigured = store.createPoint({ goalId, taskId, title: 'A2', prompt: 'Hi', harness: 'agy' }).point;
+    const argsConfigured = await runAndRead(pConfigured.id);
+    assert.equal(argsConfigured[argsConfigured.indexOf('--model') + 1], 'custom-agent');
+    assert.equal(argsConfigured[argsConfigured.indexOf('--effort') + 1], 'xhigh');
+
+    const pSuffixed = store.createPoint({
+      goalId, taskId, title: 'A3', prompt: 'Hi', harness: 'agy', model: 'model-beta-low',
+    }).point;
+    const argsSuffixed = await runAndRead(pSuffixed.id);
+    assert.equal(argsSuffixed[argsSuffixed.indexOf('--model') + 1], 'model-beta-low');
+    assert.ok(!argsSuffixed.includes('--effort'));
+
+    const argsOverride = await runAndRead(pSuffixed.id, { effort: 'medium' });
+    assert.equal(argsOverride[argsOverride.indexOf('--effort') + 1], 'medium');
+    assert.equal(seenArgs.length, 4);
+  }
 });

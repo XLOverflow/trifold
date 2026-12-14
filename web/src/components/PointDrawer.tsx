@@ -33,6 +33,7 @@ import type {
   Point,
   PointConclusion,
   PointContextPlan,
+  ReasoningEffort,
   Run,
   SessionEvent,
   SessionView,
@@ -45,7 +46,7 @@ import {
   formatRelativeTime,
   getErrorMessage,
 } from '../lib/api.ts';
-import { MarkdownView } from './MarkdownView.tsx';
+import { markdownPreview, MarkdownView } from './MarkdownView.tsx';
 import {
   computeStaleBlastRadius,
   getHarnessDisplayName,
@@ -63,6 +64,7 @@ interface PointDrawerProps {
   crossReads: CrossReadRecord[];
   liveRunIds: string[];
   harnesses: HarnessStatus[];
+  defaultEffort?: ReasoningEffort;
   initialTab: 'overview' | 'session';
   liveEventTick: number;
   jumpBackPoint: { id: string; title: string } | null;
@@ -118,6 +120,7 @@ export function PointDrawer({
   crossReads,
   liveRunIds,
   harnesses,
+  defaultEffort = 'high',
   initialTab,
   liveEventTick,
   jumpBackPoint,
@@ -678,7 +681,8 @@ export function PointDrawer({
               aria-label="选择模型"
             >
               <option value="">
-                默认{harnessInfo?.defaultModel ? ` (${harnessInfo.defaultModel})` : ''}
+                默认 ({defaultEffort}
+                {harnessInfo?.defaultModel ? ` · ${harnessInfo.defaultModel}` : ''})
               </option>
               {modelOptions.map((m) => (
                 <option key={m} value={m}>
@@ -1309,20 +1313,9 @@ export function PointDrawer({
               </div>
 
               {contextPlan.upstreams.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div className="tf-context-list">
                   {contextPlan.upstreams.map((up) => (
-                    <div
-                      key={up.pointId}
-                      style={{
-                        padding: '8px 10px',
-                        borderRadius: 'var(--radius-tight)',
-                        border: '1px solid var(--color-border)',
-                        background: 'var(--color-canvas)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 4,
-                      }}
-                    >
+                    <div key={up.pointId}>
                       <div
                         style={{
                           display: 'flex',
@@ -1368,9 +1361,7 @@ export function PointDrawer({
                               : '摘要 + 按需跨读'}
                         </span>
                       </div>
-                      <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
-                        {up.reason}
-                      </div>
+                      <div className="tf-context-reason">{up.reason}</div>
                     </div>
                   ))}
                 </div>
@@ -1655,10 +1646,8 @@ export function PointDrawer({
                   <span>跨 Session 互读：</span>
                 </span>
                 {outgoingCrossReads.map((cr) => {
-                  const targetTitle =
-                    cr.targetTitle ||
-                    pointsById.get(cr.targetPointId)?.title ||
-                    cr.targetPointId;
+                  const target = pointsById.get(cr.targetPointId);
+                  const targetTitle = cr.targetTitle || target?.title || cr.targetPointId;
                   const lvlTag =
                     cr.level === 'card'
                       ? 'L0'
@@ -1670,14 +1659,14 @@ export function PointDrawer({
                       key={`out-${cr.id}`}
                       type="button"
                       className="tf-badge tf-badge-xread"
-                      style={{ cursor: 'pointer' }}
+                      style={{ cursor: 'pointer', maxWidth: '100%' }}
                       onClick={() =>
                         onNavigatePoint(cr.targetPointId, 'session', true)
                       }
                       title={`点击跳转到 ${targetTitle} 的 Session`}
                     >
-                      <span>读</span>
-                      <span className="tf-clamp-1" style={{ maxWidth: 160 }}>
+                      <span>{target ? getHarnessShortName(target.harness) : '读'}</span>
+                      <span className="tf-clamp-1" style={{ maxWidth: 240 }}>
                         {targetTitle}
                       </span>
                       <span className="tf-mono">{lvlTag}</span>
@@ -2262,7 +2251,7 @@ function SessionEventRow({
               wordBreak: 'break-word',
             }}
           >
-            {event.text}
+            {event.kind === 'message' && !showFullText ? markdownPreview(event.text) : event.text}
           </div>
         )
       )}

@@ -4,6 +4,7 @@ import type {
   HarnessKind,
   HarnessStatus,
   Point,
+  ReasoningEffort,
   Task,
 } from '../../../shared/types.ts';
 import { getHarnessDisplayName } from '../lib/layout.ts';
@@ -13,6 +14,7 @@ interface CreatePointModalProps {
   tasks: Task[];
   points: Point[];
   harnesses: HarnessStatus[];
+  defaultEffort?: ReasoningEffort;
   defaultTaskId?: string | null;
   onClose: () => void;
   onCreate: (data: {
@@ -31,6 +33,7 @@ export function CreatePointModal({
   tasks,
   points,
   harnesses,
+  defaultEffort = 'high',
   defaultTaskId,
   onClose,
   onCreate,
@@ -197,10 +200,11 @@ export function CreatePointModal({
                   aria-label="模型"
                 >
                   <option value="">
-                    默认
+                    默认 ({defaultEffort}
                     {harnessInfo?.defaultModel
-                      ? ` (${harnessInfo.defaultModel})`
+                      ? ` · ${harnessInfo.defaultModel}`
                       : ''}
+                    )
                   </option>
                   {availableModels.map((m) => (
                     <option key={m} value={m}>

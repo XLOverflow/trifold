@@ -6,11 +6,19 @@ import {
   Moon,
   Pencil,
   Plus,
+  SlidersHorizontal,
   Sun,
   Trash2,
   X,
 } from 'lucide-react';
-import type { Goal, Point, Task } from '../../../shared/types.ts';
+import {
+  REASONING_EFFORTS,
+  type Goal,
+  type HarnessKind,
+  type Point,
+  type ReasoningEffort,
+  type Task,
+} from '../../../shared/types.ts';
 import type { HealthResponse, SseConnectionState } from '../lib/api.ts';
 
 interface SidebarProps {
@@ -20,6 +28,10 @@ interface SidebarProps {
   onToggleTheme: () => void;
   health: HealthResponse | null;
   healthError: string | null;
+  onUpdateSettings: (body: {
+    defaultEffort?: ReasoningEffort;
+    defaultModels?: Partial<Record<HarnessKind, string | null>>;
+  }) => Promise<void>;
   sseState: SseConnectionState;
   goals: Goal[];
   selectedGoalId: string | null;
@@ -88,6 +100,7 @@ export function Sidebar({
   onToggleTheme,
   health,
   healthError,
+  onUpdateSettings,
   sseState,
   goals,
   selectedGoalId,
@@ -123,6 +136,8 @@ export function Sidebar({
   const [taskTitle, setTaskTitle] = useState('');
   const [taskDesc, setTaskDesc] = useState('');
   const [creatingTask, setCreatingTask] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
 
   const sortedTasks = [...tasks].sort((a, b) => {
     if (a.position !== b.position) return a.position - b.position;
@@ -192,6 +207,21 @@ export function Sidebar({
 
   const codexHealth = health?.harnesses.find((h) => h.kind === 'codex');
   const agyHealth = health?.harnesses.find((h) => h.kind === 'agy');
+  const defaultEffort: ReasoningEffort = health?.settings?.defaultEffort ?? 'high';
+  const defaultModels = health?.settings?.defaultModels ?? {};
+
+  const handleSaveSettings = async (body: {
+    defaultEffort?: ReasoningEffort;
+    defaultModels?: Partial<Record<HarnessKind, string | null>>;
+  }) => {
+    if (savingSettings) return;
+    setSavingSettings(true);
+    try {
+      await onUpdateSettings(body);
+    } finally {
+      setSavingSettings(false);
+    }
+  };
 
   return (
     <>
@@ -270,6 +300,134 @@ export function Sidebar({
             <HarnessHealthPill label="Codex" status={codexHealth} />
             <HarnessHealthPill label="AGY" status={agyHealth} />
           </div>
+          <button
+            type="button"
+            onClick={() => setShowSettings((v) => !v)}
+            aria-expanded={showSettings}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              width: '100%',
+              padding: '4px 8px',
+              borderRadius: 'var(--radius-tight)',
+              border: '1px solid var(--color-border)',
+              background: showSettings
+                ? 'var(--color-surface-soft)'
+                : 'var(--color-canvas)',
+              color: 'var(--color-body)',
+              fontSize: 'var(--text-caption)',
+              cursor: 'pointer',
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <SlidersHorizontal size={12} style={{ color: 'var(--color-muted)' }} />
+              <span>默认思考强度</span>
+            </span>
+            <span
+              className="tf-mono"
+              style={{ fontWeight: 600, color: 'var(--color-ink)' }}
+            >
+              {defaultEffort}
+            </span>
+          </button>
+          {showSettings && (
+            <div
+              style={{
+                padding: '8px',
+                borderRadius: 'var(--radius-tight)',
+                border: '1px solid var(--color-border)',
+                background: 'var(--color-canvas)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(4, 1fr)',
+                  gap: 4,
+                }}
+                role="group"
+                aria-label="默认思考强度"
+              >
+                {REASONING_EFFORTS.map((level) => {
+                  const active = defaultEffort === level;
+                  return (
+                    <button
+                      key={level}
+                      type="button"
+                      disabled={savingSettings}
+                      onClick={() => void handleSaveSettings({ defaultEffort: level })}
+                      className="tf-mono"
+                      style={{
+                        height: 24,
+                        borderRadius: 4,
+                        border: active
+                          ? '1px solid var(--color-ink)'
+                          : '1px solid var(--color-border)',
+                        background: active
+                          ? 'var(--color-ink)'
+                          : 'transparent',
+                        color: active
+                          ? 'var(--color-surface)'
+                          : 'var(--color-body)',
+                        fontSize: 'var(--text-caption)',
+                        fontWeight: active ? 600 : 400,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {level}
+                    </button>
+                  );
+                })}
+              </div>
+              {([
+                ['codex', 'Codex 默认模型', codexHealth],
+                ['agy', 'AGY 默认模型', agyHealth],
+              ] as const).map(([kind, label, info]) => {
+                const models = info?.models ?? [];
+                const current = defaultModels[kind] ?? '';
+                if (!models.length && !current) return null;
+                return (
+                  <label
+                    key={kind}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 3,
+                      fontSize: 'var(--text-caption)',
+                      color: 'var(--color-muted)',
+                    }}
+                  >
+                    <span>{label}</span>
+                    <select
+                      className="tf-select tf-mono"
+                      style={{ height: 26, fontSize: 'var(--text-caption)' }}
+                      disabled={savingSettings}
+                      value={current}
+                      onChange={(e) =>
+                        void handleSaveSettings({
+                          defaultModels: { [kind]: e.target.value || null },
+                        })
+                      }
+                    >
+                      <option value="">自动（CLI 默认）</option>
+                      {models.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                      {current && !models.includes(current) && (
+                        <option value={current}>{current}</option>
+                      )}
+                    </select>
+                  </label>
+                );
+              })}
+            </div>
+          )}
           {healthError && (
             <div
               style={{

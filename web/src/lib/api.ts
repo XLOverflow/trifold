@@ -12,15 +12,18 @@ import type {
   PointConclusion,
   PointContextPlan,
   PointStatus,
+  ReasoningEffort,
   Run,
   SessionView,
   Task,
+  TrifoldSettings,
   TrifoldSseEvent,
 } from '../../../shared/types.ts';
 
 export interface HealthResponse {
   ok: boolean;
   harnesses: HarnessStatus[];
+  settings?: TrifoldSettings;
   dataDir: string;
 }
 
@@ -74,6 +77,19 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function fetchHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>('/api/health');
+}
+
+export function updateSettings(body: {
+  defaultEffort?: ReasoningEffort;
+  defaultModels?: Partial<Record<HarnessKind, string | null>>;
+}): Promise<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }> {
+  return requestJson<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }>(
+    '/api/settings',
+    {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    },
+  );
 }
 
 export function fetchGoals(): Promise<{ goals: Goal[] }> {
@@ -247,6 +263,7 @@ export function runPoint(
     mode?: 'auto' | 'fresh' | 'resume';
     harness?: HarnessKind;
     model?: string;
+    effort?: ReasoningEffort;
     inheritFromPointId?: string | null;
     extraInstruction?: string;
   },
