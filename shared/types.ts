@@ -74,6 +74,8 @@ export interface Point {
   lastRunId: string | null;
   nativeSessionId: string | null;
   nativeSessionPath: string | null;
+  /** Point version reflected in the native session, or null if unknown. */
+  sessionVersion: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -89,13 +91,20 @@ export interface Edge {
 
 export interface RunUsage {
   inputTokens?: number;
+  cachedInputTokens?: number;
+  cacheWriteTokens?: number;
   outputTokens?: number;
+  ttftMs?: number;
   durationMs?: number;
+  costUsd?: number;
 }
 
 export interface Run {
   id: string;
   pointId: string;
+  /** Version at run start; 0 denotes a legacy run without a snapshot. */
+  pointVersion: number;
+  upstreamVersions: Record<string, number>;
   goalId: string;
   harness: HarnessKind;
   model: string;
@@ -130,6 +139,8 @@ export interface SessionEvent {
   kind: SessionEventKind;
   title: string;
   text: string;
+  truncated?: boolean;
+  originalLength?: number;
   toolName?: string;
   targetPointId?: string;
   status?: 'running' | 'ok' | 'error';
@@ -171,6 +182,8 @@ export interface SessionView {
   totalEvents: number;
   from: number;
   limit: number;
+  maxChars?: number;
+  truncated?: boolean;
   events: SessionEvent[];
 }
 
@@ -259,6 +272,8 @@ export interface UpstreamContextItem {
   hasNativeSession: boolean;
   delivery: ContextDelivery;
   reason: string;
+  hasSyncDelta?: boolean;
+  syncDeltaReason?: string;
   summaryPreview: string;
 }
 
@@ -271,6 +286,8 @@ export interface PointContextPlan {
   inheritFromTitle: string | null;
   inheritNativeSessionId: string | null;
   kvCacheReuse: boolean;
+  kvCacheAttempted?: boolean;
+  hasSelfSyncDelta?: boolean;
   strategySummary: string;
   upstreams: UpstreamContextItem[];
   compiledPrompt: string;

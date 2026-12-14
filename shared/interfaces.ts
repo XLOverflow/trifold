@@ -66,8 +66,14 @@ export interface UpdatePointInput {
   bumpVersion?: boolean;
 }
 
+export type UpdatePointRuntimeInput = Pick<UpdatePointInput,
+  'status' | 'conclusion' | 'pendingQuestion' | 'staleReason' | 'bumpVersion'
+> & Partial<Pick<Point, 'activeRunId' | 'lastRunId' | 'nativeSessionId' | 'nativeSessionPath' | 'sessionVersion'>>;
+
 export interface CreateRunInput {
   pointId: string;
+  pointVersion?: number;
+  upstreamVersions?: Run['upstreamVersions'];
   goalId: string;
   harness: HarnessKind;
   model: string;
@@ -99,6 +105,8 @@ export interface EventBusLike {
     level: 'card' | 'index' | 'slice';
     from?: number;
     limit?: number;
+    maxChars?: number;
+    eventIndex?: number;
     query?: string;
   }): SessionView;
 }
@@ -132,6 +140,7 @@ export interface StoreLike {
   getPoint(id: string): Point | null;
   createPoint(input: CreatePointInput): { point: Point; edges: Edge[] };
   updatePoint(id: string, input: UpdatePointInput): Point | null;
+  updatePointRuntime?(id: string, input: UpdatePointRuntimeInput): Point | null;
   deletePoint(id: string): boolean;
 
   listEdges(goalId: string): Edge[];
@@ -160,6 +169,8 @@ export interface StoreLike {
   getGoalGraphSnapshot(goalId: string, liveRunIds: string[]): GoalGraphSnapshot | null;
 }
 
+export type InheritStrategy = 'auto' | 'append' | 'fork';
+
 export interface HarnessRunnerLike {
   detectHarnesses(settings?: TrifoldSettings): Promise<HarnessStatus[]>;
   getLiveRunIds(): string[];
@@ -170,6 +181,7 @@ export interface HarnessRunnerLike {
     model?: string;
     effort?: ReasoningEffort;
     inheritFromPointId?: string | null;
+    inheritStrategy?: InheritStrategy;
     extraInstruction?: string;
   }): Promise<{ run: Run; point: Point }>;
   stopPointRun(pointId: string): Promise<Point | null>;

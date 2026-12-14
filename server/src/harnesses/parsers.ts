@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import type { RunUsage, SessionEvent } from '../../../shared/types.ts';
 
 type Event = Omit<SessionEvent, 'index'>;
@@ -36,15 +36,173 @@ function event(timestamp: string, kind: Event['kind'], title: string, body: unkn
   return { timestamp, kind, title, text: text(body), ...(status && { status }) };
 }
 
-function usage(row: Row): RunUsage | undefined {
-  const values = object(row.usage);
-  const input = values.input_tokens ?? values.inputTokens ?? values.prompt_tokens;
-  const output = values.output_tokens ?? values.outputTokens ?? values.completion_tokens;
+function finiteNumber(...candidates: unknown[]): number | undefined {
+  for (const value of candidates) {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value;
+  }
+  return undefined;
+}
+
+function pickUsageObject(row: Row, fallback?: Row): Row {
+  for (const candidate of [row.usage, row.token_usage, row.tokenUsage, fallback?.usage, fallback?.token_usage, fallback?.tokenUsage]) {
+    const obj = object(candidate);
+    if (Object.keys(obj).length) return obj;
+  }
+  return {};
+}
+
+function usage(row: Row, fallback?: Row): RunUsage | undefined {
+  const values = pickUsageObject(row, fallback);
+  const inputDetails = object(values.input_tokens_details);
+  const promptDetails = object(values.prompt_tokens_details);
+  const usageCost = object(values.cost);
+  const rowCost = object(row.cost);
+  const fallbackCost = object(fallback?.cost);
+
+  const input = finiteNumber(
+    values.input_tokens,
+    values.inputTokens,
+    values.prompt_tokens,
+    values.promptTokens,
+    values.prompt_token_count,
+    values.promptTokenCount,
+  );
+  const cachedInput = finiteNumber(
+    values.cached_input_tokens,
+    values.cachedInputTokens,
+    values.cache_read_input_tokens,
+    values.cacheReadInputTokens,
+    values.cache_read_tokens,
+    values.cacheReadTokens,
+    values.cached_content_token_count,
+    values.cachedContentTokenCount,
+    values.cached_tokens,
+    values.cachedTokens,
+    inputDetails.cached_tokens,
+    promptDetails.cached_tokens,
+  );
+  const cacheWrite = finiteNumber(
+    values.cache_creation_input_tokens,
+    values.cacheCreationInputTokens,
+    values.cache_write_input_tokens,
+    values.cacheWriteInputTokens,
+    values.cache_write_tokens,
+    values.cacheWriteTokens,
+    values.cache_creation_tokens,
+    values.cacheCreationTokens,
+    inputDetails.cache_creation_tokens,
+    promptDetails.cache_creation_tokens,
+  );
+  const output = finiteNumber(
+    values.output_tokens,
+    values.outputTokens,
+    values.completion_tokens,
+    values.completionTokens,
+    values.candidates_token_count,
+    values.candidatesTokenCount,
+  );
+  const ttftMs = finiteNumber(
+    values.ttft_ms,
+    values.ttftMs,
+    values.time_to_first_token_ms,
+    values.timeToFirstTokenMs,
+    row.ttft_ms,
+    row.ttftMs,
+    fallback?.ttft_ms,
+    fallback?.ttftMs,
+  );
+  const durationMs = finiteNumber(
+    row.duration_ms,
+    row.durationMs,
+    values.duration_ms,
+    values.durationMs,
+    fallback?.duration_ms,
+    fallback?.durationMs,
+  );
+  const durationSeconds = finiteNumber(
+    row.duration_seconds,
+    row.durationSeconds,
+    values.duration_seconds,
+    values.durationSeconds,
+    fallback?.duration_seconds,
+    fallback?.durationSeconds,
+  );
+  const costUsd = finiteNumber(
+    values.cost_usd,
+    values.costUsd,
+    values.total_cost_usd,
+    values.totalCostUsd,
+    values.cost,
+    usageCost.usd,
+    usageCost.total_usd,
+    usageCost.totalUsd,
+    row.cost_usd,
+    row.costUsd,
+    row.total_cost_usd,
+    row.totalCostUsd,
+    row.cost,
+    rowCost.usd,
+    rowCost.total_usd,
+    rowCost.totalUsd,
+    fallback?.cost_usd,
+    fallback?.costUsd,
+    fallback?.total_cost_usd,
+    fallback?.totalCostUsd,
+    fallback?.cost,
+    fallbackCost.usd,
+    fallbackCost.total_usd,
+    fallbackCost.totalUsd,
+  );
+
   const result: RunUsage = {};
-  if (typeof input === 'number') result.inputTokens = input;
-  if (typeof output === 'number') result.outputTokens = output;
-  if (typeof row.duration_seconds === 'number') result.durationMs = Math.round(row.duration_seconds * 1000);
+  if (input !== undefined) result.inputTokens = input;
+  if (cachedInput !== undefined) result.cachedInputTokens = cachedInput;
+  if (cacheWrite !== undefined) result.cacheWriteTokens = cacheWrite;
+  if (output !== undefined) result.outputTokens = output;
+  if (ttftMs !== undefined) result.ttftMs = Math.round(ttftMs);
+  if (durationMs !== undefined) result.durationMs = Math.round(durationMs);
+  else if (durationSeconds !== undefined) result.durationMs = Math.round(durationSeconds * 1000);
+  if (costUsd !== undefined) result.costUsd = costUsd;
   return Object.keys(result).length ? result : undefined;
+}
+
+type CodexTokenCounts = Required<Pick<RunUsage, 'inputTokens' | 'cachedInputTokens' | 'cacheWriteTokens' | 'outputTokens'>>;
+
+export function readCodexCumulativeUsage(filePath: string): CodexTokenCounts | null {
+  let fd: number;
+  try {
+    fd = openSync(filePath, 'r');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  try {
+    // Most rollouts end with a token count. Expand the tail only if necessary.
+    const size = fstatSync(fd).size;
+    for (let length = 16384; ; length *= 2) {
+      const start = Math.max(0, size - length);
+      const buffer = Buffer.alloc(size - start);
+      const bytes = readSync(fd, buffer, 0, buffer.length, start);
+      const lines = buffer.toString('utf8', 0, bytes).split('\n');
+      for (let i = lines.length - 1; i >= (start ? 1 : 0); i--) {
+        if (!lines[i].includes('total_token_usage')) continue;
+        const row = decode(lines[i]);
+        const payload = object(row.payload);
+        if (row.type !== 'event_msg' || payload.type !== 'token_count') continue;
+        const counts = usage({ usage: object(payload.info).total_token_usage });
+        if (counts?.inputTokens === undefined) continue;
+        return {
+          inputTokens: counts.inputTokens,
+          cachedInputTokens: counts.cachedInputTokens ?? 0,
+          cacheWriteTokens: counts.cacheWriteTokens ?? 0,
+          outputTokens: counts.outputTokens ?? 0,
+        };
+      }
+      if (!start) return null;
+    }
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function parseCodexStreamLine(line: string, now = new Date().toISOString()): Frame {
@@ -126,23 +284,23 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
         const body = done ? (toolInfo.output ?? toolInfo.result ?? toolInfo.parameters) : (toolInfo.parameters ?? data.tool_call);
         const e = event(now, kind, name || 'tool', body, done ? 'ok' : 'running');
         if (name) e.toolName = name;
-        return { sessionId, usage: usage(data), events: [e] };
+        return { sessionId, usage: usage(data, row), events: [e] };
       }
       const kind = stepKinds.get(type) ?? 'system';
       const body = data.text_delta || data.text || data.tool_call || data.tool_result;
       const e = event(now, kind, name || type, body, kind === 'error' ? 'error' : done ? 'ok' : 'running');
       if (name) e.toolName = name;
-      return { sessionId, step: { index: data.step_index, done }, usage: usage(data),
+      return { sessionId, step: { index: data.step_index, done }, usage: usage(data, row),
         events: body || kind === 'tool_call' || kind === 'tool_result' ? [e] : [] };
     }
     case 'error':
     case 'result': {
       if (row.event === 'error' || data.status === 'ERROR') {
         const failure = text(object(data.error).message ?? data.error ?? data.response ?? row.message ?? row.error) || 'Antigravity error';
-        return { sessionId, usage: usage(data), failure, events: [event(now, 'error', 'Antigravity error', failure, 'error')] };
+        return { sessionId, usage: usage(data, row), failure, events: [event(now, 'error', 'Antigravity error', failure, 'error')] };
       }
       const finalMessage = string(data.response);
-      return { sessionId, finalMessage, usage: usage(data),
+      return { sessionId, finalMessage, usage: usage(data, row),
         events: finalMessage ? [event(now, 'message', 'Antigravity', finalMessage, 'ok')] : [] };
     }
   }

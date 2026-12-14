@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type {
   CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, StoreLike,
-  UpdateGoalInput, UpdatePointInput, UpdateRunInput, UpdateSettingsInput,
+  UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
   REASONING_EFFORTS,
@@ -15,13 +15,9 @@ import {
 } from '../../../shared/types.ts';
 import { EdgeConflictError, wouldCreateCycle } from './graph.ts';
 
-type RuntimePatch = Pick<UpdatePointInput,
-  'status' | 'conclusion' | 'pendingQuestion' | 'staleReason' | 'bumpVersion'
-> & Partial<Pick<Point, 'activeRunId' | 'lastRunId' | 'nativeSessionId' | 'nativeSessionPath'>>;
-
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
-const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage']);
+const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage', 'upstreamVersions']);
 const effortSet = new Set<string>(REASONING_EFFORTS);
 
 function parseEffort(value: unknown): ReasoningEffort | null {
@@ -133,8 +129,19 @@ export class TrifoldStore implements StoreLike {
       ) STRICT;
     `);
 
-    if (!this.columns('points').has('locked_by_human')) {
+    const pointColumns = this.columns('points');
+    if (!pointColumns.has('locked_by_human')) {
       this.db.exec('ALTER TABLE points ADD COLUMN locked_by_human INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!pointColumns.has('sessionVersion')) {
+      this.db.exec('ALTER TABLE points ADD COLUMN sessionVersion INTEGER');
+    }
+    const runColumns = this.columns('runs');
+    if (!runColumns.has('pointVersion')) {
+      this.db.exec('ALTER TABLE runs ADD COLUMN pointVersion INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!runColumns.has('upstreamVersions')) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN upstreamVersions TEXT NOT NULL DEFAULT '{}'");
     }
     this.foldBrief('goals', 'constraints', 'description', '核心原则');
     this.foldBrief('points', 'pins', 'prompt', '要求');
@@ -250,6 +257,11 @@ export class TrifoldStore implements StoreLike {
         fields.push('locked_by_human = ?');
         values.push(Number(value));
         continue;
+      }
+      // A replacement session cannot inherit the previous session's synchronization marker.
+      if (table === 'points' && name === 'nativeSessionId' && !('sessionVersion' in input && input.sessionVersion !== undefined)) {
+        fields.push('sessionVersion = CASE WHEN nativeSessionId IS ? THEN sessionVersion END');
+        values.push(value as SQLInputValue);
       }
       fields.push(name + ' = ?');
       values.push(value !== null && jsonColumns.has(name) ? JSON.stringify(value) : value as SQLInputValue);
@@ -402,9 +414,9 @@ export class TrifoldStore implements StoreLike {
     ], input.bumpVersion);
   }
 
-  updatePointRuntime(key: string, patch: RuntimePatch): Point | null {
+  updatePointRuntime(key: string, patch: UpdatePointRuntimeInput): Point | null {
     return this.update<Point>('points', key, patch, [
-      'activeRunId', 'lastRunId', 'nativeSessionId', 'nativeSessionPath',
+      'activeRunId', 'lastRunId', 'nativeSessionId', 'nativeSessionPath', 'sessionVersion',
       'status', 'conclusion', 'pendingQuestion', 'staleReason',
     ], patch.bumpVersion);
   }
@@ -449,12 +461,20 @@ export class TrifoldStore implements StoreLike {
   }
 
   createRun(input: CreateRunInput): Run {
+    // Prefer versions used to compile the prompt; otherwise snapshot atomically with the insert.
     return this.one<Run>(`
       INSERT INTO runs (id, pointId, goalId, harness, model, mode, eventsPath, compiledPrompt,
-                        nativeSessionId, nativeSessionPath, startedAt)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('r'), input.pointId, input.goalId,
+                        nativeSessionId, nativeSessionPath, startedAt, pointVersion, upstreamVersions)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        coalesce(?, (SELECT version FROM points WHERE id = ?)),
+        coalesce(?, (SELECT json_group_object(p.id, p.version)
+          FROM edges e JOIN points p ON p.id = e.from_point_id
+          WHERE e.goal_id = ? AND e.to_point_id = ?))
+      ) RETURNING *`, id('r'), input.pointId, input.goalId,
       input.harness, input.model, input.mode, input.eventsPath, input.compiledPrompt,
-      input.nativeSessionId ?? null, input.nativeSessionPath ?? null, now())!;
+      input.nativeSessionId ?? null, input.nativeSessionPath ?? null, now(),
+      input.pointVersion ?? null, input.pointId,
+      JSON.stringify(input.upstreamVersions) ?? null, input.goalId, input.pointId)!;
   }
 
   updateRun(key: string, input: UpdateRunInput): Run | null {

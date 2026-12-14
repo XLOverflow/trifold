@@ -3,24 +3,22 @@ import type { ChildProcess } from 'node:child_process';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { EventBusLike, HarnessRunnerLike, StoreLike, UpdatePointInput } from '../../../shared/interfaces.ts';
+import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import type { HarnessKind, Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
-import { getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale } from '../core/graph.ts';
+import {
+  getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
+} from '../core/graph.ts';
 import { detectHarnesses, resolveAgyBin, resolveCodexBin } from './detect.ts';
 import { findAgySessionFile, findCodexSessionFile, listNativeSessions } from './native-sessions.ts';
 import {
   extractJsonFromText, parseAgyNativeTranscript, parseAgyStreamLine, parseCodexNativeRollout, parseCodexStreamLine,
+  readCodexCumulativeUsage,
 } from './parsers.ts';
 
 type Event = Omit<SessionEvent, 'index'>;
-type RuntimePatch = Pick<UpdatePointInput, 'status' | 'conclusion' | 'pendingQuestion' | 'staleReason' | 'bumpVersion'>
-  & Partial<Pick<Point, 'activeRunId' | 'lastRunId' | 'nativeSessionId' | 'nativeSessionPath'>>;
 type RunnerOptions = {
-  store: StoreLike & {
-    updatePointRuntime?(id: string, patch: RuntimePatch): Point | null;
-    transaction?<T>(work: () => T): T;
-  };
+  store: TransactionalStore;
   eventBus: EventBusLike;
   apiUrl: string;
   cliPath: string;
@@ -53,19 +51,20 @@ function command(args: Invocation, plain: boolean) {
       ...(planning ? ['plan', '--sandbox', '--disable-slash-commands'] : ['auto', '--dangerously-skip-permissions']),
       ...(resumeId ? ['--conversation', resumeId] : []), '-p=' + prompt];
   }
+  const modelArgs = useModel ? ['-m', model] : [];
   const approval = [
     '-c', 'approval_policy="never"',
     '-c', `sandbox_mode="${planning ? 'read-only' : 'workspace-write'}"`,
     '-c', 'sandbox_workspace_write.network_access=true',
     '-c', `model_reasoning_effort="${effort}"`,
   ];
-  if (forkId) return ['exec', 'fork', ...(useModel ? ['-m', model] : []), ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), forkId, '-'];
-  if (resumeId) return ['exec', 'resume', ...approval, ...(plain ? [] : ['--json']), resumeId, '-'];
-  return ['exec', ...(useModel ? ['-m', model] : []), ...approval, '--sandbox', planning ? 'read-only' : 'workspace-write',
+  if (forkId) return ['exec', 'fork', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), forkId, '-'];
+  if (resumeId) return ['exec', 'resume', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), resumeId, '-'];
+  return ['exec', ...modelArgs, ...approval, '--sandbox', planning ? 'read-only' : 'workspace-write',
     '--skip-git-repo-check', '--json', '-C', cwd, '-'];
 }
 
-function stream(args: Invocation) {
+function stream(args: Invocation, markFirstEvent: () => void) {
   const pending = new Map<number, Event>();
   const result: Result = { message: '' };
   let sessionId: string | undefined;
@@ -88,6 +87,8 @@ function stream(args: Invocation) {
 
   function line(value: string) {
     const frame = args.harness === 'codex' ? parseCodexStreamLine(value) : parseAgyStreamLine(value);
+    // Measure AGY deltas on arrival, before buffering them until the step is done.
+    if (frame.events.some(event => event.kind !== 'system')) markFirstEvent();
     if (frame.sessionId && sessionId !== frame.sessionId) {
       sessionId = frame.sessionId;
       args.onSession?.(sessionId);
@@ -128,8 +129,9 @@ function terminate(child: ChildProcess, signal: NodeJS.Signals) {
   } else child.kill(signal);
 }
 
-async function execute(args: Invocation, plain = false): Promise<Result> {
+async function execute(args: Invocation, retryStart?: number): Promise<Result> {
   const { harness, cwd, prompt, planning } = args;
+  const plain = retryStart !== undefined;
   const bin = harness === 'codex' ? resolveCodexBin() : resolveAgyBin();
   if (!bin) throw new Error(`${harness} executable not found`);
   const env: NodeJS.ProcessEnv = { ...process.env, ...args.env,
@@ -137,11 +139,14 @@ async function execute(args: Invocation, plain = false): Promise<Result> {
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
   }
+  const start = retryStart ?? performance.now();
   const child = spawn(bin, command(args, plain), { cwd, env, detached: processGroups });
   const timeout = planning ? setTimeout(() => terminate(child, 'SIGKILL'), 180_000) : undefined;
   child.once('close', () => clearTimeout(timeout));
   let stderr = '', output = '', failure = '';
-  const parser = stream(args);
+  let ttftMs: number | undefined;
+  const markFirstEvent = () => { ttftMs ??= Math.round(performance.now() - start); };
+  const parser = stream(args, markFirstEvent);
   const closed = new Promise<number | null>(resolve => child.once('close', resolve));
   child.on('error', error => { failure = error.message; });
   child.stdin.on('error', (error: NodeJS.ErrnoException) => { if (error.code !== 'EPIPE') failure = error.message; });
@@ -150,8 +155,10 @@ async function execute(args: Invocation, plain = false): Promise<Result> {
   lines.on('line', line => {
     if (failure) return;
     try {
-      if (plain) output += line + '\n';
-      else parser.line(line);
+      if (plain) {
+        if (line.trim()) markFirstEvent();
+        output += line + '\n';
+      } else parser.line(line);
     } catch (error) {
       failure = String(error);
       terminate(child, 'SIGKILL');
@@ -170,7 +177,7 @@ async function execute(args: Invocation, plain = false): Promise<Result> {
   // Never replay a turn after a model/transport failure: only retry an argument parser rejection.
   if (code && harness === 'codex' && args.resumeId && !plain && !failure && !seen &&
       /(?:unexpected|unknown|unrecognized|unsupported)[^\n]*--json\b|--json\b[^\n]*not supported/i.test(stderr)) {
-    return execute(args, true);
+    return execute(args, start);
   }
   if (plain && output.trim()) {
     result.message = output.trim();
@@ -178,6 +185,8 @@ async function execute(args: Invocation, plain = false): Promise<Result> {
   }
   if (failure || code !== 0) result.error = failure || result.error || stderr.trim() || lastError || `${harness} exited (${code ?? child.signalCode})`;
   if (!result.message && lastError) result.error ||= lastError;
+  result.usage = { ...result.usage, durationMs: Math.round(performance.now() - start) };
+  if (ttftMs !== undefined) result.usage.ttftMs = ttftMs;
   return result;
 }
 
@@ -197,9 +206,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     return Array.from(this.activeProcesses.values(), active => active.runId);
   }
 
-  private runtime(pointId: string, patch: RuntimePatch): Point {
+  private runtime(pointId: string, patch: UpdatePointRuntimeInput): Point {
     const { store } = this.options;
-    const point = store.updatePointRuntime ? store.updatePointRuntime(pointId, patch) : store.updatePoint(pointId, patch);
+    const point = store.updatePointRuntime(pointId, patch);
     if (!point) throw new Error('Point no longer exists: ' + pointId);
     return point;
   }
@@ -216,7 +225,7 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   async startPointRun(args: Args<'startPointRun'>) {
     const { store, eventBus, apiUrl, cliPath } = this.options;
-    const { pointId, mode = 'auto', inheritFromPointId, extraInstruction } = args;
+    const { pointId, mode = 'auto', inheritFromPointId, inheritStrategy, extraInstruction } = args;
     const point = store.getPoint(pointId);
     if (!point) throw new Error('Point not found');
     if (this.activeProcesses.has(pointId) || point.status === 'running') throw new Error('Point is already running');
@@ -234,7 +243,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
     const plan = planPointContext({
       goal, task, point: { ...point, harness, model }, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
-      previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, extraInstruction,
+      previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
     });
     const compiledPrompt = plan.compiledPrompt;
     const validSessionId = plan.inheritNativeSessionId && /^[\w][\w-]*$/.test(plan.inheritNativeSessionId)
@@ -242,10 +251,16 @@ export class HarnessRunner implements HarnessRunnerLike {
       : null;
     const forkId = plan.sessionStrategy === 'fork_upstream' ? validSessionId : null;
     const resumeId = (plan.sessionStrategy === 'resume_self' || plan.sessionStrategy === 'append_upstream') ? validSessionId : null;
-    const persistedMode: 'fresh' | 'resume' = (forkId || resumeId) ? 'resume' : 'fresh';
+    const inheritedId = forkId ?? resumeId;
+    // Resume writes to the same rollout, so snapshot its totals before spawning.
+    const baselinePath = harness === 'codex' && inheritedId ? nativeFile('codex', inheritedId) : null;
+    const baseline = baselinePath ? readCodexCumulativeUsage(baselinePath) : null;
+    const persistedMode: 'fresh' | 'resume' = inheritedId ? 'resume' : 'fresh';
     const initialNativeId = plan.sessionStrategy === 'resume_self' ? resumeId : null;
     let run = store.createRun({
       goalId, pointId, mode: persistedMode, harness, model, compiledPrompt, eventsPath: this.eventsPath(),
+      pointVersion: point.version,
+      upstreamVersions: Object.fromEntries(plan.upstreams.map(u => [u.pointId, u.version])),
       nativeSessionId: initialNativeId, nativeSessionPath: initialNativeId ? point.nativeSessionPath : null,
     });
     if (forkId || plan.sessionStrategy === 'append_upstream') {
@@ -280,15 +295,30 @@ export class HarnessRunner implements HarnessRunnerLike {
         run = store.updateRun(run.id, { pid: child.pid ?? null })!;
       },
       onSession: nativeSessionId => {
-        if (!store.getRun(run.id)) return;
-        store.updateRun(run.id, { nativeSessionId });
-        this.runtime(pointId, { nativeSessionId });
+        store.transaction(() => {
+          const bound = store.updateRun(run.id, { nativeSessionId });
+          if (!bound) return;
+          run = bound;
+          const current = store.getPoint(pointId);
+          if (current?.activeRunId !== run.id) return;
+          const committed = current.status !== 'running' && current.conclusion?.source === 'agent_commit';
+          this.runtime(pointId, { nativeSessionId, sessionVersion: committed ? current.version : run.pointVersion });
+        });
       },
       onEvent: event => this.append(run, event),
     });
 
-    const finished = execution.catch(error => ({ message: '', error: String(error) }))
-      .then(result => this.finish(run, point, result, active?.stopping ?? false))
+    const finished = execution.catch((error): Result => ({ message: '', error: String(error) }))
+      .then(result => {
+        const usage = result.usage;
+        if (baseline && usage?.inputTokens !== undefined && usage.inputTokens >= baseline.inputTokens) {
+          for (const key of ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const) {
+            const value = usage[key];
+            if (value !== undefined) usage[key] = Math.max(0, value - baseline[key]);
+          }
+        }
+        this.finish(run, point, result, active?.stopping ?? false);
+      })
       .catch(error => console.error('Failed to finalize run', run.id, error));
     if (active) active.finished = finished;
     eventBus.publish({ type: 'run.started', ...ids, payload: run });
@@ -303,33 +333,36 @@ export class HarnessRunner implements HarnessRunnerLike {
     this.activeProcesses.delete(pointId);
     let updated: Run | null = null;
     try {
-      const point = store.getPoint(pointId);
-      const current = store.getRun(runId);
-      if (!point || !current) return;
       const endedAt = now();
-      const { nativeSessionId } = current;
-      const nativeSessionPath = nativeSessionId ? nativeFile(run.harness, nativeSessionId) ?? current.nativeSessionPath : null;
       const summary = result.message.trim();
-      const error = stopped ? null : result.error || (point.status === 'running' && !summary ? 'No final assistant message' : null);
-      updated = store.updateRun(runId, {
-        status: stopped ? 'stopped' : error ? 'failed' : 'done', endedAt, error, usage: result.usage, nativeSessionPath,
-      });
-      const runtime: RuntimePatch = { activeRunId: null, lastRunId: runId, nativeSessionId, nativeSessionPath };
-      // The agent or a human can finalize the point before the subprocess closes.
-      if (point.status === 'running') {
-        if (stopped) {
-          runtime.status = initial.status === 'stale' ? 'stale' : 'pending';
-          runtime.staleReason = initial.staleReason;
-        } else if (error) runtime.status = 'failed';
-        else {
-          runtime.status = 'done';
-          runtime.bumpVersion = true;
-          runtime.conclusion = { summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'stream_extract' };
+      const path = run.nativeSessionId ? nativeFile(run.harness, run.nativeSessionId) : null;
+      updated = store.transaction(() => {
+        const point = store.getPoint(pointId);
+        const current = store.getRun(runId);
+        if (!point || !current) return null;
+        const { nativeSessionId } = current;
+        const nativeSessionPath = nativeSessionId === run.nativeSessionId ? path ?? current.nativeSessionPath : current.nativeSessionPath;
+        const error = stopped ? null : result.error || (point.status === 'running' && !summary ? 'No final assistant message' : null);
+        const finished = store.updateRun(runId, {
+          status: stopped ? 'stopped' : error ? 'failed' : 'done', endedAt, error, usage: result.usage, nativeSessionPath,
+        });
+        if (point.activeRunId !== runId) return finished;
+        const runtime: UpdatePointRuntimeInput = { activeRunId: null, lastRunId: runId, nativeSessionId, nativeSessionPath };
+        // An explicit commit or human decision before close already owns the conclusion.
+        if (point.status === 'running') {
+          if (stopped) {
+            runtime.status = initial.status === 'stale' ? 'stale' : 'pending';
+            runtime.staleReason = initial.staleReason;
+          } else if (error) runtime.status = 'failed';
+          else Object.assign(runtime, runConclusionPatch(store, point, current, {
+            summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'stream_extract',
+          }));
         }
-      }
-      const final = this.runtime(pointId, runtime);
-      if (runtime.bumpVersion) propagateStale(store, pointId, `Updated: ${final.title} (v${final.version})`);
-      if (error) this.append(run, { timestamp: endedAt, kind: 'error', title: 'Run failed', text: error, status: 'error' });
+        const final = this.runtime(pointId, runtime);
+        if (runtime.bumpVersion) propagateStale(store, pointId, `Updated: ${final.title} (v${final.version})`);
+        return finished;
+      });
+      if (updated?.error) this.append(run, { timestamp: endedAt, kind: 'error', title: 'Run failed', text: updated.error, status: 'error' });
     } finally {
       eventBus.publish({ type: 'run.completed', ...ids, payload: updated });
       eventBus.publish({ type: 'graph.changed', ...ids });
@@ -409,12 +442,12 @@ export class HarnessRunner implements HarnessRunnerLike {
         eventsPath, compiledPrompt: prompt, ...native });
       const endedAt = now();
       const imported = this.runtime(point.id, {
-        ...native, lastRunId: run.id, status: 'done', bumpVersion: true,
+        ...native, lastRunId: run.id, status: 'done', bumpVersion: true, sessionVersion: point.version + 1,
         conclusion: { summary: summary.slice(0, 2000), artifacts: [], highlights: [], updatedAt: endedAt, source: 'native_import' },
       });
       return { point: imported, run: store.updateRun(run.id, { status: 'done', endedAt })! };
     };
-    const result = store.transaction ? store.transaction(save) : save();
+    const result = store.transaction(save);
     eventBus.publish({ type: 'graph.changed', goalId, pointId: result.point.id });
     return result;
   }

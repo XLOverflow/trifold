@@ -1,5 +1,5 @@
-import type { StoreLike } from '../../../shared/interfaces.ts';
-import type { Edge, GraphPatchOp, HarnessKind, Point } from '../../../shared/types.ts';
+import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
+import type { Edge, GraphPatchOp, HarnessKind, Point, PointConclusion, Run } from '../../../shared/types.ts';
 
 export class EdgeConflictError extends Error {}
 
@@ -36,6 +36,7 @@ export function getDownstreamPointIds(edges: Edge[], startPointId: string): stri
 
 export interface TransactionalStore extends StoreLike {
   transaction<T>(work: () => T): T;
+  updatePointRuntime(id: string, input: UpdatePointRuntimeInput): Point | null;
 }
 
 function atomic<T>(store: StoreLike & Partial<TransactionalStore>, work: () => T): T {
@@ -48,26 +49,64 @@ function requirePoint(store: StoreLike, id: string): Point {
   return point;
 }
 
-function markStale(store: StoreLike, points: Point[], reason: string): string[] {
-  const changed: string[] = [];
-  for (const point of points) {
-    if (point.status !== 'done' && point.status !== 'needs_human') continue;
+function markStale(store: StoreLike, points: Point[], edges: Edge[], reason: string): string[] {
+  // Check readiness before any writes so gate invalidation does not depend on traversal order.
+  const changed = points.filter(point => {
+    if (point.status !== 'needs_human') return point.status === 'done';
+    if (point.version === 1 && !point.conclusion && !point.lastRunId && !point.activeRunId) return false;
+    return !edges.some(e => e.toPointId === point.id && store.getPoint(e.fromPointId)?.status !== 'done');
+  });
+  for (const point of changed) {
     store.updatePoint(point.id, { status: 'stale', staleReason: reason });
-    changed.push(point.id);
   }
-  return changed;
+  return changed.map(point => point.id);
 }
 
 export function propagateStale(store: StoreLike, sourcePointId: string, reason: string): string[] {
   return atomic(store, () => {
     const source = requirePoint(store, sourcePointId);
-    const ids = getDownstreamPointIds(store.listEdges(source.goalId), sourcePointId);
-    return markStale(store, ids.map(id => requirePoint(store, id)), reason);
+    const edges = store.listEdges(source.goalId);
+    const ids = getDownstreamPointIds(edges, sourcePointId);
+    return markStale(store, ids.map(id => requirePoint(store, id)), edges, reason);
   });
 }
 
 export function propagateGoalStale(store: StoreLike, goalId: string, reason: string): string[] {
-  return atomic(store, () => markStale(store, store.listPoints(goalId), reason));
+  return atomic(store, () => markStale(store, store.listPoints(goalId), store.listEdges(goalId), reason));
+}
+
+function runDriftReason(store: StoreLike, point: Point, run: Run | null): string | null {
+  if (run && point.version !== run.pointVersion) {
+    return `运行期间本节点指令或结论已变更 (v${run.pointVersion} → v${point.version})`;
+  }
+  const upstreamIds = new Set(store.listEdges(point.goalId)
+    .filter(e => e.toPointId === point.id).map(e => e.fromPointId));
+  for (const id of upstreamIds) {
+    const upstream = requirePoint(store, id);
+    if (upstream.status !== 'done') return `上游节点「${upstream.title}」未完成 (${upstream.status})`;
+    if (!run) continue;
+    const version = run.upstreamVersions[id];
+    if (version === undefined) return `运行期间新增上游节点「${upstream.title}」`;
+    if (version !== upstream.version) {
+      return `上游节点「${upstream.title}」版本已变更 (v${version} → v${upstream.version})`;
+    }
+  }
+  for (const id of Object.keys(run?.upstreamVersions ?? {})) {
+    if (!upstreamIds.has(id)) return `运行期间移除了上游依赖 ${id}`;
+  }
+  return null;
+}
+
+// Both completion paths read the point and run and apply this patch in the same write transaction.
+export function runConclusionPatch(
+  store: TransactionalStore, point: Point, run: Run | null, conclusion: PointConclusion,
+): UpdatePointRuntimeInput {
+  const staleReason = runDriftReason(store, point, run);
+  return {
+    status: staleReason ? 'stale' : 'done', staleReason, pendingQuestion: null,
+    conclusion, bumpVersion: true,
+    sessionVersion: run?.nativeSessionId && run.id === point.activeRunId ? point.version + 1 : undefined,
+  };
 }
 
 export function getReadyPoints(points: Point[], edges: Edge[], includeStale = false): Point[] {

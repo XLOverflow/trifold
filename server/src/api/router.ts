@@ -3,7 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { URL } from 'node:url';
 import type {
-  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
+  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import { REASONING_EFFORTS, type Edge, type HarnessKind, type ReasoningEffort } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
@@ -12,6 +12,7 @@ import {
   forkPoint,
   propagateGoalStale,
   propagateStale,
+  runConclusionPatch,
   EdgeConflictError,
   isGraphPatchOp,
   type TransactionalStore,
@@ -53,6 +54,10 @@ function sendJson(res: http.ServerResponse, status: number, data: unknown): void
 
 function sendError(res: http.ServerResponse, status: number, error: string): void {
   sendJson(res, status, { error });
+}
+
+function validInheritStrategy(value: unknown): value is InheritStrategy | undefined {
+  return value === undefined || value === 'auto' || value === 'append' || value === 'fork';
 }
 
 async function readJsonBody<T = Record<string, unknown>>(req: http.IncomingMessage): Promise<T> {
@@ -544,6 +549,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const harness: HarnessKind =
             harnessParam === 'codex' || harnessParam === 'agy' ? harnessParam : existing.harness;
           const inheritFromPointId = url.searchParams.get('inheritFromPointId');
+          const inheritStrategy = url.searchParams.get('inheritStrategy') ?? undefined;
+          if (!validInheritStrategy(inheritStrategy)) {
+            return sendError(res, 400, 'inheritStrategy must be one of: auto, append, fork');
+          }
           const plan = planPointContext({
             goal,
             task,
@@ -556,6 +565,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             harness,
             mode,
             inheritFromPointId,
+            inheritStrategy,
           });
           sendJson(res, 200, plan);
           return;
@@ -568,8 +578,12 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             model?: string;
             effort?: ReasoningEffort;
             inheritFromPointId?: string | null;
+            inheritStrategy?: unknown;
             extraInstruction?: string;
           }>(req);
+          if (!validInheritStrategy(body.inheritStrategy)) {
+            return sendError(res, 400, 'inheritStrategy must be one of: auto, append, fork');
+          }
           if (
             body.effort !== undefined &&
             !(REASONING_EFFORTS as readonly string[]).includes(body.effort)
@@ -583,6 +597,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             model: body.model,
             effort: body.effort,
             inheritFromPointId: body.inheritFromPointId,
+            inheritStrategy: body.inheritStrategy,
             extraInstruction: body.extraInstruction,
           });
           sendJson(res, 200, started);
@@ -597,7 +612,16 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
 
         if (sub === 'session' && method === 'GET') {
-          const level = (url.searchParams.get('level') || 'index') as 'card' | 'index' | 'slice';
+          const maxChars = url.searchParams.has('maxChars') ? Number(url.searchParams.get('maxChars')) : undefined;
+          const index = url.searchParams.get('eventIndex');
+          const eventIndex = index === null ? undefined : Number(index);
+          if (maxChars !== undefined && (!Number.isSafeInteger(maxChars) || maxChars < 1)) {
+            return sendError(res, 400, 'maxChars must be a positive integer');
+          }
+          if (eventIndex !== undefined && (!index?.trim() || !Number.isSafeInteger(eventIndex) || eventIndex < 0)) {
+            return sendError(res, 400, 'eventIndex must be a non-negative integer');
+          }
+          const level = (eventIndex !== undefined ? 'slice' : url.searchParams.get('level') || 'index') as 'card' | 'index' | 'slice';
           const from = Math.max(0, Number(url.searchParams.get('from') || '0'));
           const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || '60')));
           const query = url.searchParams.get('query') || undefined;
@@ -646,7 +670,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }
 
           const crossReads = store.listCrossReadsForPoint(pointId);
-          const view = eventBus.buildSessionView({
+          const viewOptions = {
             point: existing,
             run,
             crossReads,
@@ -654,8 +678,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             from,
             limit,
             query,
-          });
-          sendJson(res, 200, view);
+            maxChars,
+            eventIndex,
+            includeRaw: url.searchParams.get('includeRaw') === 'true',
+          };
+          sendJson(res, 200, eventBus.buildSessionView(viewOptions));
           return;
         }
 
@@ -665,41 +692,43 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             artifacts?: string[];
             highlights?: string[];
           }>(req);
-          if (!body.summary?.trim()) return sendError(res, 400, 'summary is required');
+          const summary = body.summary?.trim();
+          if (!summary) return sendError(res, 400, 'summary is required');
           const now = new Date().toISOString();
-          const updated = store.updatePoint(pointId, {
-            status: 'done',
-            staleReason: null,
-            pendingQuestion: null,
-            conclusion: {
-              summary: body.summary.trim(),
+          const committed = store.transaction(() => {
+            const point = store.getPoint(pointId);
+            if (!point || point.activeRunId !== existing.activeRunId) return null;
+            // A delayed commit must not bypass the snapshot just because the worker closed.
+            const runId = point.activeRunId ?? point.lastRunId;
+            const run = runId ? store.getRun(runId) : null;
+            if (runId && (!run || run.pointId !== pointId)) return null;
+            const updated = store.updatePointRuntime(pointId, runConclusionPatch(store, point, run, {
+              summary,
               artifacts: Array.isArray(body.artifacts) ? body.artifacts.filter(Boolean) : [],
               highlights: Array.isArray(body.highlights) ? body.highlights.filter(Boolean) : [],
               updatedAt: now,
               source: 'agent_commit',
-            },
-            bumpVersion: true,
-          })!;
-          const staledPointIds = propagateStale(
-            store,
-            pointId,
-            `上游节点「${updated.title}」提交了新结论 (v${updated.version})`,
-          );
-          const runs = store.listRunsForPoint(pointId);
-          const activeRun = runs.find((r) => r.id === existing.activeRunId) || runs[0];
-          if (activeRun) {
-            const ev = eventBus.appendSessionEvent(activeRun.eventsPath, {
+            }))!;
+            const staledPointIds = propagateStale(
+              store, pointId, `上游节点「${updated.title}」提交了新结论 (v${updated.version})`,
+            );
+            return { point: updated, staledPointIds, run };
+          });
+          if (!committed) return sendError(res, 409, 'Active run changed before commit');
+          const { point: updated, staledPointIds, run } = committed;
+          if (run) {
+            const ev = eventBus.appendSessionEvent(run.eventsPath, {
               timestamp: now,
               kind: 'graph_op',
               title: 'Agent 提交节点结论 (commit)',
-              text: body.summary.trim(),
+              text: summary,
               status: 'ok',
             });
             eventBus.publish({
               type: 'run.event',
               goalId: existing.goalId,
               pointId,
-              runId: activeRun.id,
+              runId: run.id,
               payload: ev,
             });
           }

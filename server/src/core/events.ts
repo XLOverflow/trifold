@@ -8,6 +8,16 @@ import type { EventBusLike } from '../../../shared/interfaces.ts';
 import type { SessionEvent, SessionView, TrifoldSseEvent } from '../../../shared/types.ts';
 
 const signals = new Set<SessionEvent['kind']>(['tool_call', 'cross_read', 'graph_op', 'message', 'error', 'usage']);
+type SessionViewArgs = Parameters<EventBusLike['buildSessionView']>[0] & { includeRaw?: boolean };
+type SessionViewResult = SessionView & { card: { totalEvents?: number } };
+
+function truncateText(event: SessionEvent, length: number): void {
+  if (event.text.length <= length) return;
+  event.originalLength = event.text.length;
+  event.truncated = true;
+  // A UTF-16 budget can end between the two halves of a surrogate pair.
+  event.text = event.text.slice(0, length).replace(/[\uD800-\uDBFF]$/, '');
+}
 
 function parseEvent(line: string): SessionEvent | null {
   if (!line) return null;
@@ -145,35 +155,51 @@ export class TrifoldEventBus implements EventBusLike {
     return [...sessionEvents(eventsPath)];
   }
 
-  buildSessionView(args: Parameters<EventBusLike['buildSessionView']>[0]): SessionView {
-    const { point, run, level, crossReads } = args;
+  buildSessionView(args: SessionViewArgs): SessionViewResult {
+    const { point, run, crossReads, eventIndex } = args;
+    if (args.maxChars !== undefined && (!Number.isSafeInteger(args.maxChars) || args.maxChars < 1)) {
+      throw new RangeError('maxChars must be a positive integer');
+    }
+    if (eventIndex !== undefined && (!Number.isSafeInteger(eventIndex) || eventIndex < 0)) {
+      throw new RangeError('eventIndex must be a non-negative integer');
+    }
+    const exact = eventIndex !== undefined;
+    const level = exact ? 'slice' : args.level;
     const { id: pointId, title, status, harness, version, lockedByHuman, conclusion, pendingQuestion, staleReason } = point;
-    const from = Math.max(0, Math.trunc(args.from ?? 0));
-    const limit = Math.max(0, Math.trunc(args.limit ?? 30));
-    const view: SessionView = {
+    const from = exact ? 0 : Math.max(0, Math.trunc(args.from ?? 0));
+    const limit = exact ? 1 : Math.max(0, Math.trunc(args.limit ?? 30));
+    const totalEvents = level === 'card' && run ? sessionTail(run.eventsPath).next : 0;
+    const view: SessionViewResult = {
       level, pointId, runId: run?.id ?? null, harness: run?.harness ?? harness,
       nativeSessionId: run?.nativeSessionId ?? point.nativeSessionId,
       nativeSessionPath: run?.nativeSessionPath ?? point.nativeSessionPath,
       card: { pointId, title, status, harness, version, lockedByHuman, conclusion, pendingQuestion, staleReason,
-        nativeSessionId: point.nativeSessionId, crossReads },
-      totalEvents: 0, from, limit, events: [],
+        nativeSessionId: point.nativeSessionId, crossReads, ...(level === 'card' && { totalEvents }) },
+      totalEvents, from, limit, events: [],
     };
+    if (level === 'card') return view;
+    // An exact lookup expands the original event unless the caller explicitly caps it.
+    view.maxChars = args.maxChars ?? (exact ? undefined : level === 'index' ? 4000 : 8000);
+    let remaining = view.maxChars ?? Infinity;
     if (!run) return view;
-    if (level === 'card') {
-      view.totalEvents = sessionTail(run.eventsPath).next;
-      return view;
-    }
-    const query = args.query?.toLowerCase();
+    const query = exact ? undefined : args.query?.toLowerCase();
     for (const event of sessionEvents(run.eventsPath)) {
+      if (exact && event.index !== eventIndex) continue;
       if (level === 'index' && !signals.has(event.kind)) continue;
       if (query && ![event.title, event.text, event.toolName].some(field => field?.toLowerCase().includes(query))) continue;
       const position = view.totalEvents++;
-      if (position < from || position >= from + limit) continue;
-      if (level === 'index') {
-        delete event.raw;
-        event.text = event.text.slice(0, 220);
+      if (view.truncated || position < from || position >= from + limit) continue;
+      if (args.includeRaw !== true) delete event.raw;
+      const length = level === 'index' ? Math.min(event.text.length, 220) : event.text.length;
+      if (length > remaining) {
+        view.truncated = true;
+        // Keep complete events for paging, but always make progress on an oversized first event.
+        if (view.events.length) continue;
       }
+      truncateText(event, Math.min(length, remaining));
+      remaining -= event.text.length;
       view.events.push(event);
+      if (exact) break;
     }
     return view;
   }

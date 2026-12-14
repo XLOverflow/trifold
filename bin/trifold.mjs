@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util';
 const usage = `Usage: trifold <command>
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
+                         [--max-chars N] [--event-index N] [--include-raw]
   spawn-point --task <id> --title '...' --prompt '...' [--harness codex|agy] [--depends-on id1,id2]
   link <fromPointId> <toPointId>
   ask-human --question '...' [--options 'A|B|C']
@@ -20,9 +21,12 @@ const tool = (name, description, properties, required = []) => ({
 // CLI and MCP share the same input contract and HTTP client.
 export const tools = [
   tool('graph', 'Read the current or specified goal graph.', { goalId: string }),
-  tool('read_session', 'Read a point card, event index, or slice. Records the calling point.', {
+  tool('read_session', 'Read a point card with event count, an index, or a slice. Records the calling point.', {
     pointId: string, level: { ...string, enum: ['card', 'index', 'slice'] },
     from: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 }, query: string,
+    maxChars: { type: 'integer', minimum: 1, description: 'Event text budget (index: 4000, slice: 8000).' },
+    eventIndex: { type: 'integer', minimum: 0, description: 'Read one full event by its index, ignoring filters and paging. Set maxChars to cap it.' },
+    includeRaw: { type: 'boolean', description: 'Include original raw payloads (off by default).' },
   }, ['pointId']),
   tool('spawn_point', 'Create a point in a task with optional dependencies.', {
     goalId: string, taskId: string, title: string, prompt: string, harness: { ...string, enum: ['codex', 'agy'] },
@@ -79,7 +83,8 @@ export async function callTool(name, args = {}) {
   for (const [key, value] of Object.entries(args)) {
     const rule = schema.properties[key];
     const valid = rule?.type === 'array' ? Array.isArray(value) && value.every(v => typeof v === 'string')
-      : rule?.type === 'integer' ? Number.isInteger(value) && value >= rule.minimum && value <= (rule.maximum ?? Infinity)
+      : rule?.type === 'integer' ? Number.isSafeInteger(value) && value >= rule.minimum && value <= (rule.maximum ?? Infinity)
+      : rule?.type === 'boolean' ? typeof value === 'boolean'
       : rule?.type === 'string' && typeof value === 'string' && (!rule.enum || rule.enum.includes(value));
     if (!valid) throw new Error('Invalid argument: ' + key);
   }
@@ -89,6 +94,7 @@ export async function callTool(name, args = {}) {
     case 'trifold_read_session': {
       const { pointId, ...filters } = args;
       const params = new URLSearchParams({ level: 'index', from: 0, limit: 30, ...filters });
+      if (filters.eventIndex !== undefined) params.set('level', 'slice');
       if (caller) params.set('callerPointId', caller);
       return request(`points/${id(pointId)}/session?${params}`);
     }
@@ -123,14 +129,15 @@ async function main([command, ...argv]) {
   const schema = tools.find(t => t.name === name)?.inputSchema;
   if (!schema) throw new Error(usage);
   const positional = command === 'link' ? ['fromPointId', 'toPointId'] : command === 'read-session' ? ['pointId'] : [];
-  const flags = { goalId: 'goal', taskId: 'task', dependsOn: 'depends-on' };
+  const flags = { goalId: 'goal', taskId: 'task', dependsOn: 'depends-on',
+    maxChars: 'max-chars', eventIndex: 'event-index', includeRaw: 'include-raw' };
   const options = {};
   const fields = {};
   for (const key of Object.keys(schema.properties)) {
     if (positional.includes(key)) continue;
     const flag = flags[key] || key;
     fields[flag] = key;
-    options[flag] = { type: 'string' };
+    options[flag] = { type: schema.properties[key].type === 'boolean' ? 'boolean' : 'string' };
   }
   const { values, positionals } = parseArgs({ args: argv, options, allowPositionals: true });
   if (positionals.length !== positional.length) throw new Error(usage);
