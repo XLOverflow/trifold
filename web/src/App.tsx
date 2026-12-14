@@ -18,6 +18,7 @@ import type {
   Point,
   PointConclusion,
   ReasoningEffort,
+  Task,
   TrifoldSseEvent,
 } from '../../shared/types.ts';
 import {
@@ -36,6 +37,7 @@ import {
   forkPoint,
   getErrorMessage,
   importNativeSession,
+  movePoint,
   planGoal,
   runPoint,
   runReadyPoints,
@@ -64,7 +66,6 @@ interface ToastItem {
   message: string;
 }
 
-const STORAGE_GOAL_KEY = 'trifold-selected-goal';
 const STORAGE_THEME_KEY = 'trifold-theme';
 
 export function App() {
@@ -96,13 +97,9 @@ export function App() {
 
   const [goals, setGoals] = useState<Goal[]>([]);
   const [goalsLoaded, setGoalsLoaded] = useState(false);
-  const [selectedGoalId, setSelectedGoalId] = useState<string | null>(() => {
-    try {
-      return localStorage.getItem(STORAGE_GOAL_KEY);
-    } catch {
-      return null;
-    }
-  });
+  const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
+  const currentGoalId = useRef(selectedGoalId);
+  currentGoalId.current = selectedGoalId;
 
   const [snapshot, setSnapshot] = useState<GoalGraphSnapshot | null>(null);
   const [loadingGraph, setLoadingGraph] = useState(false);
@@ -159,12 +156,9 @@ export function App() {
 
     void (async () => {
       try {
-        const res = await fetchGoals();
-        setGoals(res.goals);
-        setSelectedGoalId((prev) => {
-          if (prev && res.goals.some((g) => g.id === prev)) return prev;
-          return res.goals[0]?.id ?? null;
-        });
+        const { goals } = await fetchGoals();
+        setGoals(goals);
+        setSelectedGoalId((goals.find((g) => !g.archived) ?? goals[0])?.id ?? null);
       } catch (err) {
         pushToast(`加载目标列表失败：${getErrorMessage(err)}`, 'error');
       } finally {
@@ -173,25 +167,14 @@ export function App() {
     })();
   }, [pushToast]);
 
-  // Persist selectedGoalId
-  useEffect(() => {
-    try {
-      if (selectedGoalId) {
-        localStorage.setItem(STORAGE_GOAL_KEY, selectedGoalId);
-      } else {
-        localStorage.removeItem(STORAGE_GOAL_KEY);
-      }
-    } catch {
-      // Ignore storage errors
-    }
-  }, [selectedGoalId]);
-
   // Load graph snapshot for selected goal
   const refreshGraph = useCallback(
     async (goalId: string, opts?: { silent?: boolean }) => {
+      if (goalId !== currentGoalId.current) return;
       if (!opts?.silent) setLoadingGraph(true);
       try {
         const data = await fetchGoalGraph(goalId);
+        if (goalId !== currentGoalId.current) return;
         setSnapshot(data);
         setGraphError(null);
         // Keep the goal list in sync with the graph.
@@ -199,9 +182,9 @@ export function App() {
           prev.map((g) => (g.id === data.goal.id ? data.goal : g)),
         );
       } catch (err) {
-        setGraphError(getErrorMessage(err));
+        if (goalId === currentGoalId.current) setGraphError(getErrorMessage(err));
       } finally {
-        if (!opts?.silent) setLoadingGraph(false);
+        if (!opts?.silent && goalId === currentGoalId.current) setLoadingGraph(false);
       }
     },
     [],
@@ -212,11 +195,9 @@ export function App() {
     setJumpBackStack([]);
     setFocusedTaskId(null);
     setPreviewPlan(null);
-    if (!selectedGoalId) {
-      setSnapshot(null);
-      return;
-    }
-    void refreshGraph(selectedGoalId);
+    setSnapshot(null);
+    setGraphError(null);
+    if (selectedGoalId) void refreshGraph(selectedGoalId);
   }, [selectedGoalId, refreshGraph]);
 
   // Coalesced SSE refresh so bursty updates never jitter or drop scroll state
@@ -236,9 +217,10 @@ export function App() {
     return () => {
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
       }
     };
-  }, []);
+  }, [selectedGoalId]);
 
   const handleSseEvent = useCallback(
     (ev: TrifoldSseEvent) => {
@@ -394,11 +376,26 @@ export function App() {
 
   const handleUpdateGoal = async (goalId: string, data: UpdateGoalInput) => {
     try {
-      const res = await updateGoal(goalId, data);
-      setGoals((prev) => prev.map((g) => (g.id === goalId ? res.goal : g)));
-      if (selectedGoalId === goalId) {
-        await refreshGraph(goalId, { silent: true });
+      const { goal } = await updateGoal(goalId, data);
+      if (data.pinned !== undefined || data.archived !== undefined) {
+        let ordered: Goal[];
+        try {
+          ordered = (await fetchGoals()).goals;
+        } catch (err) {
+          ordered = goals.map((g) => g.id === goalId ? goal : g);
+          pushToast(`刷新目标列表失败：${getErrorMessage(err)}`, 'error');
+        }
+        setGoals(ordered);
+        if (data.archived) {
+          const next = ordered.find((g) => !g.archived);
+          if (next) setSelectedGoalId((id) => id === goalId ? next.id : id);
+        }
+        if (data.archived !== undefined) pushToast(goal.archived ? '目标已归档' : '已取消归档');
+        else pushToast(goal.pinned ? '目标已置顶' : '已取消置顶');
+        return;
       }
+      setGoals((prev) => prev.map((g) => (g.id === goalId ? goal : g)));
+      await refreshGraph(goalId, { silent: true });
       pushToast('目标设置已保存');
     } catch (err) {
       pushToast(`更新目标失败：${getErrorMessage(err)}`, 'error');
@@ -496,6 +493,19 @@ export function App() {
       pushToast(`保存失败：${getErrorMessage(err)}`, 'error');
       throw err;
     }
+  };
+
+  const handleMovePoint = async (pointId: string, goal: Goal, task?: Task) => {
+    const { sourceGoalId, targetGoalId } = await movePoint(pointId, {
+      targetGoalId: goal.id,
+      targetTaskId: task?.id,
+    });
+    if (sourceGoalId !== targetGoalId) {
+      setSelectedPointId((id) => id === pointId ? null : id);
+      setJumpBackStack([]);
+    }
+    await refreshGraph(sourceGoalId, { silent: true });
+    pushToast(`已移入「${goal.title}」·「${task?.title ?? '主线任务'}」`);
   };
 
   const handleDeletePoint = async (pointId: string) => {
@@ -737,8 +747,7 @@ export function App() {
     [pushToast],
   );
 
-  const selectedGoal =
-    snapshot?.goal ?? goals.find((g) => g.id === selectedGoalId) ?? null;
+  const selectedGoal = goals.find((g) => g.id === selectedGoalId);
 
   return (
     <div className="tf-shell">
@@ -808,6 +817,7 @@ export function App() {
                 >
                   {selectedGoal.title}
                 </h1>
+                {selectedGoal.archived && <span className="tf-badge">已归档</span>}
                 {selectedGoal.cwd && (
                   <span
                     className="tf-mono tf-clamp-1 tf-goal-cwd"
@@ -915,11 +925,12 @@ export function App() {
         {/* Natural-Language Command Bar (only when a Goal is active) */}
         {selectedGoal && (
           <CommandBar
-            disabled={selectedGoal.id !== selectedGoalId}
+            disabled={snapshot?.goal.id !== selectedGoalId}
             autoAdvance={selectedGoal.autoAdvance}
-            onToggleAutoAdvance={() =>
-              handleUpdateGoal(selectedGoal.id, { autoAdvance: !selectedGoal.autoAdvance })
-            }
+            onToggleAutoAdvance={async () => {
+              if (selectedGoal.archived) return pushToast('请先取消归档，再开启自动推进');
+              await handleUpdateGoal(selectedGoal.id, { autoAdvance: !selectedGoal.autoAdvance });
+            }}
             defaultHarness={defaultHarness}
             readyCount={readyCount}
             staleCount={staleCount}
@@ -1058,7 +1069,8 @@ export function App() {
               {selectedPoint && (
                 <PointDrawer
                   point={selectedPoint}
-                  task={tasks.find((t) => t.id === selectedPoint.taskId)}
+                  goals={goals}
+                  tasks={tasks}
                   allPoints={points}
                   edges={edges}
                   runs={runsByPoint[selectedPoint.id] ?? []}
@@ -1080,6 +1092,7 @@ export function App() {
                     setJumpBackStack([]);
                   }}
                   onUpdatePoint={handleUpdatePoint}
+                  onMovePoint={handleMovePoint}
                   onDeletePoint={handleDeletePoint}
                   onAnswerPoint={handleAnswerPoint}
                   onRunPoint={handleRunPoint}

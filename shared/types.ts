@@ -27,6 +27,8 @@ export interface Goal {
   description: string;
   cwd: string;
   autoAdvance: boolean;
+  pinned: boolean;
+  archived: boolean;
   createdAt: string;
   updatedAt: string;
 }

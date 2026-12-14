@@ -5,7 +5,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { URL } from 'node:url';
 import type {
-  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
+  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, MovePointInput,
+  UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import { REASONING_EFFORTS, type Edge, type HarnessKind, type ReasoningEffort } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
@@ -19,6 +20,7 @@ import {
   isGraphPatchOp,
   type TransactionalStore,
 } from '../core/graph.ts';
+import { InvalidTargetTaskError, TargetGoalNotFoundError } from '../core/store.ts';
 
 export interface PickDirectoryResult {
   path: string | null;
@@ -164,6 +166,18 @@ function validInheritStrategy(value: unknown): value is InheritStrategy | undefi
   return value === undefined || value === 'auto' || value === 'append' || value === 'fork';
 }
 
+function activeMoveConflict(
+  point: { status: string; activeRunId: string | null },
+  runner: HarnessRunnerLike,
+): string | null {
+  // An early commit can change status before the active process exits.
+  if (point.activeRunId && runner.getLiveRunIds().includes(point.activeRunId)) {
+    return 'Stop the live run before moving this point';
+  }
+  if (point.status === 'running' || point.activeRunId) return 'Cannot move a point with an active run';
+  return null;
+}
+
 async function readJsonBody<T = Record<string, unknown>>(req: http.IncomingMessage): Promise<T> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -250,7 +264,17 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       if (method === 'GET' && pathname === '/api/health') {
         const settings = store.getSettings();
         const harnesses = await runner.detectHarnesses(settings);
-        sendJson(res, 200, { ok: true, harnesses, settings, dataDir: store.dataDir });
+        const liveRunIds = runner.getLiveRunIds();
+        const activeRunGoalIds = new Set<string>();
+        for (const id of liveRunIds) {
+          const goalId = store.getRun(id)?.goalId;
+          if (goalId) activeRunGoalIds.add(goalId);
+        }
+        sendJson(res, 200, {
+          ok: true, harnesses, settings, dataDir: store.dataDir,
+          activeRunCount: liveRunIds.length,
+          activeRunGoalIds: [...activeRunGoalIds].sort(),
+        });
         return;
       }
 
@@ -349,18 +373,38 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
         if (!sub && method === 'PATCH') {
           const body = await readJsonBody<UpdateGoalInput>(req);
-          if (body.autoAdvance !== undefined && typeof body.autoAdvance !== 'boolean') {
-            return sendError(res, 400, 'autoAdvance must be a boolean');
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return sendError(res, 400, 'Expected a goal patch object');
           }
-          const existing = store.getGoal(goalId);
-          if (!existing) return sendError(res, 404, 'Goal not found');
-          const goal = store.updateGoal(goalId, body)!;
-          const staledPointIds = goal.description !== existing.description
-            ? propagateGoalStale(store, goalId, '目标描述已变更')
-            : [];
+          for (const key of ['autoAdvance', 'pinned', 'archived'] as const) {
+            if (body[key] !== undefined && typeof body[key] !== 'boolean') {
+              return sendError(res, 400, `${key} must be a boolean`);
+            }
+          }
+          if (body.archived && body.pinned) {
+            return sendError(res, 400, 'A goal cannot be both pinned and archived');
+          }
+          const result = store.transaction(() => {
+            const existing = store.getGoal(goalId);
+            if (!existing) return null;
+            if (body.autoAdvance && (existing.archived || body.archived)) return 'archived';
+            if (body.archived) {
+              body.pinned = false;
+              body.autoAdvance = false;
+            } else if (body.pinned) {
+              body.archived = false;
+            }
+            const goal = store.updateGoal(goalId, body)!;
+            const staledPointIds = goal.description !== existing.description
+              ? propagateGoalStale(store, goalId, '目标描述已变更')
+              : [];
+            return { goal, staledPointIds };
+          });
+          if (!result) return sendError(res, 404, 'Goal not found');
+          if (result === 'archived') return sendError(res, 400, 'Cannot enable autoAdvance on an archived goal');
           eventBus.publish({ type: 'graph.changed', goalId });
           if (body.autoAdvance === true) void runner.maybeAutoAdvance(goalId);
-          sendJson(res, 200, { goal, staledPointIds });
+          sendJson(res, 200, result);
           return;
         }
 
@@ -569,6 +613,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (body.lockedByHuman !== undefined && typeof body.lockedByHuman !== 'boolean') {
             return sendError(res, 400, 'lockedByHuman must be a boolean');
           }
+          if (body.taskId !== undefined && body.taskId !== existing.taskId) {
+            const conflict = activeMoveConflict(existing, runner);
+            if (conflict) return sendError(res, 409, conflict);
+          }
           const promptChanged = typeof body.prompt === 'string' && body.prompt !== existing.prompt;
           const conclusionChanged =
             body.conclusion !== undefined &&
@@ -589,6 +637,34 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
           sendJson(res, 200, { point: updated, staledPointIds });
+          return;
+        }
+
+        if (sub === 'move' && method === 'POST') {
+          const body = await readJsonBody<MovePointInput>(req);
+          if (body?.targetGoalId === undefined && body?.targetTaskId === undefined) {
+            return sendError(res, 400, 'targetGoalId or targetTaskId is required');
+          }
+          for (const key of ['targetGoalId', 'targetTaskId'] as const) {
+            const value = body[key];
+            if (value !== undefined && (typeof value !== 'string' || !value.trim())) {
+              return sendError(res, 400, `${key} must be a non-empty string`);
+            }
+          }
+          const result = store.transaction(() => {
+            const existing = store.getPoint(pointId);
+            if (!existing) return null;
+            const conflict = activeMoveConflict(existing, runner);
+            if (conflict) return conflict;
+            return store.movePoint(pointId, body);
+          });
+          if (!result) return sendError(res, 404, 'Point not found');
+          if (typeof result === 'string') return sendError(res, 409, result);
+          eventBus.publish({ type: 'graph.changed', goalId: result.sourceGoalId, pointId });
+          if (result.targetGoalId !== result.sourceGoalId) {
+            eventBus.publish({ type: 'graph.changed', goalId: result.targetGoalId, pointId });
+          }
+          sendJson(res, 200, result);
           return;
         }
 
@@ -910,6 +986,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       sendError(res, 404, `Route not found: ${method} ${pathname}`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof TargetGoalNotFoundError) return sendError(res, 404, message);
+      if (err instanceof InvalidTargetTaskError) return sendError(res, 400, message);
       sendError(res, err instanceof EdgeConflictError ? 409 : 500, message);
     }
   };

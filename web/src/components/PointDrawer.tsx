@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FolderInput,
   GitFork,
   Loader2,
   Lock,
@@ -27,6 +28,7 @@ import {
 import type {
   CrossReadRecord,
   Edge,
+  Goal,
   HarnessKind,
   HarnessStatus,
   Point,
@@ -39,6 +41,7 @@ import type {
   Task,
 } from '../../../shared/types.ts';
 import {
+  fetchGoalGraph,
   fetchPointContext,
   fetchPointSession,
   formatDuration,
@@ -56,7 +59,8 @@ import {
 
 interface PointDrawerProps {
   point: Point;
-  task: Task | undefined;
+  goals: Goal[];
+  tasks: Task[];
   allPoints: Point[];
   edges: Edge[];
   runs: Run[];
@@ -74,6 +78,7 @@ interface PointDrawerProps {
     recordBack?: boolean,
   ) => void;
   onClose: () => void;
+  onMovePoint: (pointId: string, goal: Goal, task?: Task) => Promise<void>;
   onUpdatePoint: (
     pointId: string,
     body: {
@@ -123,7 +128,8 @@ function runStrategyLabel(run: Run) {
 
 export function PointDrawer({
   point,
-  task,
+  goals,
+  tasks,
   allPoints,
   edges,
   runs,
@@ -137,6 +143,7 @@ export function PointDrawer({
   onJumpBack,
   onNavigatePoint,
   onClose,
+  onMovePoint,
   onUpdatePoint,
   onDeletePoint,
   onAnswerPoint,
@@ -154,6 +161,8 @@ export function PointDrawer({
   }, [point.id, initialTab]);
 
   const live = isPointLive(point, liveRunIds);
+  const moveBlocked = live || point.status === 'running' || !!point.activeRunId;
+  const task = tasks.find((t) => t.id === point.taskId);
   const statusMeta = getStatusPresentation(point.status, live);
   const latestRun = runs[0];
 
@@ -267,10 +276,10 @@ export function PointDrawer({
 
   // Header action states
   const [actionBusy, setActionBusy] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [headerPanel, setHeaderPanel] = useState<'move' | 'delete' | null>(null);
   useEffect(() => {
-    setConfirmDelete(false);
-  }, [point.id]);
+    setHeaderPanel(null);
+  }, [point.id, moveBlocked]);
 
   const upstreamEdges = useMemo(
     () => edges.filter((e) => e.toPointId === point.id),
@@ -493,6 +502,17 @@ export function PointDrawer({
 
           <button
             type="button"
+            className="tf-btn tf-btn-sm tf-btn-ghost"
+            disabled={moveBlocked || actionBusy !== null}
+            aria-expanded={headerPanel === 'move'}
+            title={moveBlocked ? '运行中无法移动' : '移动到其他目标或任务'}
+            onClick={() => setHeaderPanel(headerPanel === 'move' ? null : 'move')}
+          >
+            <FolderInput size={14} />
+            移动
+          </button>
+          <button
+            type="button"
             className="tf-icon-btn"
             onClick={onClose}
             aria-label="关闭探索点面板"
@@ -503,193 +523,196 @@ export function PointDrawer({
         </div>
 
         {/* Row 2: Harness & Model Switcher + Execution Controls */}
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <select
-              className="tf-select tf-mono"
-              style={{ width: 106, height: 28, fontSize: 'var(--text-caption)' }}
-              value={point.harness}
-              disabled={live}
-              onChange={(e) =>
-                void onUpdatePoint(point.id, {
-                  harness: e.target.value as HarnessKind,
-                  model: null,
-                })
-              }
-              aria-label="切换执行器"
-            >
-              <option value="codex">{getHarnessDisplayName('codex')}</option>
-              <option value="agy">{getHarnessDisplayName('agy')}</option>
-            </select>
+        <div className="tf-point-actions">
+          <select
+            className="tf-select tf-mono"
+            value={point.harness}
+            disabled={live}
+            onChange={(e) =>
+              void onUpdatePoint(point.id, {
+                harness: e.target.value as HarnessKind,
+                model: null,
+              })
+            }
+            aria-label="切换执行器"
+          >
+            <option value="codex">{getHarnessDisplayName('codex')}</option>
+            <option value="agy">{getHarnessDisplayName('agy')}</option>
+          </select>
 
-            <select
-              className="tf-select tf-mono"
-              style={{
-                width: 132,
-                height: 28,
-                fontSize: 'var(--text-caption)',
-              }}
-              value={point.model ?? ''}
-              disabled={live}
-              onChange={(e) =>
-                void onUpdatePoint(point.id, {
-                  model: e.target.value || null,
-                })
-              }
-              aria-label="选择模型"
-            >
-              <option value="">
-                默认 ({defaultEffort}
-                {harnessInfo?.defaultModel ? ` · ${harnessInfo.defaultModel}` : ''})
+          <select
+            className="tf-select tf-mono tf-point-model"
+            value={point.model ?? ''}
+            disabled={live}
+            onChange={(e) =>
+              void onUpdatePoint(point.id, {
+                model: e.target.value || null,
+              })
+            }
+            aria-label="选择模型"
+          >
+            <option value="">
+              默认 ({defaultEffort}
+              {harnessInfo?.defaultModel ? ` · ${harnessInfo.defaultModel}` : ''})
+            </option>
+            {modelOptions.map((m) => (
+              <option key={m} value={m}>
+                {m}
               </option>
-              {modelOptions.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-              {point.model && !modelOptions.includes(point.model) && (
-                <option value={point.model}>{point.model}</option>
-              )}
-            </select>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            {live ? (
-              <button
-                type="button"
-                className="tf-btn tf-btn-sm tf-btn-danger"
-                disabled={actionBusy !== null}
-                onClick={async () => {
-                  setActionBusy('stop');
-                  try {
-                    await onStopPoint(point.id);
-                  } finally {
-                    setActionBusy(null);
-                  }
-                }}
-              >
-                {actionBusy === 'stop' ? (
-                  <Loader2 size={12} className="animate-spin" />
-                ) : (
-                  <Square size={12} />
-                )}
-                <span>停止</span>
-              </button>
-            ) : (
-              <>
-                <select
-                  className="tf-select"
-                  style={{ width: 88, height: 28, padding: '0 4px', fontSize: 'var(--text-caption)' }}
-                  aria-label="下次运行模式"
-                  title="仅影响下次手动运行"
-                  value={runContextMode}
-                  disabled={actionBusy !== null}
-                  onChange={(e) => {
-                    setNextMode(e.target.value as PointContextPlan['requestedMode']);
-                    setPromptSource('next');
-                  }}
-                >
-                  <option value="auto">自动</option>
-                  <option value="fresh">洁净新建</option>
-                  <option value="resume" disabled={!point.nativeSessionId}>续跑本点</option>
-                </select>
-                <button
-                  type="button"
-                  className="tf-btn tf-btn-sm tf-btn-primary"
-                  disabled={actionBusy !== null}
-                  onClick={async () => {
-                    setActionBusy('run');
-                    try {
-                      await onRunPoint(point.id, { mode: runContextMode });
-                    } finally {
-                      setActionBusy(null);
-                    }
-                  }}
-                  title={contextPlan?.strategySummary}
-                >
-                  {actionBusy === 'run' ? (
-                    <Loader2 size={12} className="animate-spin" />
-                  ) : (
-                    <Play size={12} />
-                  )}
-                  <span>{latestRun ? '重跑' : '运行'}</span>
-                </button>
-              </>
+            ))}
+            {point.model && !modelOptions.includes(point.model) && (
+              <option value={point.model}>{point.model}</option>
             )}
+          </select>
 
+          {live ? (
             <button
               type="button"
-              className="tf-btn tf-btn-sm"
+              className="tf-btn tf-btn-sm tf-btn-danger"
               disabled={actionBusy !== null}
               onClick={async () => {
-                setActionBusy('fork');
+                setActionBusy('stop');
                 try {
-                  await onForkPoint(point.id);
+                  await onStopPoint(point.id);
                 } finally {
                   setActionBusy(null);
                 }
               }}
-              title="分叉为平行对比探索点"
             >
-              {actionBusy === 'fork' ? (
+              {actionBusy === 'stop' ? (
                 <Loader2 size={12} className="animate-spin" />
               ) : (
-                <GitFork size={12} />
+                <Square size={12} />
               )}
-              <span>分叉</span>
+              <span>停止</span>
             </button>
-
-            {confirmDelete ? (
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <button
-                  type="button"
-                  className="tf-btn tf-btn-sm tf-btn-danger"
-                  disabled={actionBusy !== null}
-                  onClick={async () => {
-                    setActionBusy('delete');
-                    try {
-                      await onDeletePoint(point.id);
-                    } finally {
-                      setActionBusy(null);
-                    }
-                  }}
-                >
-                  确认删
-                </button>
-                <button
-                  type="button"
-                  className="tf-icon-btn"
-                  style={{ width: 26, height: 26 }}
-                  onClick={() => setConfirmDelete(false)}
-                  aria-label="取消删除"
-                >
-                  <X size={13} />
-                </button>
-              </div>
-            ) : (
+          ) : (
+            <>
+              <select
+                className="tf-select"
+                aria-label="下次运行模式"
+                title="仅影响下次手动运行"
+                value={runContextMode}
+                disabled={actionBusy !== null}
+                onChange={(e) => {
+                  setNextMode(e.target.value as PointContextPlan['requestedMode']);
+                  setPromptSource('next');
+                }}
+              >
+                <option value="auto">自动</option>
+                <option value="fresh">洁净新建</option>
+                <option value="resume" disabled={!point.nativeSessionId}>续跑本点</option>
+              </select>
               <button
                 type="button"
-                className="tf-icon-btn"
-                style={{ width: 28, height: 28 }}
-                disabled={live || actionBusy !== null}
-                onClick={() => setConfirmDelete(true)}
-                aria-label="删除探索点"
-                title={live ? '运行中无法删除' : '删除探索点'}
+                className="tf-btn tf-btn-sm tf-btn-primary"
+                disabled={actionBusy !== null}
+                onClick={async () => {
+                  setActionBusy('run');
+                  try {
+                    await onRunPoint(point.id, { mode: runContextMode });
+                  } finally {
+                    setActionBusy(null);
+                  }
+                }}
+                title={contextPlan?.strategySummary}
               >
-                <Trash2 size={14} />
+                {actionBusy === 'run' ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <Play size={12} />
+                )}
+                <span>{latestRun ? '重跑' : '运行'}</span>
               </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            className="tf-btn tf-btn-sm"
+            disabled={actionBusy !== null}
+            onClick={async () => {
+              setActionBusy('fork');
+              try {
+                await onForkPoint(point.id);
+              } finally {
+                setActionBusy(null);
+              }
+            }}
+            title="分叉为平行对比探索点"
+          >
+            {actionBusy === 'fork' ? (
+              <Loader2 size={12} className="animate-spin" />
+            ) : (
+              <GitFork size={12} />
             )}
-          </div>
+            <span>分叉</span>
+          </button>
+
+          <button
+            type="button"
+            className="tf-icon-btn"
+            disabled={live || actionBusy !== null}
+            aria-expanded={headerPanel === 'delete'}
+            onClick={() => setHeaderPanel(headerPanel === 'delete' ? null : 'delete')}
+            aria-label="删除探索点"
+            title={live ? '运行中无法删除' : '删除探索点'}
+          >
+            <Trash2 size={14} />
+          </button>
         </div>
       </div>
+
+      {headerPanel === 'delete' && !live && (
+        <div className="tf-point-panel tf-point-panel-row" role="group" aria-label="确认删除探索点">
+          <span className="tf-clamp-1" title={point.title}>
+            确定删除探索点「{point.title}」？此操作不可恢复。
+          </span>
+          <button
+            type="button"
+            className="tf-btn tf-btn-sm tf-btn-ghost"
+            disabled={actionBusy !== null}
+            onClick={() => setHeaderPanel(null)}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="tf-btn tf-btn-sm tf-btn-danger"
+            disabled={actionBusy !== null}
+            onClick={async () => {
+              setActionBusy('delete');
+              try {
+                await onDeletePoint(point.id);
+              } finally {
+                setActionBusy(null);
+              }
+            }}
+          >
+            确认删除
+          </button>
+        </div>
+      )}
+
+      {headerPanel === 'move' && !moveBlocked && (
+        <MovePointBar
+          point={point}
+          goals={goals}
+          tasks={tasks}
+          edgeCount={upstreamEdges.length + downstreamEdges.length}
+          busy={actionBusy !== null}
+          onCancel={() => setHeaderPanel(null)}
+          onConfirm={async (goal, task) => {
+            setActionBusy('move');
+            try {
+              await onMovePoint(point.id, goal, task);
+              setHeaderPanel(null);
+            } finally {
+              setActionBusy(null);
+            }
+          }}
+        />
+      )}
 
       {/* Contextual State Banners (Shown ONLY when applicable) */}
       {point.status === 'needs_human' && (
@@ -1371,6 +1394,98 @@ export function PointDrawer({
   );
 }
 
+function MovePointBar({
+  point, goals, tasks, edgeCount, busy, onCancel, onConfirm,
+}: Pick<PointDrawerProps, 'point' | 'goals' | 'tasks'> & {
+  edgeCount: number;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: (goal: Goal, task?: Task) => Promise<void>;
+}) {
+  const [goalId, setGoalId] = useState(point.goalId);
+  const [taskId, setTaskId] = useState(point.taskId);
+  const [remoteTasks, setRemoteTasks] = useState<Task[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const crossGoal = goalId !== point.goalId;
+  const destinations = goals.filter((g) => !g.archived || g.id === point.goalId);
+  const goal = destinations.find((g) => g.id === goalId);
+  const options = crossGoal ? remoteTasks : tasks;
+  const task = options?.find((t) => t.id === taskId) ?? options?.[0];
+
+  useEffect(() => {
+    if (!crossGoal) return;
+    let cancelled = false;
+    void fetchGoalGraph(goalId).then(
+      (graph) => { if (!cancelled) setRemoteTasks(graph.tasks); },
+      (err) => { if (!cancelled) setError(`加载任务失败：${getErrorMessage(err)}`); },
+    );
+    return () => { cancelled = true; };
+  }, [goalId, crossGoal]);
+
+  return (
+    <div className="tf-point-panel" role="group" aria-label="移动探索点">
+      <div className="tf-point-panel-row">
+        <select
+          className="tf-select"
+          aria-label="移入目标"
+          value={goalId}
+          disabled={busy}
+          onChange={(e) => {
+            setGoalId(e.target.value);
+            setTaskId(point.taskId);
+            setRemoteTasks(null);
+            setError(null);
+          }}
+        >
+          {destinations.map((g) => (
+            <option key={g.id} value={g.id}>{g.title}{g.archived ? '（已归档）' : ''}</option>
+          ))}
+        </select>
+        <select
+          className="tf-select"
+          aria-label="移入任务"
+          value={task?.id ?? ''}
+          disabled={busy || !options?.length}
+          onChange={(e) => { setTaskId(e.target.value); setError(null); }}
+        >
+          {!options ? (
+            <option value="">{error ? '加载失败' : '加载任务中…'}</option>
+          ) : options.length === 0 ? (
+            <option value="">主线任务（自动创建）</option>
+          ) : options.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
+        </select>
+        <div style={{ display: 'flex', gap: 4, marginLeft: 'auto' }}>
+          <button
+            type="button"
+            className="tf-btn tf-btn-sm tf-btn-primary"
+            disabled={busy || !goal || !options || (!crossGoal && task?.id === point.taskId)}
+            onClick={async () => {
+              if (!goal) return;
+              setError(null);
+              try {
+                await onConfirm(goal, task);
+              } catch (err) {
+                setError(`移动失败：${getErrorMessage(err)}`);
+              }
+            }}
+          >
+            确认移动
+          </button>
+          <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" disabled={busy} onClick={onCancel}>
+            取消
+          </button>
+        </div>
+      </div>
+      {crossGoal && edgeCount > 0 && (
+        <div style={{ marginTop: 6, color: 'var(--color-muted)' }}>
+          跨目标移动将断开本目标内的 {edgeCount} 条依赖连线
+        </div>
+      )}
+      {error && <div role="alert" style={{ marginTop: 6, color: 'var(--color-danger)' }}>{error}</div>}
+    </div>
+  );
+}
+
 function DrawerTabButton({
   active,
   onClick,
@@ -1530,7 +1645,16 @@ function SessionPanel({
   pointsById: Map<string, Point>;
 }) {
   const [selectedRunId, setSelectedRunId] = useState('');
-  const run = selectedRunId ? runs.find(r => r.id === selectedRunId) : runs[0];
+  const runIndex = selectedRunId ? runs.findIndex(r => r.id === selectedRunId) : 0;
+  const run = runs[runIndex];
+  const isSelfResume = run && (run.sessionStrategy === 'resume_self' ||
+    (run.sessionStrategy == null && run.mode === 'resume'));
+  const priorRun = isSelfResume && run.nativeSessionId
+    ? runs.find((candidate, index) => index > runIndex && candidate.nativeSessionId === run.nativeSessionId)
+    : undefined;
+  const resumeLabel = priorRun
+    ? `承接自${priorRun.status === 'interrupted' ? '中断运行' : '前序运行'} ${priorRun.id} · 同一会话 ${run.nativeSessionId?.slice(0, 8)}…`
+    : undefined;
   const [level, setLevel] = useState<'index' | 'slice'>('index');
   const [searchQuery, setSearchQuery] = useState('');
   const [query, setQuery] = useState('');
@@ -1797,6 +1921,28 @@ function SessionPanel({
           </button>
         )}
       </div>
+      {priorRun && (
+        <div
+          className="tf-resume-anchor"
+          style={{
+            display: 'flex', alignItems: 'center', gap: 8, padding: '2px 4px 2px 10px',
+            background: 'var(--color-canvas)', borderRadius: 'var(--radius-tight)',
+            color: 'var(--color-muted)', fontSize: 'var(--text-caption)',
+          }}
+        >
+          <span className="tf-clamp-1" style={{ flex: 1, minWidth: 0 }} title={resumeLabel}>
+            {resumeLabel}
+          </span>
+          <button
+            type="button"
+            className="tf-btn tf-btn-sm tf-btn-ghost"
+            style={{ flexShrink: 0 }}
+            onClick={() => setSelectedRunId(priorRun.id)}
+          >
+            查看前序轨迹
+          </button>
+        </div>
+      )}
       <SessionTimeline
         timeline={timeline}
         pointId={point.id}

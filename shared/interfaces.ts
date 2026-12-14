@@ -34,6 +34,8 @@ export interface UpdateGoalInput {
   description?: string;
   cwd?: string;
   autoAdvance?: boolean;
+  pinned?: boolean;
+  archived?: boolean;
 }
 
 export interface CreateTaskInput {
@@ -65,6 +67,19 @@ export interface UpdatePointInput {
   staleReason?: string | null;
   taskId?: string;
   bumpVersion?: boolean;
+}
+
+export interface MovePointInput {
+  targetGoalId?: string;
+  targetTaskId?: string;
+}
+
+export interface MovePointResult {
+  point: Point;
+  sourceGoalId: string;
+  targetGoalId: string;
+  removedEdgeCount: number;
+  staledPointIds: string[];
 }
 
 export type UpdatePointRuntimeInput = Pick<UpdatePointInput,
@@ -142,6 +157,7 @@ export interface StoreLike {
   getPoint(id: string): Point | null;
   createPoint(input: CreatePointInput): { point: Point; edges: Edge[] };
   updatePoint(id: string, input: UpdatePointInput): Point | null;
+  movePoint(pointId: string, input: MovePointInput): MovePointResult | null;
   updatePointRuntime?(id: string, input: UpdatePointRuntimeInput): Point | null;
   deletePoint(id: string): boolean;
 

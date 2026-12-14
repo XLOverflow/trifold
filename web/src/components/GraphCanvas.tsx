@@ -382,6 +382,90 @@ export function GraphCanvas({
           transformOrigin: '0 0',
         }}
       >
+        {/* 0. Cross-Task Structural Edges (behind Task swimlanes so they never slash over other Task blocks) */}
+        <svg
+          width={layout.width}
+          height={layout.height}
+          data-edge-layer="under-lanes"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            zIndex: 0,
+            pointerEvents: 'none',
+            overflow: 'visible',
+          }}
+        >
+          <defs>
+            <marker
+              id="tf-arrow-default"
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="5.5"
+              markerHeight="5.5"
+              orient="auto-start-reverse"
+            >
+              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--color-edge)" />
+            </marker>
+            <marker
+              id="tf-arrow-ink"
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--color-ink)" />
+            </marker>
+            <marker
+              id="tf-arrow-blast"
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--color-stale)" />
+            </marker>
+            <marker
+              id="tf-arrow-xread"
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--color-link)" />
+            </marker>
+          </defs>
+
+          {layout.edges
+            .filter(({ edge }) => {
+              const fromTask = layout.nodesById.get(edge.fromPointId)?.taskId;
+              const toTask = layout.nodesById.get(edge.toPointId)?.taskId;
+              const isHighlighted = focusLineage?.highlightedEdgeIds.has(edge.id) ?? false;
+              return fromTask !== toTask && !isHighlighted;
+            })
+            .map(({ edge, path }) => {
+              const dimmed = focusLineage !== null;
+              return (
+                <path
+                  key={edge.id}
+                  d={path}
+                  fill="none"
+                  stroke="var(--color-edge)"
+                  strokeWidth={1}
+                  markerEnd="url(#tf-arrow-default)"
+                  opacity={dimmed ? (isHoverFocus ? 0.16 : 0.42) : 0.9}
+                  style={{ transition: 'opacity 160ms ease, stroke 160ms ease, stroke-width 160ms ease' }}
+                />
+              );
+            })}
+        </svg>
+
         {/* 1. Task Swimlanes */}
         {layout.lanes.map((lane) => {
           const isFocused = focusedTaskId === lane.taskId;
@@ -395,6 +479,7 @@ export function GraphCanvas({
                 top: lane.y,
                 width: lane.width,
                 height: lane.height,
+                zIndex: 1,
               }}
             >
               <div
@@ -406,6 +491,8 @@ export function GraphCanvas({
                   justifyContent: 'space-between',
                   gap: 10,
                   borderBottom: '1px solid var(--color-border)',
+                  background: 'var(--color-surface)',
+                  borderRadius: 'var(--radius-card) var(--radius-card) 0 0',
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
@@ -476,66 +563,28 @@ export function GraphCanvas({
           );
         })}
 
-        {/* 2. Structural Edges & Active Unlinked Cross-Reads (SVG Layer) */}
+        {/* 2. Same-Task & Highlighted Lineage Edges (above Task swimlanes, below Point cards) */}
         <svg
           width={layout.width}
           height={layout.height}
+          data-edge-layer="over-lanes"
           style={{
             position: 'absolute',
             inset: 0,
+            zIndex: 2,
             pointerEvents: 'none',
             overflow: 'visible',
           }}
         >
-          <defs>
-            <marker
-              id="tf-arrow-default"
-              viewBox="0 0 10 10"
-              refX="8.5"
-              refY="5"
-              markerWidth="5.5"
-              markerHeight="5.5"
-              orient="auto-start-reverse"
-            >
-              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--color-edge)" />
-            </marker>
-            <marker
-              id="tf-arrow-ink"
-              viewBox="0 0 10 10"
-              refX="8.5"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
-              orient="auto-start-reverse"
-            >
-              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--color-ink)" />
-            </marker>
-            <marker
-              id="tf-arrow-blast"
-              viewBox="0 0 10 10"
-              refX="8.5"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
-              orient="auto-start-reverse"
-            >
-              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--color-stale)" />
-            </marker>
-            <marker
-              id="tf-arrow-xread"
-              viewBox="0 0 10 10"
-              refX="8.5"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
-              orient="auto-start-reverse"
-            >
-              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--color-link)" />
-            </marker>
-          </defs>
-
           {/* ONE crisp 1px structural cubic bezier line per linked (A, B) pair */}
-          {layout.edges.map(({ edge, path }) => {
+          {layout.edges
+            .filter(({ edge }) => {
+              const fromTask = layout.nodesById.get(edge.fromPointId)?.taskId;
+              const toTask = layout.nodesById.get(edge.toPointId)?.taskId;
+              const isHighlighted = focusLineage?.highlightedEdgeIds.has(edge.id) ?? false;
+              return fromTask === toTask || isHighlighted;
+            })
+            .map(({ edge, path }) => {
             const isHighlighted =
               focusLineage?.highlightedEdgeIds.has(edge.id) ?? false;
             const isReadEdge = focusLineage?.readEdgeIds.has(edge.id) ?? false;

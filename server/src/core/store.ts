@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type {
-  CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, StoreLike,
+  CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, MovePointInput, MovePointResult, StoreLike,
   UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
@@ -13,11 +13,15 @@ import {
   type CrossReadRecord, type Edge, type Goal, type GoalGraphSnapshot, type HarnessKind,
   type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings,
 } from '../../../shared/types.ts';
-import { EdgeConflictError, wouldCreateCycle } from './graph.ts';
+import { EdgeConflictError, propagateStale, wouldCreateCycle } from './graph.ts';
+
+export class TargetGoalNotFoundError extends Error {}
+export class InvalidTargetTaskError extends Error {}
 
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
 const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage', 'upstreamVersions']);
+const goalFlags = ['autoAdvance', 'pinned', 'archived'] as const;
 const effortSet = new Set<string>(REASONING_EFFORTS);
 
 function parseEffort(value: unknown): ReasoningEffort | null {
@@ -31,7 +35,9 @@ function defaultEnvEffort(): ReasoningEffort {
 function hydrate<T>(row: Record<string, SQLOutputValue>): T {
   const { locked_by_human, pins_json, constraints_json, ...data }: Record<string, unknown> = row;
   if (locked_by_human !== undefined) data.lockedByHuman = Boolean(locked_by_human);
-  if (data.autoAdvance !== undefined) data.autoAdvance = Boolean(data.autoAdvance);
+  for (const key of goalFlags) {
+    if (data[key] !== undefined) data[key] = Boolean(data[key]);
+  }
   for (const key of jsonColumns) {
     if (typeof row[key] === 'string') data[key] = JSON.parse(row[key]);
   }
@@ -86,7 +92,8 @@ export class TrifoldStore implements StoreLike {
       CREATE TABLE IF NOT EXISTS goals (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
         cwd TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
-        autoAdvance INTEGER NOT NULL DEFAULT 0
+        autoAdvance INTEGER NOT NULL DEFAULT 0,
+        pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0
       ) STRICT;
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY, goalId TEXT NOT NULL REFERENCES goals ON DELETE CASCADE,
@@ -132,8 +139,8 @@ export class TrifoldStore implements StoreLike {
     `);
 
     const goalColumns = this.columns('goals');
-    if (!goalColumns.has('autoAdvance')) {
-      this.db.exec('ALTER TABLE goals ADD COLUMN autoAdvance INTEGER NOT NULL DEFAULT 0');
+    for (const key of goalFlags) {
+      if (!goalColumns.has(key)) this.db.exec(`ALTER TABLE goals ADD COLUMN ${key} INTEGER NOT NULL DEFAULT 0`);
     }
     if (goalColumns.has('version')) this.db.exec('ALTER TABLE goals DROP COLUMN version');
     const pointColumns = this.columns('points');
@@ -265,8 +272,8 @@ export class TrifoldStore implements StoreLike {
     for (const name of columns) {
       const value = input[name];
       if (value === undefined) continue;
-      if (name === 'lockedByHuman' || name === 'autoAdvance') {
-        fields.push(name === 'lockedByHuman' ? 'locked_by_human = ?' : 'autoAdvance = ?');
+      if (name === 'lockedByHuman' || goalFlags.some(key => key === name)) {
+        fields.push(name === 'lockedByHuman' ? 'locked_by_human = ?' : name + ' = ?');
         values.push(Number(value));
         continue;
       }
@@ -349,7 +356,7 @@ export class TrifoldStore implements StoreLike {
   }
 
   listGoals(): Goal[] {
-    return this.all('SELECT * FROM goals ORDER BY updatedAt DESC, rowid DESC');
+    return this.all('SELECT * FROM goals ORDER BY archived ASC, pinned DESC, updatedAt DESC, rowid DESC');
   }
 
   getGoal(key: string): Goal | null {
@@ -365,7 +372,7 @@ export class TrifoldStore implements StoreLike {
   }
 
   updateGoal(key: string, input: UpdateGoalInput): Goal | null {
-    return this.update<Goal>('goals', key, input, ['title', 'description', 'cwd', 'autoAdvance']);
+    return this.update<Goal>('goals', key, input, ['title', 'description', 'cwd', ...goalFlags]);
   }
 
   deleteGoal(key: string): boolean {
@@ -424,6 +431,43 @@ export class TrifoldStore implements StoreLike {
       'title', 'prompt', 'harness', 'model', 'lockedByHuman', 'taskId',
       'status', 'conclusion', 'pendingQuestion', 'staleReason',
     ], input.bumpVersion);
+  }
+
+  movePoint(pointId: string, input: MovePointInput): MovePointResult | null {
+    return this.transaction(() => {
+      const point = this.getPoint(pointId);
+      if (!point) return null;
+      const sourceGoalId = point.goalId;
+      const targetGoalId = input.targetGoalId ?? sourceGoalId;
+      if (!this.getGoal(targetGoalId)) {
+        throw new TargetGoalNotFoundError(`Target goal not found: ${targetGoalId}`);
+      }
+      let taskId = input.targetTaskId;
+      if (taskId === undefined) {
+        taskId = this.listTasks(targetGoalId)[0]?.id ?? this.createTask({ goalId: targetGoalId, title: '主线任务' }).id;
+      } else if (this.getTask(taskId)?.goalId !== targetGoalId) {
+        throw new InvalidTargetTaskError(`Task not found in target goal: ${taskId}`);
+      }
+
+      if (targetGoalId === sourceGoalId) {
+        return {
+          point: this.updatePoint(pointId, { taskId })!, sourceGoalId, targetGoalId,
+          removedEdgeCount: 0, staledPointIds: [],
+        };
+      }
+
+      const staledPointIds = propagateStale(this, pointId, `上游节点「${point.title}」已移出当前目标`);
+      const removed = this.db.prepare(`
+        DELETE FROM edges WHERE goal_id = ? AND (from_point_id = ? OR to_point_id = ?)
+      `).run(sourceGoalId, pointId, pointId);
+      this.db.prepare('DELETE FROM cross_reads WHERE callerPointId = ? OR targetPointId = ?').run(pointId, pointId);
+
+      // The composite runs → points foreign key is valid again once both updates complete.
+      this.db.exec('PRAGMA defer_foreign_keys = ON');
+      const moved = this.update<Point>('points', pointId, { goalId: targetGoalId, taskId }, ['goalId', 'taskId'])!;
+      this.db.prepare('UPDATE runs SET goalId = ? WHERE pointId = ?').run(targetGoalId, pointId);
+      return { point: moved, sourceGoalId, targetGoalId, removedEdgeCount: Number(removed.changes), staledPointIds };
+    });
   }
 
   updatePointRuntime(key: string, patch: UpdatePointRuntimeInput): Point | null {

@@ -1,16 +1,24 @@
 import { useState } from 'react';
 import {
+  Archive,
+  ArchiveRestore,
   Check,
+  ChevronDown,
+  ChevronRight,
   Download,
   FolderOpen,
   Moon,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   SlidersHorizontal,
   Sun,
   Trash2,
   X,
+  type LucideIcon,
 } from 'lucide-react';
+import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
 import {
   REASONING_EFFORTS,
   type Goal,
@@ -45,14 +53,7 @@ interface SidebarProps {
     description?: string;
     cwd?: string;
   }) => Promise<void>;
-  onUpdateGoal: (
-    goalId: string,
-    data: {
-      title?: string;
-      description?: string;
-      cwd?: string;
-    },
-  ) => Promise<void>;
+  onUpdateGoal: (goalId: string, data: UpdateGoalInput) => Promise<void>;
   onDeleteGoal: (goalId: string) => Promise<void>;
   tasks: Task[];
   points: Point[];
@@ -97,6 +98,20 @@ export function TrifoldLogo({ size = 20 }: { size?: number }) {
   );
 }
 
+function GoalAction({ icon: Icon, label, onClick, disabled }: {
+  icon: LucideIcon;
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <button type="button" className="tf-icon-btn" style={{ width: 24, height: 24 }}
+      aria-label={label} title={label} disabled={disabled} onClick={onClick}>
+      <Icon size={13} />
+    </button>
+  );
+}
+
 export function Sidebar({
   open,
   onCloseMobile,
@@ -133,6 +148,9 @@ export function Sidebar({
   const [editGoalDesc, setEditGoalDesc] = useState('');
   const [editGoalCwd, setEditGoalCwd] = useState('');
   const [savingGoal, setSavingGoal] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const activeGoals = goals.filter((g) => !g.archived).sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  const archivedGoals = goals.filter((g) => g.archived);
 
   const [confirmDeleteGoalId, setConfirmDeleteGoalId] = useState<string | null>(
     null,
@@ -185,6 +203,23 @@ export function Sidebar({
       setShowNewGoal(false);
     } finally {
       setCreatingGoal(false);
+    }
+  };
+
+  const selectGoal = (id: string) => {
+    onSelectGoal(id);
+    setConfirmDeleteGoalId(null);
+    onCloseMobile();
+  };
+
+  const changeGoalFlags = async (id: string, flags: Pick<UpdateGoalInput, 'pinned' | 'archived'>) => {
+    setSavingGoal(true);
+    try {
+      await onUpdateGoal(id, flags);
+    } catch {
+      // App reports the error and keeps the last confirmed flags.
+    } finally {
+      setSavingGoal(false);
     }
   };
 
@@ -610,7 +645,7 @@ export function Sidebar({
                   暂无目标
                 </div>
               ) : (
-                goals.map((g) => {
+                activeGoals.map((g) => {
                   const selected = g.id === selectedGoalId;
                   const isEditing = editingGoalId === g.id;
                   const isConfirmingDel = confirmDeleteGoalId === g.id;
@@ -716,11 +751,9 @@ export function Sidebar({
                     >
                       <button
                         type="button"
-                        onClick={() => {
-                          onSelectGoal(g.id);
-                          setConfirmDeleteGoalId(null);
-                          onCloseMobile();
-                        }}
+                        onClick={() => selectGoal(g.id)}
+                        title={g.title}
+                        aria-current={selected}
                         style={{
                           flex: 1,
                           minWidth: 0,
@@ -730,10 +763,11 @@ export function Sidebar({
                           padding: 0,
                           cursor: 'pointer',
                           display: 'flex',
-                          flexDirection: 'column',
-                          gap: 2,
+                          alignItems: 'center',
+                          gap: 5,
                         }}
                       >
+                        {g.pinned && <Pin size={12} aria-label="已置顶" style={{ flexShrink: 0, color: 'var(--color-muted)' }} />}
                         <span
                           className="tf-clamp-1"
                           style={{
@@ -749,26 +783,12 @@ export function Sidebar({
 
                       {selected && !isConfirmingDel && (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                          <button
-                            type="button"
-                            className="tf-icon-btn"
-                            style={{ width: 24, height: 24 }}
-                            onClick={() => beginEditGoal(g)}
-                            aria-label="编辑目标"
-                            title="编辑目标"
-                          >
-                            <Pencil size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="tf-icon-btn"
-                            style={{ width: 24, height: 24 }}
-                            onClick={() => setConfirmDeleteGoalId(g.id)}
-                            aria-label="删除目标"
-                            title="删除目标"
-                          >
-                            <Trash2 size={13} />
-                          </button>
+                          <GoalAction icon={g.pinned ? PinOff : Pin} label={g.pinned ? '取消置顶' : '置顶'}
+                            disabled={savingGoal} onClick={() => void changeGoalFlags(g.id, { pinned: !g.pinned })} />
+                          <GoalAction icon={Archive} label="归档" disabled={savingGoal}
+                            onClick={() => void changeGoalFlags(g.id, { archived: true })} />
+                          <GoalAction icon={Pencil} label="编辑目标" onClick={() => beginEditGoal(g)} />
+                          <GoalAction icon={Trash2} label="删除目标" onClick={() => setConfirmDeleteGoalId(g.id)} />
                         </div>
                       )}
 
@@ -800,6 +820,40 @@ export function Sidebar({
                     </div>
                   );
                 })
+              )}
+              {archivedGoals.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className="tf-btn tf-btn-sm tf-btn-ghost"
+                    style={{ justifyContent: 'flex-start', padding: '0 6px', marginTop: 4, color: 'var(--color-muted)' }}
+                    aria-expanded={archiveOpen}
+                    onClick={() => setArchiveOpen((open) => !open)}
+                  >
+                    {archiveOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    已归档 ({archivedGoals.length})
+                  </button>
+                  {archiveOpen && archivedGoals.map((g) => (
+                    <div key={g.id} style={{
+                      display: 'flex', alignItems: 'center', padding: '3px 8px 3px 24px',
+                      borderRadius: 'var(--radius-tight)',
+                      background: g.id === selectedGoalId ? 'var(--color-surface-soft)' : 'transparent',
+                    }}>
+                      <button
+                        type="button"
+                        title={g.title}
+                        aria-current={g.id === selectedGoalId}
+                        className="tf-btn tf-btn-sm tf-btn-ghost"
+                        style={{ flex: 1, minWidth: 0, justifyContent: 'flex-start', padding: 0, color: 'var(--color-muted)' }}
+                        onClick={() => selectGoal(g.id)}
+                      >
+                        <span className="tf-clamp-1">{g.title}</span>
+                      </button>
+                      <GoalAction icon={ArchiveRestore} label="取消归档" disabled={savingGoal}
+                        onClick={() => void changeGoalFlags(g.id, { archived: false })} />
+                    </div>
+                  ))}
+                </>
               )}
             </div>
           </section>

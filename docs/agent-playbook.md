@@ -16,7 +16,7 @@ All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), 
 #### Health, Events & Native Sessions
 | Method & Path | Query / Body | Response & Semantics |
 | --- | --- | --- |
-| `GET /api/health` | — | `200 { ok: true, harnesses: HarnessStatus[], settings: TrifoldSettings, dataDir }` — live binary detection (`codex`, `agy`), discovered local models, and persisted default settings (`defaultEffort` defaults to `'high'`). |
+| `GET /api/health` | — | `200 { ok: true, harnesses: HarnessStatus[], settings: TrifoldSettings, dataDir, activeRunCount: number, activeRunGoalIds: string[] }` — live binary detection (`codex`, `agy`), discovered local models, and persisted settings (`defaultEffort` defaults to `'high'`). The count includes all live runs across Goals, even if a Run record is missing. The list contains sorted, distinct Goal IDs from available records. |
 | `GET /api/settings` | — | `200 { settings: TrifoldSettings }` (`defaultEffort: "low"\|"medium"\|"high"\|"xhigh"`, `defaultModels: { codex?, agy? }`). |
 | `PATCH /api/settings` | `{ defaultEffort?, defaultModels?: { codex?: string\|null, agy?: string\|null } }` | `200 { settings, harnesses }`. Persists runtime defaults in SQLite (`null` clears a harness default model back to CLI auto-default). |
 | `GET /api/events` | `?goalId=<id>` (optional) | `text/event-stream` SSE. Immediate `heartbeat` frame, then 15s keepalive. Event `type`: `graph.changed`, `run.started`, `run.event`, `run.completed`, `session.cross_read`, `heartbeat`. |
@@ -26,9 +26,9 @@ All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), 
 #### Goals, Tasks, Points & Edges
 | Method & Path | Body / Params | Response & Side Effects |
 | --- | --- | --- |
-| `GET /api/goals` | — | `200 { goals: Goal[] }` ordered by `updatedAt DESC`. |
-| `POST /api/goals` | `{ title, description?, cwd? }` | `201 { goal }`. Auto-creates one default Task (`主线任务`). `cwd` defaults to server `process.cwd()`. New and migrated Goals default to `autoAdvance: false`. |
-| `PATCH /api/goals/:goalId` | `{ title?, description?, cwd?, autoAdvance?: boolean }` | `200 { goal, staledPointIds }`. Non-boolean `autoAdvance` returns 400. Sending `true` triggers a readiness check (§1.3). Changing `description` invalidates completed work goal-wide, subject to the gate rules below. |
+| `GET /api/goals` | — | `200 { goals: Goal[] }` includes archived Goals. Order: `archived ASC, pinned DESC, updatedAt DESC, rowid DESC`. |
+| `POST /api/goals` | `{ title, description?, cwd? }` | `201 { goal }`. Creates one default Task. `cwd` defaults to server `process.cwd()`. New Goals start with `autoAdvance`, `pinned` and `archived` all `false`. Migration defaults missing flags to `false`. |
+| `PATCH /api/goals/:goalId` | `{ title?, description?, cwd?, autoAdvance?: boolean, pinned?: boolean, archived?: boolean }` | `200 { goal, staledPointIds }`. Non-boolean flags or conflicting requests return 400 (see below). Sending `autoAdvance: true` triggers a readiness check (§1.3). Changing `description` invalidates completed work goal-wide, subject to the gate rules below. |
 | `DELETE /api/goals/:goalId` | — | `200 { ok: true }`. Cascades tasks, points, edges, runs, cross-reads. |
 | `GET /api/goals/:goalId/graph` | — | `200 GoalGraphSnapshot` (`goal`, `tasks`, `points`, `edges`, `runsByPoint`, `crossReads`, `liveRunIds`). |
 | `POST /api/goals/:goalId/tasks` | `{ title, description? }` | `201 { task }`. |
@@ -36,9 +36,19 @@ All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), 
 | `DELETE /api/tasks/:taskId` | — | `200 { ok: true }`. Cascades points in task. |
 | `POST /api/goals/:goalId/points` | `{ title, prompt?, taskId?, harness?, model?, lockedByHuman?, dependsOn? }` | `201 { point, edges }`. `prompt` defaults to `title`; `harness` defaults to `'codex'`; `lockedByHuman` defaults to `false` (must be boolean if sent); `dependsOn` creates edges atomically (409 on cycle/duplicate). |
 | `PATCH /api/points/:pointId` | `UpdatePointInput` (`title?`, `prompt?`, `lockedByHuman?`, `harness?`, `model?`, `status?`, `conclusion?`, `pendingQuestion?`, `staleReason?`, `taskId?`) | `200 { point, staledPointIds }`. Changing `prompt` auto-sets `lockedByHuman: true` (unless explicitly passed), marks `done` self `stale` (if conclusion/status not also changed), bumps `version`, and propagates `stale` downstream. Changing `conclusion` also bumps `version` and propagates `stale`. |
+| `POST /api/points/:pointId/move` | `{ targetGoalId?: string, targetTaskId?: string }` | `200 { point, sourceGoalId, targetGoalId, removedEdgeCount, staledPointIds }`. Supply at least one destination ID. See move rules below. |
 | `DELETE /api/points/:pointId` | — | Stops any active run first, then deletes point (`200 { ok: true }`). |
 | `POST /api/goals/:goalId/edges` | `{ fromPointId, toPointId }` | `201 { edge }` ("`toPoint` builds on `fromPoint`"). Returns `409` on cycle, self-edge, or duplicate pair. |
 | `DELETE /api/edges/:edgeId` | — | `200 { ok: true }`. |
+
+**Pinning and archiving (V0.6).** Setting `Goal.archived` to `true` clears `Goal.pinned` and `Goal.autoAdvance` without stopping live workers. Setting `pinned: true` restores an archived Goal. Sending both `pinned: true` and `archived: true` returns 400. The server also rejects `autoAdvance: true` if the Goal is already archived or the request archives it. Restore first with `{"archived":false}` or `{"pinned":true}`, then explicitly enable auto-advance in a separate PATCH if authorized.
+
+**Moving a Point (V0.6).** Both IDs must be non-empty strings when supplied. Omitting `targetGoalId` means the current Goal, not the Goal of the supplied Task. Omitting `targetTaskId` selects the destination's first Task or creates a default Task if none exists. Missing or invalid input and a missing or mismatched Task return 400. A missing Point or destination Goal returns 404. A `running` Point or any Point with an `activeRunId` returns 409, even after an early commit.
+
+- **Same Goal:** Only the Task and update time change. Edges, cross-reads and Runs remain intact. The response reports `removedEdgeCount: 0` and `staledPointIds: []`.
+- **Different Goal:** One transaction marks completed source descendants stale under the usual gate rules, removes all incoming and outgoing edges and cross-reads involving the Point, and moves the Point and its Runs to the destination. The Point keeps its ID, status, version, human lock and native session. The response counts removed edges, not cross-reads. Check `staledPointIds` in the source Goal and recreate any needed dependencies in the destination.
+
+Each affected Goal receives a `graph.changed` event after commit. Moving a Point does not start a run. If the retained session contains the old Goal's brief, use `mode: "fresh"` to supply the new context (§1.2).
 
 #### Transactional Patching, Planning & Native Import
 | Method & Path | Body | Response & Semantics |
@@ -105,7 +115,7 @@ Upstream delivery mode (`UpstreamContextItem.delivery`) for each direct upstream
 | `append_upstream` / `fork_upstream` | Inherited source reference, new Point brief, Task when crossing Tasks, and cards for other direct inputs. |
 | `resume_self` | Short continuation cue and only new or changed direct cards since the latest successful run in this session. Without a matching run, send all direct cards. Keep all direct inputs in the version snapshot. |
 
-**Prefix reuse.** Ordinary inheritance and resume skip the Goal, cwd and tool hints to avoid resending large briefs. An imported prefix (`native_import` or `sessionVersion: 0`) lacks Trifold context, so supply the current Goal, cwd, Task and conditional tool hints. Otherwise, resend the latest Goal only if the target or selected upstream has `staleReason === "目标描述已变更"`. This does not replay unchanged cards. Use `fresh` if the prefix may be outdated and that reason is absent. Sync deltas, extra instructions and failure recovery still apply.
+**Prefix reuse.** Ordinary inheritance and resume skip the Goal, cwd and tool hints to avoid resending large briefs. An imported prefix (`native_import` or `sessionVersion: 0`) lacks Trifold context, so supply the current Goal, cwd, Task and conditional tool hints. Otherwise, resend the latest Goal only if the target or selected upstream's `staleReason` exactly matches the Goal-description change marker in the [context compiler](../server/src/core/context-compiler.ts). This does not replay unchanged cards. Use `fresh` if the prefix may be outdated and that reason is absent. Sync deltas, extra instructions and failure recovery still apply.
 
 **Decision synchronization.** A native session represents `Point.sessionVersion`; answering a gate or editing a brief does not advance this marker. Fork/append inserts a high-priority `[SYNC DELTA …]` block if the inherited version is unknown, older than the point, or the conclusion is a human edit. Resume checks the current point similarly (unknown version requires revision beyond v1 or a human edit). Inspect `upstreams[].hasSyncDelta`, `syncDeltaReason` and `hasSelfSyncDelta`. The latest brief, summary, highlights and artifacts in that block take precedence over conflicting inherited history.
 
@@ -288,23 +298,31 @@ Live RSI state lives in `~/.trifold/trifold.sqlite` and `~/.trifold/runs/`.
 Modifying `server/`, `shared/`, `bin/`, or `web/` does **not** hot-reload a running `npm start` / `trifold serve` instance. Restarting mid-run kills child processes and causes `reconcileOrphanedRuns()` to mark active runs `interrupted` and their Points `failed`.
 
 Execute this exact sequence when updating the live RSI server:
-1. **Drain live runs**: Check `GET http://127.0.0.1:4319/api/goals/<goalId>/graph` and confirm `liveRunIds` is `[]` (no active worker runs across any goal).
+1. **Drain live runs**: Wait for `GET /api/health` to report `activeRunCount: 0` and recheck immediately before the swap. An empty `activeRunGoalIds` list alone is not sufficient. On older servers without the count, check that `liveRunIds` is empty in `GET /api/goals/<goalId>/graph` for every Goal, including archived ones.
 2. **Run all verification gates**:
    ```bash
    npm run typecheck && npm test && npm run build:web
    ```
-   Do not restart the live server if any gate fails.
+   For any `web/**` change, also run the [browser gate](#browser-gate) immediately after the build. Do not restart the live server if any required gate fails.
 3. **Isolated smoke test**: Boot the updated code on a temp `TRIFOLD_DATA_DIR` and non-4319 `TRIFOLD_PORT`; verify `GET /api/health` returns `200 { ok: true, ... }`, `GET /` serves the rebuilt `dist/web/index.html`, and `POST /api/goals` + `GET /api/goals/:id/graph` succeed; then stop the smoke server and delete the temp dir.
 4. **Graceful live swap**: Send `SIGTERM` to the live `:4319` Trifold server process, wait for port `4319` to release, and start the new instance (`npm start` or `node bin/trifold.mjs serve`).
 5. **Post-restart integrity check**: Confirm `GET http://127.0.0.1:4319/api/health` is `ok: true` and `GET http://127.0.0.1:4319/api/goals/<goalId>/graph` shows intact Points with zero unexpected `failed`/`interrupted` transitions.
 
 Note: Frontend-only edits (`web/**`) require `npm run build:web` to update `dist/web/`; because `serveStatic` reads `dist/web/` from disk per request, a server restart is only strictly required for `server/`, `shared/`, or `bin/` changes.
 
+#### Browser gate
+
+Run `npm run build:web && npm run verify:ui` for **every change under `web/**`**. CI runs this gate after the production build. Install Chrome or Chromium on the host. Set `CHROME_PATH` to its executable if it is not in the standard macOS location or on `PATH`.
+
+The check serves `dist/web` on ephemeral loopback ports with disposable data and a fresh Chrome profile. It exercises the canvas, sidebar, drawers, session paging, views and dialogs at 1440×900, 1080×760 and 390×844. It checks Markdown and math rendering, button and panel geometry, console errors, uncaught exceptions and HTTP errors. No live server, native sessions or paid runs are required.
+
+On failure, report the viewport, UI state, selector and measured dimensions. If the execution sandbox blocks Chrome, run the same gate on a capable host before sign-off; a syntax check or unit test cannot substitute for browser verification.
+
 ### 3.4 End-to-End Verification & Public-Safety Pre-Push Checklist
 
 Before committing or pushing any RSI milestone to a public repository:
 
-1. **Build & test gates**: `npm run typecheck && npm test && npm run build:web` all exit `0`.
+1. **Build & test gates**: `npm run typecheck && npm test && npm run build:web` all exit `0`. For `web/**` changes, `npm run verify:ui` must also exit `0`.
 2. **Git cleanliness**: `git status --short` contains only intended tracked deliverables; no temp files, logs, `.sqlite`, or unintended edits outside Point ownership.
 3. **Public-safety grep audit** across tracked diff and `package-lock.json`:
    - Zero hardcoded private/internal model identifiers.

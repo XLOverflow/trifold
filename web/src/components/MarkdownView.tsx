@@ -1,203 +1,131 @@
-import { Fragment, type ReactNode } from 'react';
+import { memo } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import { fromMarkdown } from 'mdast-util-from-markdown';
+import { visit } from 'unist-util-visit';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
 
-const inlinePattern =
-  /`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|\[([^\]]+)\]\(([^\s)]+)\)/g;
+function normalizeProse(
+  text: string,
+  displayBlocks: boolean,
+  startsLine: boolean,
+  endsLine: boolean,
+): string {
+  const normalized = text.replace(
+    /\\\\|\\\(((?:[^\\]|\\.)*?)\\\)|\\\[((?:[^\\]|\\.)*?)\\\]/g,
+    (token, inline, display, matchOffset: number) => {
+      if (inline !== undefined) return `$${inline}$`;
+      if (display !== undefined) {
+        if (displayBlocks && display.includes('\n')) {
+          const prevNl = text.lastIndexOf('\n', matchOffset - 1);
+          const atStart =
+            (prevNl >= 0 || startsLine) && /^ {0,3}$/.test(text.slice(prevNl + 1, matchOffset));
+          const after = matchOffset + token.length;
+          const nextNl = text.indexOf('\n', after);
+          const tail = nextNl >= 0 ? text.slice(after, nextNl) : text.slice(after);
+          const atEnd = (nextNl >= 0 || endsLine) && /^[ \t]*\r?$/.test(tail);
+          if (atStart && atEnd) return `$$\n${display.trim()}\n$$`;
+          return `$$${display.replace(/\s*\n\s*/g, ' ').trim()}$$`;
+        }
+        return `$$${display}$$`;
+      }
+      return token;
+    },
+  );
+  // remark-math requires standalone opening and closing fences for display math.
+  if (!displayBlocks) return normalized;
+  return normalized.replace(
+    /^ {0,3}\$\$(.+?)\$\$[ \t]*$/gm,
+    (match, body, matchOffset: number) => {
+      const atStart = matchOffset > 0 || startsLine;
+      const atEnd = matchOffset + match.length < normalized.length || endsLine;
+      return atStart && atEnd ? `$$\n${body}\n$$` : match;
+    },
+  );
+}
+
+export function normalizeMathDelimiters(text: string, displayBlocks = false): string {
+  if (!text.includes('\\(') && !text.includes('\\[') && !(displayBlocks && text.includes('$$'))) return text;
+
+  // Use CommonMark source offsets, not reconstructed code values: fence lengths,
+  // indentation, nested containers and line endings must survive byte-for-byte.
+  let result = '';
+  let offset = 0;
+  const sliceEndsLine = (pos: number) => pos === text.length || text[pos] === '\n' || text[pos] === '\r';
+  const sliceStartsLine = (pos: number) => pos === 0 || text[pos - 1] === '\n';
+  visit(fromMarkdown(text), ['code', 'inlineCode'], ({ position }) => {
+    const start = position?.start.offset;
+    const end = position?.end.offset;
+    if (start === undefined || end === undefined) return;
+    result +=
+      normalizeProse(text.slice(offset, start), displayBlocks, sliceStartsLine(offset), sliceEndsLine(start)) +
+      text.slice(start, end);
+    offset = end;
+  });
+  return result + normalizeProse(text.slice(offset), displayBlocks, sliceStartsLine(offset), true);
+}
 
 export function markdownPreview(text: string): string {
-  return text.trim().split('\n', 1)[0]!
-    .replace(/^(?:#{1,6}|>|[-*])\s+/, '')
-    .replace(inlinePattern, (token, label) => {
-      if (label) return label;
-      const marker = token.startsWith('**') || token.startsWith('__') ? 2 : 1;
-      return token.slice(marker, -marker);
-    });
+  for (const [line] of text.matchAll(/[^\r\n]+/g)) {
+    const content = line.trim();
+    if (!content || /^(?:\$\$|\\[\[\]]|[`~]{3,}.*|[ |:-]+)$/.test(content)) continue;
+    return content
+      .replace(/^(?:(?:#{1,6}|>|[-*+]|\d+[.)])\s+)+/, '')
+      .replace(/\s+#+$/, '')
+      .replace(/!?\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/\\[()[\]]/g, '')
+      .replace(/\|/g, ' ')
+      .replace(/(\$\$?|\*\*?|__|~~)(.+?)\1/g, '$2')
+      .replace(/\b_([^_]+)_\b/g, '$1')
+      .replace(/`+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  return '';
 }
 
-function renderInline(text: string): ReactNode[] {
-  // Tokenize inline code, emphasis, and links safely without dangerouslySetInnerHTML.
-  const nodes: ReactNode[] = [];
-  let lastIndex = 0;
-  let key = 0;
-
-  for (const match of text.matchAll(inlinePattern)) {
-    if (match.index > lastIndex) {
-      nodes.push(<Fragment key={key++}>{text.slice(lastIndex, match.index)}</Fragment>);
+const components: Components = {
+  table: ({ children }) => <div className="tf-md-table-wrap"><table>{children}</table></div>,
+  a: ({ href, children, node }) => {
+    if (href && /^https?:\/\//i.test(href)) {
+      return <a href={href} target="_blank" rel="noopener noreferrer" className="tf-md-link">{children}</a>;
     }
-    const [token, label, target] = match;
-    if (token.startsWith('`') && token.endsWith('`')) {
-      nodes.push(
-        <code key={key++} className="tf-md-code">
-          {token.slice(1, -1)}
-        </code>,
-      );
-    } else if (
-      (token.startsWith('**') && token.endsWith('**')) ||
-      (token.startsWith('__') && token.endsWith('__'))
-    ) {
-      nodes.push(<strong key={key++}>{renderInline(token.slice(2, -2))}</strong>);
-    } else if (token.startsWith('*') && token.endsWith('*')) {
-      nodes.push(<em key={key++}>{renderInline(token.slice(1, -1))}</em>);
-    } else if (target && /^https?:\/\//i.test(target)) {
-      nodes.push(
-        <a
-          key={key++}
-          href={target}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="tf-md-link"
-        >
-          {label}
-        </a>,
-      );
-    } else if (label && target && !/^(?:[a-z][a-z0-9+.-]*:|[/?#])/i.test(target)) {
-      nodes.push(
-        <code key={key++} className="tf-md-code" title={target}>
-          {label.replace(/^`([^`]+)`$/, '$1')}
-        </code>,
-      );
-    } else {
-      nodes.push(<Fragment key={key++}>{token}</Fragment>);
+    if (href && !/^(?:[a-z][\w+.-]*:|[/?#])/i.test(href)) {
+      const label = node?.children[0];
+      const code = label?.type === 'element' && label.tagName === 'code' && node?.children.length === 1
+        ? label.children[0] : null;
+      return <code className="tf-md-code" title={href}>{code?.type === 'text' ? code.value : children}</code>;
     }
-    lastIndex = match.index + token.length;
-  }
+    return <>{children}</>;
+  },
+  img: ({ alt }) => <>{alt}</>,
+  code: ({ className, children }) => <code className={className || 'tf-md-code'}>{children}</code>,
+  pre: ({ children }) => <pre className="tf-md-pre tf-mono">{children}</pre>,
+  blockquote: ({ children }) => <blockquote className="tf-md-quote">{children}</blockquote>,
+  p: ({ children }) => <p className="tf-md-p">{children}</p>,
+  hr: () => <hr className="tf-md-hr" />,
+  ul: ({ children }) => <ul className="tf-md-list">{children}</ul>,
+  ol: ({ children, start }) => <ol className="tf-md-list" start={start}>{children}</ol>,
+  h1: ({ children }) => <h1 className="tf-md-h tf-md-h1">{children}</h1>,
+  h2: ({ children }) => <h2 className="tf-md-h tf-md-h2">{children}</h2>,
+  h3: ({ children }) => <h3 className="tf-md-h tf-md-h3">{children}</h3>,
+  h4: ({ children }) => <h4 className="tf-md-h tf-md-h4">{children}</h4>,
+  h5: ({ children }) => <h5 className="tf-md-h">{children}</h5>,
+  h6: ({ children }) => <h6 className="tf-md-h">{children}</h6>,
+};
 
-  if (lastIndex < text.length) {
-    nodes.push(<Fragment key={key++}>{text.slice(lastIndex)}</Fragment>);
-  }
-  return nodes;
-}
-
-export function MarkdownView({ text, className }: { text: string; className?: string }) {
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  const blocks: ReactNode[] = [];
-  let i = 0;
-  let key = 0;
-
-  while (i < lines.length) {
-    const line = lines[i]!;
-    if (!line.trim()) {
-      i++;
-      continue;
-    }
-
-    // Fenced code block
-    const fenceMatch = line.match(/^```(\S*)\s*$/);
-    if (fenceMatch) {
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i]!)) {
-        codeLines.push(lines[i]!);
-        i++;
-      }
-      if (i < lines.length) i++;
-      blocks.push(
-        <pre key={key++} className="tf-md-pre tf-mono">
-          <code>{codeLines.join('\n')}</code>
-        </pre>,
-      );
-      continue;
-    }
-
-    // Heading (# .. ####)
-    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
-    if (headingMatch) {
-      const level = headingMatch[1]!.length;
-      blocks.push(
-        <div key={key++} className={`tf-md-h tf-md-h${level}`}>
-          {renderInline(headingMatch[2]!.trim())}
-        </div>,
-      );
-      i++;
-      continue;
-    }
-
-    // Horizontal rule
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(line.trim())) {
-      blocks.push(<hr key={key++} className="tf-md-hr" />);
-      i++;
-      continue;
-    }
-
-    // Blockquote
-    if (/^\s*>\s?/.test(line)) {
-      const quoteLines: string[] = [];
-      while (i < lines.length && /^\s*>\s?/.test(lines[i]!)) {
-        quoteLines.push(lines[i]!.replace(/^\s*>\s?/, ''));
-        i++;
-      }
-      blocks.push(
-        <blockquote key={key++} className="tf-md-quote">
-          {quoteLines.map((q, idx) => (
-            <div key={idx}>{renderInline(q)}</div>
-          ))}
-        </blockquote>,
-      );
-      continue;
-    }
-
-    // Unordered list
-    if (/^\s*[-*•]\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i]!)) {
-        items.push(lines[i]!.replace(/^\s*[-*•]\s+/, ''));
-        i++;
-      }
-      blocks.push(
-        <ul key={key++} className="tf-md-list">
-          {items.map((item, idx) => (
-            <li key={idx}>{renderInline(item)}</li>
-          ))}
-        </ul>,
-      );
-      continue;
-    }
-
-    // Ordered list (1. / 2. / ① ②)
-    if (/^\s*(\d+[.)]|[①②③④⑤⑥⑦⑧⑨⑩])\s*/.test(line)) {
-      const items: { marker: string; body: string }[] = [];
-      while (i < lines.length && /^\s*(\d+[.)]|[①②③④⑤⑥⑦⑧⑨⑩])\s*/.test(lines[i]!)) {
-        const m = lines[i]!.match(/^\s*(\d+[.)]|[①②③④⑤⑥⑦⑧⑨⑩])\s*(.*)$/)!;
-        items.push({ marker: m[1]!, body: m[2]! });
-        i++;
-      }
-      blocks.push(
-        <div key={key++} className="tf-md-olist">
-          {items.map((item, idx) => (
-            <div key={idx} className="tf-md-oitem">
-              <span className="tf-md-omarker tf-mono">{item.marker}</span>
-              <span>{renderInline(item.body)}</span>
-            </div>
-          ))}
-        </div>,
-      );
-      continue;
-    }
-
-    // Paragraph (consume contiguous plain lines until blank or block starter)
-    const paraLines: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i]!.trim() !== '' &&
-      !/^```/.test(lines[i]!) &&
-      !/^#{1,4}\s+/.test(lines[i]!) &&
-      !/^\s*>\s?/.test(lines[i]!) &&
-      !/^\s*[-*•]\s+/.test(lines[i]!) &&
-      !/^\s*(\d+[.)]|[①②③④⑤⑥⑦⑧⑨⑩])\s*/.test(lines[i]!)
-    ) {
-      paraLines.push(lines[i]!);
-      i++;
-    }
-    blocks.push(
-      <p key={key++} className="tf-md-p">
-        {paraLines.map((pl, idx) => (
-          <Fragment key={idx}>
-            {idx > 0 && <br />}
-            {renderInline(pl)}
-          </Fragment>
-        ))}
-      </p>,
-    );
-  }
-
-  return <div className={className ? `tf-md ${className}` : 'tf-md'}>{blocks}</div>;
-}
+export const MarkdownView = memo(function MarkdownView({ text, className }: { text: string; className?: string }) {
+  return (
+    <div className={className ? `tf-md ${className}` : 'tf-md'}>
+      <ReactMarkdown
+        components={components}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: false }]]}
+      >
+        {normalizeMathDelimiters(text, true)}
+      </ReactMarkdown>
+    </div>
+  );
+});

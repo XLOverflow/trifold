@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
+import type { MovePointInput, MovePointResult, UpdateGoalInput } from '../../../shared/interfaces.ts';
 import type {
   Edge,
   Goal,
@@ -26,6 +26,8 @@ export interface HealthResponse {
   harnesses: HarnessStatus[];
   settings?: TrifoldSettings;
   dataDir: string;
+  activeRunCount?: number;
+  activeRunGoalIds?: string[];
 }
 
 export class ApiError extends Error {
@@ -199,6 +201,13 @@ export function updatePoint(
       body: JSON.stringify(body),
     },
   );
+}
+
+export function movePoint(pointId: string, body: MovePointInput): Promise<MovePointResult> {
+  return requestJson<MovePointResult>(`/api/points/${encodeURIComponent(pointId)}/move`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
 }
 
 export function deletePoint(pointId: string): Promise<{ ok: true }> {

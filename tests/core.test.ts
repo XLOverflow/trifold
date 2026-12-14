@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { ServerResponse, IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
@@ -39,7 +40,7 @@ function fixture(t: TestContext) {
     goalId, taskId: task.id, title, prompt: 'Study ' + title, dependsOn: parents.map(p => p.id),
   }).point;
   const run = (p: Point) => store.createRun({
-    goalId, pointId: p.id, model: 'test', harness: p.harness, mode: 'fresh',
+    goalId: p.goalId, pointId: p.id, model: 'test', harness: p.harness, mode: 'fresh',
     eventsPath: join(store.runsDir, p.id, 'events.jsonl'), compiledPrompt: 'Analyze',
   });
   return { store, goal, goalId, task, point, run };
@@ -476,6 +477,66 @@ test('imported sessions receive the missing Trifold context on resume and inheri
   assert.ok(editedInherit.compiledPrompt.includes('Human-locked new directive on imported point'));
 });
 
+test('Markdown math delimiters preserve code and prices; previews are one clean line', () => {
+  const code = [
+    '`\\(inline\\)`', '``a ` \\[b\\]``', '```ts\r\nconst q = "\\(literal\\)";\r\n```',
+    '~~~~\n\\[literal\\]\n~~~~', '> ```\n> \\(literal\\)\n> ```',
+    '>     \\(quoted-indented\\)', '-     console.log("\\(list-indented\\)")',
+  ].join('\n\n');
+  const displayWithInlineCode = '\\[x\\] `test`\n\nNext paragraph\n\n```ts\nconst a = "\\(literal\\)";\n```';
+  const multilineWithInlineCode = '\\[\nx\n\\] `test`\n\nAfter multiline\n\n```ts\nconst b = "\\(kept\\)";\n```';
+  const cases: Array<[string, string, string, boolean?]> = [
+    ['normalizeMathDelimiters', 'Price $100, \\(q\\) and \\[q+B\\le Q\\]', 'Price $100, $q$ and $$q+B\\le Q$$'],
+    ['normalizeMathDelimiters', `\\(a\\)\n\n${code}\n\n\\[b\\]`, `$a$\n\n${code}\n\n$$b$$`],
+    ['normalizeMathDelimiters', '>     \\(quoted-only\\)', '>     \\(quoted-only\\)', true],
+    ['normalizeMathDelimiters', '-     console.log("\\(list-only\\)")', '-     console.log("\\(list-only\\)")', true],
+    ['normalizeMathDelimiters', displayWithInlineCode, '$$x$$ `test`\n\nNext paragraph\n\n```ts\nconst a = "\\(literal\\)";\n```', true],
+    ['normalizeMathDelimiters', multilineWithInlineCode, '$$x$$ `test`\n\nAfter multiline\n\n```ts\nconst b = "\\(kept\\)";\n```', true],
+    ['normalizeMathDelimiters', '\\(unclosed and $x^2$', '\\(unclosed and $x^2$'],
+    ['markdownPreview', '## **Risk** [risk.rs](./src/risk.rs) \\(q\\) $x^2$\nmore', 'Risk risk.rs q x^2'],
+    ['markdownPreview', '| `symbol` | ~~old~~ |\n|---|---:|\n| ABC | 1 |', 'symbol old'],
+    ['markdownPreview', '$$\na+b=c\n$$', 'a+b=c'],
+  ];
+  // Node's type stripper cannot load TSX or CSS. Load the actual exports in the web toolchain.
+  const output = execFileSync(process.execPath, ['--input-type=module', '--eval', `
+    import { createServer } from 'vite';
+    import { createElement } from 'react';
+    import { renderToStaticMarkup } from 'react-dom/server';
+    import { readFileSync } from 'node:fs';
+    const vite = await createServer({
+      configFile: false, esbuild: { jsx: 'automatic' }, optimizeDeps: { noDiscovery: true },
+      server: { middlewareMode: true, hmr: false, watch: null },
+    });
+    try {
+      const helpers = await vite.ssrLoadModule('/src/components/MarkdownView.tsx');
+      const { cases: items, ssrInput } = JSON.parse(readFileSync(0, 'utf8'));
+      const values = items.map(([name, text, , displayBlocks]) =>
+        displayBlocks === undefined ? helpers[name](text) : helpers[name](text, displayBlocks),
+      );
+      const html = renderToStaticMarkup(createElement(helpers.MarkdownView, { text: ssrInput }));
+      process.stdout.write(JSON.stringify({ values, html }));
+    } finally {
+      await vite.close();
+    }
+  `], {
+    cwd: new URL('../web/', import.meta.url),
+    input: JSON.stringify({
+      cases,
+      ssrInput: [displayWithInlineCode, multilineWithInlineCode, '>     \\(foo\\)', '-     console.log("\\(x\\)")'].join('\n\n'),
+    }),
+    encoding: 'utf8',
+  });
+  const parsed = JSON.parse(output) as { values: string[]; html: string };
+  assert.deepEqual(parsed.values, cases.map(([, , expected]) => expected));
+  assert.ok(!parsed.html.includes('katex-error'), parsed.html);
+  assert.ok(parsed.html.includes('Next paragraph'), parsed.html);
+  assert.ok(parsed.html.includes('After multiline'), parsed.html);
+  assert.ok(parsed.html.includes('\\(literal\\)'), parsed.html);
+  assert.ok(parsed.html.includes('\\(kept\\)'), parsed.html);
+  assert.ok(parsed.html.includes('\\(foo\\)'), parsed.html);
+  assert.ok(parsed.html.includes('\\(x\\)'), parsed.html);
+});
+
 test('timeline error count has its own scoped label even without tool calls', () => {
   // The stdlib suite cannot load React/TSX; check the independent JSX label contract.
   const drawer = readFileSync(new URL('../web/src/components/PointDrawer.tsx', import.meta.url), 'utf8');
@@ -626,6 +687,8 @@ test('V0.1 migration folds briefs once, deduplicates edges and preserves runs an
   const snapshot = store.getGoalGraphSnapshot('g', [])!;
   store.close();
   assert.equal(snapshot.goal.autoAdvance, false);
+  assert.equal(snapshot.goal.pinned, false);
+  assert.equal(snapshot.goal.archived, false);
   assert.equal(snapshot.goal.description, 'Plan\n\n核心原则：\n- No network');
   assert.ok(!('constraints_json' in snapshot.goal));
   const [a, b, c] = snapshot.points;
@@ -717,6 +780,29 @@ function apiFixture(
   return { ...setup, request, runner, eventBus };
 }
 
+test('GET /api/health counts live runs globally and lists sorted, distinct Goal IDs', async t => {
+  const { store, goalId, point, run, runner, request } = apiFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => []);
+  const { goal } = await request('POST', 'goals', { title: 'Other' }, 201);
+  const { point: other } = await request('POST', `goals/${goal.id}/points`, { title: 'C' }, 201);
+  const runs = [run(point('A')), run(point('B')), run(other)];
+
+  const idle = await request('GET', 'health');
+  assert.equal(idle.activeRunCount, 0);
+  assert.deepEqual(idle.activeRunGoalIds, []);
+
+  runs.sort((a, b) => b.goalId.localeCompare(a.goalId));
+  t.mock.method(runner, 'getLiveRunIds', () => runs.map(r => r.id));
+  const active = await request('GET', 'health');
+  assert.equal(active.activeRunCount, 3);
+  assert.deepEqual(active.activeRunGoalIds, [goalId, goal.id].sort());
+
+  store.deleteGoal(goal.id);
+  const exiting = await request('GET', 'health');
+  assert.equal(exiting.activeRunCount, 3);
+  assert.deepEqual(exiting.activeRunGoalIds, [goalId]);
+});
+
 test('system pick-directory validates initialPath, returns chosen or cancelled result, and maps unavailable to 501', async t => {
   const seen: Array<string | undefined> = [];
   let mode: 'ok' | 'cancel' | 'unavailable' = 'ok';
@@ -742,19 +828,170 @@ test('system pick-directory validates initialPath, returns chosen or cancelled r
   assert.match(unavailable.error, /unavailable/i);
 });
 
-test('Goal autoAdvance defaults off and PATCH accepts only booleans without partial writes', async t => {
+test('Goal flags default off and PATCH accepts only booleans without partial writes', async t => {
   const { goal, store, request } = apiFixture(t);
   const path = 'goals/' + goal.id;
-  assert.equal(goal.autoAdvance, false);
-  for (const autoAdvance of ['true', 1, null, [], {}]) {
-    await request('PATCH', path, { autoAdvance, title: 'invalid' }, 400);
-    assert.deepEqual(store.getGoal(goal.id), goal);
+  for (const flag of ['autoAdvance', 'pinned', 'archived'] as const) {
+    assert.equal(goal[flag], false);
+    const before = store.getGoal(goal.id);
+    for (const value of ['true', 1, null, [], {}]) {
+      await request('PATCH', path, { [flag]: value, title: 'invalid' }, 400);
+      assert.deepEqual(store.getGoal(goal.id), before);
+    }
+    for (const value of [true, false]) {
+      const result = await request('PATCH', path, { [flag]: value });
+      assert.equal(result.goal[flag], value);
+      assert.equal(store.getGoal(goal.id)?.[flag], value);
+    }
   }
-  for (const autoAdvance of [true, false]) {
-    const result = await request('PATCH', path, { autoAdvance });
-    assert.equal(result.goal.autoAdvance, autoAdvance);
-    assert.equal(store.getGoal(goal.id)?.autoAdvance, autoAdvance);
+});
+
+test('listGoals puts pinned Goals first and archived Goals last, then sorts by recency', t => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const { store, goalId } = fixture(t);
+  const pinned = store.createGoal({ title: 'Backlog' });
+  const older = store.createGoal({ title: 'Older' });
+  const archived = store.createGoal({ title: 'Previous release' });
+  store.updateGoal(pinned.id, { pinned: true });
+  t.mock.timers.tick(1000);
+  store.updateGoal(goalId, { title: 'Recently edited' });
+  t.mock.timers.tick(1000);
+  store.updateGoal(archived.id, { archived: true });
+  assert.deepEqual(store.listGoals().map(g => g.id), [pinned.id, goalId, older.id, archived.id]);
+});
+
+test('Goal PATCH enforces archive conflicts and pinning restores without enabling autoAdvance', async t => {
+  const { store, goal, request } = apiFixture(t);
+  const path = 'goals/' + goal.id;
+  await request('PATCH', path, { pinned: true, archived: true }, 400);
+  await request('PATCH', path, { autoAdvance: true, archived: true }, 400);
+  assert.deepEqual(store.getGoal(goal.id), goal);
+
+  const { goal: active } = await request('PATCH', path, { pinned: true, autoAdvance: true });
+  assert.deepEqual([active.pinned, active.autoAdvance], [true, true]);
+  const { goal: archived } = await request('PATCH', path, { archived: true });
+  assert.deepEqual([archived.archived, archived.pinned, archived.autoAdvance], [true, false, false]);
+  await request('PATCH', path, { autoAdvance: true }, 400);
+  await request('PATCH', path, { archived: false, autoAdvance: true }, 400);
+  assert.deepEqual(store.getGoal(goal.id), archived);
+
+  const { goal: restored } = await request('PATCH', path, { pinned: true });
+  assert.deepEqual([restored.archived, restored.pinned, restored.autoAdvance], [false, true, false]);
+  assert.deepEqual(store.getGoal(goal.id), restored);
+});
+
+function moveFixture(t: TestContext) {
+  const api = apiFixture(t);
+  const { store, point, run, goalId } = api;
+  const a = point('Input'), b = point('Work', a), c = point('Output', b);
+  const pending = point('Pending', c), end = point('End', pending);
+  for (const p of [a, c, end]) store.updatePoint(p.id, { status: 'done', conclusion });
+  store.updateRun(run(b).id, { status: 'failed' });
+  const last = store.updateRun(run(b).id, { status: 'done', usage: { inputTokens: 12 } })!;
+  store.updatePoint(b.id, { lockedByHuman: true });
+  const moving = store.updatePointRuntime(b.id, {
+    status: 'done', conclusion, lastRunId: last.id, nativeSessionId: 'session', sessionVersion: b.version,
+  })!;
+  for (const [caller, target] of [[b, a], [c, b], [end, c]]) {
+    store.recordCrossRead({ callerPointId: caller.id, targetPointId: target.id, level: 'card' });
   }
+  const sourceGraph = () => store.getGoalGraphSnapshot(goalId, [])!;
+  return { ...api, moving, pending, end, output: c, sourceGraph, path: `points/${b.id}/move` };
+}
+
+test('same-goal move changes only the Task and update time, preserving links, reads and history', async t => {
+  const { store, goalId, moving, request, path, sourceGraph } = moveFixture(t);
+  const task = store.createTask({ goalId, title: 'Review' });
+  const before = sourceGraph();
+  const result = await request('POST', path, { targetTaskId: task.id });
+  const expected = { ...moving, taskId: task.id, updatedAt: result.point.updatedAt };
+  assert.deepEqual(result, {
+    point: expected, sourceGoalId: goalId, targetGoalId: goalId, removedEdgeCount: 0, staledPointIds: [],
+  });
+  assert.deepEqual(sourceGraph(), {
+    ...before, points: before.points.map(p => p.id === moving.id ? expected : p),
+  });
+});
+
+test('cross-goal move keeps Point identity and Run history, removes incident links and stales descendants', async t => {
+  const { store, goalId, request, path, moving, output, pending, end, sourceGraph } = moveFixture(t);
+  const before = sourceGraph();
+  const targetGoalId = store.createGoal({ title: 'Release' }).id;
+  const first = store.createTask({ goalId: targetGoalId, title: 'First' });
+  store.createTask({ goalId: targetGoalId, title: 'Second' });
+  const result = await request('POST', path, { targetGoalId });
+  const expected = { ...moving, goalId: targetGoalId, taskId: first.id, updatedAt: result.point.updatedAt };
+  assert.deepEqual(result, {
+    point: expected, sourceGoalId: goalId, targetGoalId, removedEdgeCount: 2, staledPointIds: [output.id, end.id],
+  });
+  const source = sourceGraph();
+  const target = store.getGoalGraphSnapshot(targetGoalId, [])!;
+  assert.ok(!source.points.some(p => p.id === moving.id));
+  assert.deepEqual(target.points, [expected]);
+  assert.deepEqual(store.listRunsForGoal(goalId), []);
+  const history = before.runsByPoint[moving.id];
+  assert.deepEqual(target.runsByPoint[moving.id], history.map(r => ({ ...r, goalId: targetGoalId })));
+  assert.throws(() => store.createRun({ ...history[0], goalId }), /foreign key/i);
+  assert.deepEqual(source.edges, before.edges.filter(e => e.toPointId !== moving.id && e.fromPointId !== moving.id));
+  assert.deepEqual(source.crossReads, before.crossReads.filter(r => r.callerPointId === end.id));
+  assert.deepEqual(target.edges, []);
+  assert.deepEqual(target.crossReads, []);
+  assert.equal(store.getPoint(pending.id)?.status, 'pending');
+  for (const p of [output, end]) {
+    assert.equal(store.getPoint(p.id)?.status, 'stale');
+    assert.equal(store.getPoint(p.id)?.staleReason, `上游节点「${moving.title}」已移出当前目标`);
+  }
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  try {
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  } finally {
+    db.close();
+  }
+});
+
+test('cross-goal move rolls back both graphs if updating Run history fails', t => {
+  const { store, moving, sourceGraph } = moveFixture(t);
+  const before = sourceGraph();
+  const targetGoalId = store.createGoal({ title: 'Empty' }).id;
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  try {
+    db.exec(`CREATE TRIGGER reject_move BEFORE UPDATE OF goalId ON runs
+      BEGIN SELECT RAISE(ABORT, 'Run update rejected'); END`);
+    assert.throws(() => store.movePoint(moving.id, { targetGoalId }), /Run update rejected/);
+    assert.deepEqual(sourceGraph(), before);
+    assert.deepEqual(store.listTasks(targetGoalId), []);
+    db.exec('DROP TRIGGER reject_move');
+    const moved = store.movePoint(moving.id, { targetGoalId })!;
+    assert.equal(store.getTask(moved.point.taskId)?.title, '主线任务');
+  } finally {
+    db.close();
+  }
+});
+
+test('Point move rejects invalid destinations and running or still-active Points without changes', async t => {
+  const { store, task, point, run, request } = apiFixture(t);
+  const p = point('Work');
+  const path = `points/${p.id}/move`;
+  const targetGoalId = store.createGoal({ title: 'Other' }).id;
+  const otherTask = store.createTask({ goalId: targetGoalId, title: 'Other task' });
+  for (const body of [
+    {}, { targetGoalId: ' ' }, { targetTaskId: 1 }, { targetTaskId: 'missing' },
+    { targetTaskId: otherTask.id }, { targetGoalId, targetTaskId: task.id },
+  ]) {
+    await request('POST', path, body, 400);
+  }
+  await request('POST', path, { targetGoalId: 'missing' }, 404);
+  await request('POST', 'points/missing/move', { targetGoalId }, 404);
+  assert.deepEqual(store.getPoint(p.id), p);
+  const sameGoalOtherTask = store.createTask({ goalId: p.goalId, title: 'Same goal task B' });
+  const running = store.updatePoint(p.id, { status: 'running' });
+  await request('POST', path, { targetGoalId }, 409);
+  await request('PATCH', 'points/' + p.id, { taskId: sameGoalOtherTask.id }, 409);
+  assert.deepEqual(store.getPoint(p.id), running);
+  const committed = store.updatePointRuntime(p.id, { status: 'done', activeRunId: run(p).id });
+  await request('POST', path, { targetGoalId }, 409);
+  await request('PATCH', 'points/' + p.id, { taskId: sameGoalOtherTask.id }, 409);
+  assert.deepEqual(store.getPoint(p.id), committed);
 });
 
 test('session HTTP budget stops between events; exact index expands hidden events and preserves index zero', async t => {

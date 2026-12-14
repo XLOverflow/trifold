@@ -1,0 +1,636 @@
+// npm run build:web && npm run verify:ui
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { startServer } from '../server/src/index.ts';
+
+const host = '127.0.0.1';
+const viewports = [[1440, 900], [1080, 760], [390, 844]];
+
+function findChrome() {
+  const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  const candidates = [
+    process.env.CHROME_PATH,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    ...['google-chrome', 'chromium-browser', 'chromium'].flatMap(name => dirs.map(dir => join(dir, name))),
+  ];
+  for (const path of candidates) {
+    if (!path) continue;
+    try {
+      accessSync(path, constants.X_OK);
+      if (statSync(path).isFile()) return resolve(path);
+    } catch { /* Try the next executable. */ }
+  }
+  throw new Error('Install Google Chrome or Chromium and put it on PATH, or set CHROME_PATH to its executable.');
+}
+
+function seed({ store, eventBus }) {
+  const goal = title => store.createGoal({ title, cwd: '/workspace/risk', description: 'Review exposure limits.' });
+  const main = goal('Portfolio risk review');
+  const target = goal('Next release');
+  const archive = goal('Completed release');
+  store.updateGoal(main.id, { pinned: true });
+  store.updateGoal(archive.id, { archived: true });
+  const task = (g, title) => store.createTask({ goalId: g.id, title });
+  const research = task(main, 'Risk analysis');
+  const delivery = task(main, 'Release checks');
+  task(target, 'Backlog');
+  const destination = task(target, 'Implementation');
+  task(archive, 'Results');
+
+  const point = (title, group = research, parent) => store.createPoint({
+    goalId: main.id, taskId: group.id, title, prompt: `Review ${title} and report any risks.`,
+    dependsOn: parent ? [parent.id] : [],
+  }).point;
+  const rich = point('Exposure limits and scenario analysis');
+  const interrupted = point('Recover exposure snapshot');
+  const stale = point('Recompute hedges', research, rich);
+  const gate = point('Approve risk budget', delivery);
+  const session = point('Inspect simulation log', delivery);
+  const now = new Date().toISOString();
+  const conclusion = summary => ({ summary, highlights: [], artifacts: [], source: 'agent_commit', updatedAt: now });
+  store.updatePoint(rich.id, {
+    status: 'done',
+    conclusion: conclusion([
+      '## Position limits', '| Metric | Value |', '|---|---:|', '| Exposure | 42 |', '',
+      'Size \\(q\\) and $x^2$. Replace ~~old~~ rules in [risk.rs](./src/risk.rs).', '',
+      '\\[q+B\\le Q\\]', '', '$$a+b=c$$', '', '```text', '\\(not_math\\)', '```',
+    ].join('\n')),
+  });
+  store.updatePoint(stale.id, {
+    status: 'stale', staleReason: 'Exposure limits changed', conclusion: conclusion('Previous hedge ratio: 0.8'),
+  });
+  store.updatePoint(gate.id, {
+    status: 'needs_human',
+    pendingQuestion: { question: 'Approve the revised risk budget?', options: ['Approve', 'Revise'], askedAt: now },
+  });
+  let parent = gate;
+  for (const title of ['Stress test', 'Rebalance', 'Reconcile', 'Validate', 'Publish', 'Monitor']) {
+    parent = point(title, delivery, parent);
+  }
+
+  const run = (p, nativeSessionId, mode = 'fresh') => store.createRun({
+    goalId: main.id, pointId: p.id, harness: p.harness, mode, model: 'default',
+    sessionStrategy: mode === 'resume' ? 'resume_self' : null,
+    nativeSessionId, compiledPrompt: p.prompt, eventsPath: join(store.runsDir, p.id, `${mode}.jsonl`),
+  });
+  const orphan = run(interrupted, 'fixture-interrupted');
+  store.updatePointRuntime(interrupted.id, {
+    status: 'running', lastRunId: orphan.id, activeRunId: orphan.id, nativeSessionId: orphan.nativeSessionId,
+  });
+  assert.deepEqual(store.reconcileOrphanedRuns(), [orphan.id]);
+
+  const prior = run(session, 'fixture-simulation');
+  eventBus.appendSessionEvent(prior.eventsPath, {
+    timestamp: now, kind: 'message', title: 'Simulation checkpoint', text: 'Saved progress before interruption',
+  });
+  store.updateRun(prior.id, { status: 'interrupted', endedAt: now });
+  const trace = run(session, prior.nativeSessionId, 'resume');
+  const size = 25 * 1024;
+  for (let i = 0; i < 205; i++) {
+    eventBus.appendSessionEvent(trace.eventsPath, {
+      timestamp: now, status: 'ok',
+      ...(i === 204
+        ? { kind: 'tool_result', title: 'Simulation output', text: 'x'.repeat(size), raw: { bytes: size } }
+        : { kind: 'message', title: 'Simulation', text: `Checked trial ${i + 1}` }),
+    });
+  }
+  store.updateRun(trace.id, { status: 'done', endedAt: now });
+  store.updatePointRuntime(session.id, {
+    status: 'done', lastRunId: trace.id, nativeSessionId: trace.nativeSessionId, conclusion: conclusion('Trials complete'),
+  });
+  return {
+    target, destination, rich, interrupted, stale, gate, session, priorRunId: prior.id,
+    size, count: store.listPoints(main.id).length,
+  };
+}
+
+async function connect(browser, profile, report) {
+  const file = join(profile, 'DevToolsActivePort');
+  let url;
+  for (let attempt = 0; attempt < 150 && !url; attempt++) {
+    if (browser.exitCode !== null || browser.signalCode) {
+      throw new Error(`Chrome exited before CDP startup (${browser.signalCode ?? browser.exitCode}). Check CHROME_PATH and host permissions.`);
+    }
+    if (existsSync(file)) {
+      const port = Number(readFileSync(file, 'utf8').split('\n')[0]);
+      if (port) {
+        const response = await fetch(`http://${host}:${port}/json/list`, { signal: AbortSignal.timeout(3000) });
+        url = (await response.json()).find(page => page.type === 'page')?.webSocketDebuggerUrl;
+      }
+    }
+    if (!url) await sleep(100);
+  }
+  assert(url, 'Timed out waiting for Chrome DevTools. Check CHROME_PATH and headless Chrome support.');
+  const ws = new WebSocket(url);
+  await once(ws, 'open', { signal: AbortSignal.timeout(10_000) });
+  const pending = new Map();
+  let load;
+  let seq = 0;
+  ws.onmessage = ({ data }) => {
+    const { id, method, params, result, error } = JSON.parse(data);
+    if (id) {
+      const reply = pending.get(id);
+      pending.delete(id);
+      if (error) reply.reject(new Error(error.message));
+      else reply.resolve(result);
+    } else if (method === 'Page.loadEventFired') {
+      load?.resolve();
+    } else if (method === 'Runtime.exceptionThrown') {
+      report('pageerror: ' + (params.exceptionDetails.exception?.description ?? params.exceptionDetails.text));
+    } else if (method === 'Runtime.consoleAPICalled' && ['error', 'assert'].includes(params.type)) {
+      report('console.error: ' + params.args.map(arg => arg.value ?? arg.description).join(' '));
+    } else if (method === 'Network.responseReceived' && params.response.status >= 400) {
+      report(`HTTP ${params.response.status} ${params.response.url}`);
+    } else if (method === 'Log.entryAdded' && params.entry.level === 'error') {
+      report('Chrome: ' + params.entry.text);
+    }
+  };
+  ws.onclose = () => {
+    for (const reply of pending.values()) reply.reject(new Error('Chrome disconnected'));
+  };
+  async function send(method, params = {}) {
+    if (ws.readyState !== WebSocket.OPEN) throw new Error('Chrome disconnected');
+    const id = ++seq;
+    const reply = Promise.withResolvers();
+    pending.set(id, reply);
+    ws.send(JSON.stringify({ id, method, params }));
+    const timer = setTimeout(() => reply.reject(new Error('CDP timeout: ' + method)), 90_000);
+    try {
+      return await reply.promise;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function navigate(url) {
+    load = Promise.withResolvers();
+    const timer = setTimeout(() => load.reject(new Error('Page load timed out')), 15_000);
+    try {
+      const [navigation] = await Promise.all([send('Page.navigate', { url }), load.promise]);
+      if (navigation.errorText) throw new Error(navigation.errorText);
+    } finally {
+      clearTimeout(timer);
+      load = undefined;
+    }
+  }
+  for (const domain of ['Page', 'Runtime', 'Network', 'Log']) await send(domain + '.enable');
+  return { send, navigate, ws };
+}
+
+// Runs in the page. Accumulate geometry failures instead of stopping after the first bad control.
+async function inspectPage(fixture, width, height) {
+  const $ = selector => document.querySelector(selector);
+  const all = selector => [...document.querySelectorAll(selector)];
+  const find = (selector, text = '') => all(selector).find(el => el.textContent.includes(text));
+  const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+  const problems = [];
+  const states = [];
+  let state = 'startup';
+  function check(ok, message) {
+    if (!ok) problems.push(`${state}: ${message}`);
+  }
+  async function wait(condition, description) {
+    const deadline = performance.now() + 5000;
+    while (!condition()) {
+      if (performance.now() > deadline) throw new Error('Timed out waiting for ' + description);
+      await frame();
+    }
+  }
+  async function click(selector, text) {
+    const element = () => find(selector, text);
+    await wait(() => element() && !element().disabled, `${selector} ${text ?? ''}`);
+    const el = element();
+    if (!el.closest('.tf-canvas-viewport')) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    el.click();
+    await frame();
+  }
+  function choose(selector, value) {
+    const el = $(selector);
+    if (!el || el.disabled || ![...el.options].some(option => option.value === value)) {
+      throw new Error(`Missing option in ${selector}: ${value}`);
+    }
+    el.value = value;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  function visible(el) {
+    if (!el?.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && rect.right > 0;
+  }
+  function describe(el) {
+    const label = el.getAttribute('aria-label') || el.title || el.placeholder || el.textContent.trim().slice(0, 45);
+    return `${el.localName}${el.classList.length ? '.' + [...el.classList].join('.') : ''} "${label}"`;
+  }
+  async function audit(name, ready = () => true) {
+    state = name;
+    await wait(ready, name);
+    await document.fonts.ready;
+    await frame();
+    await frame();
+    states.push(name);
+    const page = document.documentElement.scrollWidth;
+    check(page <= innerWidth + 1, `html scrollWidth=${page}, innerWidth=${innerWidth}`);
+    for (const el of all('.tf-btn:not(.tf-node-card)')) {
+      if (!visible(el)) continue;
+      const height = el.getBoundingClientRect().height;
+      if (height > 36 || el.scrollWidth > el.clientWidth + 2) {
+        check(false, `${describe(el)} height=${height}, scrollWidth=${el.scrollWidth}, clientWidth=${el.clientWidth}`);
+      }
+    }
+    for (const box of all('.tf-drawer, .tf-sidebar')) {
+      if (!visible(box)) continue;
+      const right = box.getBoundingClientRect().right;
+      for (const el of box.querySelectorAll('button, input, textarea, select, a, summary, [role="button"]')) {
+        if (!visible(el) || el.closest('.tf-md-table-wrap, .tf-md-pre, .katex-display')) continue;
+        const edge = el.getBoundingClientRect().right;
+        if (edge > right) {
+          check(false, `.${box.className} ${describe(el)} right=${edge}, containerRight=${right}, overflow=${edge - right}px`);
+        }
+      }
+    }
+    for (const alert of all('.tf-toast[data-tone="error"], .tf-drawer [role="alert"]')) {
+      if (visible(alert)) check(false, `${describe(alert)}: ${alert.innerText}`);
+    }
+  }
+
+  const nav = '.tf-sidebar';
+  const action = label => `${nav} button[aria-label="${label}"]`;
+  const modal = '.tf-modal-backdrop';
+  const mobile = innerWidth <= 900;
+  async function openSidebar() {
+    if (!mobile || $(nav).dataset.open === 'true') return;
+    await click('[aria-label="打开导航侧边栏"]');
+    await wait(() => Math.abs($(nav).getBoundingClientRect().left) < 0.5, 'mobile sidebar open');
+  }
+  async function closeSidebar() {
+    if (!mobile) return;
+    if ($(nav).dataset.open === 'true') await click('[aria-label="关闭侧边栏"]');
+    await wait(() => $(nav).getBoundingClientRect().right <= 0, 'mobile sidebar closed');
+  }
+  const closeDrawer = () => click('[aria-label="关闭探索点面板"]');
+  async function scenario(name, run) {
+    state = name;
+    try {
+      await run();
+    } catch (error) {
+      check(false, `${name}: ${error.message}`);
+      // A broken panel should not prevent auditing unrelated views.
+      $(modal + ' [aria-label="关闭窗口"]')?.click();
+      $('[aria-label="关闭探索点面板"]')?.click();
+      if (mobile) $('[aria-label="关闭侧边栏"]')?.click();
+      await frame();
+    }
+  }
+  const cards = () => all('.tf-node-card').length;
+  const toggle = '[aria-label="切换适读视图与全景概览"]';
+  function zoom() {
+    const card = $('.tf-node-card');
+    return Number((100 * card.getBoundingClientRect().width / card.offsetWidth).toFixed(2));
+  }
+  await scenario('canvas', async () => {
+    await audit('initial graph', () => cards() === fixture.count && !!$(toggle));
+    check(innerWidth === width && innerHeight === height, `unexpected viewport ${innerWidth}x${innerHeight}`);
+    const initial = zoom();
+    check(initial >= 85, `canvas zoom=${initial}% (expected >=85%)`);
+    await click(toggle);
+    await audit('overview');
+    check(zoom() < initial, `canvas zoom=${zoom}% after overview, initial=${initial}%`);
+    await click(toggle);
+    await audit('readable graph');
+    check(zoom() >= 85, `canvas zoom=${zoom}% after restoring readable mode`);
+  });
+
+  await scenario('goal deletion', async () => {
+    await openSidebar();
+    const trash = action('删除目标');
+    const cancel = action('取消删除');
+    const confirm = nav + ' button.tf-btn-danger';
+    const selectedGoal = () => $(nav + ' button[aria-current="true"]')?.title;
+    const selected = selectedGoal();
+    await click(trash);
+    await audit('goal delete confirmation', () => visible($(confirm)) && visible($(cancel)));
+    const bounds = $(nav).getBoundingClientRect();
+    const confirmRect = $(confirm).getBoundingClientRect();
+    const cancelRect = $(cancel).getBoundingClientRect();
+    check($(confirm).textContent.trim() === '删除' && getComputedStyle($(confirm)).whiteSpace === 'nowrap' &&
+      Math.abs(confirmRect.top - cancelRect.top) <= 1 && confirmRect.right <= cancelRect.left,
+      `${nav}: expected single-row delete/cancel, delete=${confirmRect.right},${confirmRect.top} cancel=${cancelRect.left},${cancelRect.top}`);
+    for (const button of [$(confirm), $(cancel)]) {
+      const pos = button.getBoundingClientRect();
+      check(pos.left >= bounds.left && pos.right <= bounds.right && pos.top >= bounds.top && pos.bottom <= bounds.bottom &&
+        button.scrollWidth <= button.clientWidth + 1 && button.scrollHeight <= button.clientHeight + 1,
+        `${nav} ${describe(button)} rect=${JSON.stringify(pos)}, sidebar=${JSON.stringify(bounds)}, scroll=${button.scrollWidth}x${button.scrollHeight}`);
+    }
+    await click(cancel);
+    await wait(() => !$(confirm) && !$(cancel) && visible($(trash)) && selectedGoal() === selected, 'goal deletion cancelled');
+    await closeSidebar();
+  });
+
+  await scenario('sidebar', async () => {
+    await openSidebar();
+    const picker = action('在文件管理器中选择工作目录');
+    for (const [name, placeholder] of [['新建目标', '目标标题（必填）'], ['编辑目标', '目标标题']]) {
+      await click(action(name));
+      await audit(name, () => !!$(`.tf-sidebar input[placeholder="${placeholder}"]`));
+      check(visible($(picker)), `Missing ${picker}`);
+      await click('.tf-sidebar form button', '取消');
+    }
+    await click(action('取消置顶'));
+    await audit('unpinned', () => !!$(action('置顶')));
+    await click(action('置顶'));
+    await audit('pinned', () => !!$(action('取消置顶')));
+    const target = `.tf-sidebar button[title="${fixture.target.title}"]`;
+    await click(target);
+    await closeSidebar();
+    await audit('target goal', () => $(target)?.getAttribute('aria-current') === 'true' && cards() === 0 &&
+      !!find('.tf-workspace-body', 'Backlog'));
+    await openSidebar();
+    await click(action('归档'));
+    await audit('archived', () => !!find('.tf-sidebar button', '已归档 (2)') && cards() === fixture.count);
+    await click('.tf-sidebar button', '已归档 (2)');
+    await audit('archive expanded', () => all(action('取消归档')).length === 2);
+    await click(target + ' + button[aria-label="取消归档"]');
+    await audit('unarchived', () => !!find('.tf-sidebar button', '已归档 (1)') && !!$(target));
+    await click('.tf-sidebar button', '默认思考强度');
+    await audit('settings', () => !!$('[aria-label="默认思考强度"]'));
+    await click('.tf-sidebar button', '默认思考强度');
+    await closeSidebar();
+  });
+
+  await scenario('modals', async () => {
+    await click('.tf-commandbar-wrap button', '新建点');
+    await audit('create point', () => !!$(modal + '[aria-label="新建探索点"] .tf-modal'));
+    await click('[aria-label="关闭窗口"]');
+    await openSidebar();
+    await click('.tf-sidebar button', '导入原生 Session');
+    await closeSidebar();
+    await audit('import session', () => !!find(modal, '未发现可导入的本地原生会话'));
+    await click('[aria-label="关闭窗口"]');
+  });
+
+  async function drawer(point, name = point.title) {
+    await click('.tf-node-card', point.title);
+    await audit(name, () => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：' + point.title);
+  }
+  const resume = scope => {
+    const button = find(scope + ' button', '从断点续跑');
+    check(!!find(scope, '上次执行被意外中断') && visible(button) && !button.disabled,
+      `${scope}: missing interrupted banner or enabled 从断点续跑 button`);
+  };
+  await scenario('interrupted', async () => {
+    await drawer(fixture.interrupted);
+    resume('.tf-drawer');
+    await closeDrawer();
+  });
+  await scenario('stale', async () => {
+    await drawer(fixture.stale);
+    check(!!find('.tf-drawer', '已过期：Exposure limits changed'), '.tf-drawer: missing stale reason');
+    await closeDrawer();
+  });
+  await scenario('human gate', async () => {
+    await drawer(fixture.gate);
+    const decision = '.tf-drawer form:has(textarea[placeholder="输入决策答复…"])';
+    check(!!find(decision, 'Approve the revised risk budget?') && !!find(decision + ' button', 'Revise'),
+      '.tf-drawer: missing question or option');
+    await click(decision + ' button', 'Approve');
+    await audit('decision selected', () => $(decision + ' textarea')?.value === 'Approve');
+    await closeDrawer();
+  });
+
+  await scenario('session', async () => {
+    await drawer(fixture.session);
+    await click('.tf-drawer [role="tab"]', 'Session');
+    const rows = () => all('.tf-event-row').length;
+    // Index intentionally excludes tool_result. Only the full trace contains the last row.
+    await audit('session index', () => rows() === 200 && !!find('.tf-timeline', '200 / 204'));
+    await click('.tf-timeline-tools button', '全部轨迹');
+    const more = '加载全部（剩余 5 条）';
+    await audit('session first page', () => rows() === 200 && !!find('.tf-timeline button', more));
+    await click('.tf-timeline button', more);
+    await audit('session all', () => rows() === 205);
+    await click('.tf-event-row', 'Simulation output');
+    const body = '.tf-event-body';
+    await audit('full tool result', () => $(body + ' pre')?.textContent.length === fixture.size);
+    check(all('.tf-event-row[aria-expanded="true"]').length === 1, 'Expected one expanded .tf-event-row');
+    await click(body + ' button', '原始 JSON');
+    await audit('raw JSON', () => !!$(body + ' button[aria-pressed="true"]') && !!$(body + ' pre'));
+    const event = JSON.parse($(body + ' pre').textContent);
+    check(event.index === 204 && event.kind === 'tool_result' && event.raw?.bytes === fixture.size &&
+      event.text === 'x'.repeat(fixture.size), `${body} pre: incomplete raw tool result`);
+    await closeDrawer();
+  });
+
+  await scenario('session continuation', async () => {
+    await drawer(fixture.session);
+    await click('.tf-drawer [role="tab"]', 'Session');
+    const anchor = '.tf-resume-anchor';
+    await audit('resume anchor', () => visible($(anchor)) && !!find('.tf-timeline', '200 / 204'));
+    const bar = $(anchor);
+    const rect = bar.getBoundingClientRect();
+    const panel = $('.tf-session').getBoundingClientRect();
+    const label = $(anchor + ' .tf-clamp-1');
+    const button = find(anchor + ' button', '查看前序轨迹');
+    check(label?.textContent === `承接自中断运行 ${fixture.priorRunId} · 同一会话 fixture-…`,
+      `${anchor}: unexpected label ${label?.textContent}`);
+    check(rect.left >= panel.left && rect.right <= panel.right && rect.top >= panel.top && rect.bottom <= panel.bottom &&
+      bar.scrollWidth <= bar.clientWidth + 1 && rect.height <= 36,
+      `${anchor} rect=${JSON.stringify(rect)}, panel=${JSON.stringify(panel)}, scrollWidth=${bar.scrollWidth}`);
+    check([label, button].every(el => {
+      if (!visible(el)) return false;
+      const pos = el.getBoundingClientRect();
+      return getComputedStyle(el).whiteSpace === 'nowrap' && el.scrollHeight <= el.clientHeight + 1 &&
+        Math.abs(pos.top + pos.height / 2 - rect.top - rect.height / 2) <= 1;
+    }), `${anchor}: expected visible, single-line label and button`);
+    await click(anchor + ' button', '查看前序轨迹');
+    await audit('prior interrupted run', () => $('[aria-label="选择运行记录"]')?.value === fixture.priorRunId &&
+      !!find('.tf-event-row', 'Simulation checkpoint'));
+    check(!$(anchor), `${anchor}: unexpected continuation on the first run`);
+    await closeDrawer();
+  });
+
+  await scenario('views', async () => {
+    const view = name => click('.tf-topbar [role="tab"]', name);
+    await view('列表');
+    await audit('list', () => all('.tf-workspace-body tbody tr').length === fixture.count);
+    await view('待拍板');
+    const failed = 'section[aria-label="执行失败"]';
+    await audit('inbox', () => !!$(failed));
+    resume(failed);
+    await view('图谱');
+    await wait(() => cards() === fixture.count, 'graph');
+  });
+
+  function checkMarkdown() {
+    const md = '.tf-drawer .tf-md';
+    check(visible($(md + ' .tf-md-table-wrap table')) && !find(md, '|---|---:|'), `${md}: missing table or raw delimiter`);
+    const cell = $(md + ' tbody td:last-child');
+    check(cell && getComputedStyle(cell).textAlign === 'right', `${md} tbody td:last-child: expected right alignment`);
+    for (const [selector, count] of [['.katex', 4], ['.katex-display', 2], ['.katex-error', 0]]) {
+      const actual = all(md + ' ' + selector).length;
+      check(actual === count, `${md} ${selector}: expected ${count}, got ${actual}`);
+    }
+    check(all(md + ' .katex').every(visible), `${md}: hidden KaTeX output`);
+    check($(md + ' pre code')?.textContent.trim() === '\\(not_math\\)', `${md} pre code: literal changed`);
+    check($(md + ' del')?.textContent === 'old', `${md} del: missing strikethrough`);
+    check($(md + ' code[title="./src/risk.rs"]')?.textContent === 'risk.rs' && !$(md + ' a'),
+      `${md}: relative link must be a code chip`);
+  }
+
+  async function switchTheme(theme) {
+    await openSidebar();
+    await click(action(theme === 'dark' ? '切换深色外观' : '切换浅色外观'));
+    await audit(theme + ' theme', () => getComputedStyle(document.documentElement).colorScheme === theme);
+    await closeSidebar();
+  }
+  await scenario('dark theme', async () => {
+    await switchTheme('dark');
+    await drawer(fixture.rich, 'dark Markdown');
+    checkMarkdown();
+    await closeDrawer();
+    await switchTheme('light');
+  });
+
+  await scenario('Markdown and point actions', async () => {
+    await drawer(fixture.rich);
+    checkMarkdown();
+
+    const toolbar = '.tf-point-actions';
+    const initial = $(toolbar).getBoundingClientRect();
+    function checkToolbar() {
+      const rect = $(toolbar).getBoundingClientRect();
+      check(rect.height <= 36 && rect.height === initial.height && rect.top === initial.top,
+        `${toolbar} top/height=${rect.top}/${rect.height}, initial=${initial.top}/${initial.height}`);
+      for (const button of all(toolbar + ' button, ' + toolbar + ' select')) {
+        const pos = button.getBoundingClientRect();
+        check(Math.abs(pos.top + pos.height / 2 - rect.top - rect.height / 2) <= 1,
+          `${toolbar} ${describe(button)} top=${pos.top}, toolbarTop=${rect.top}`);
+      }
+    }
+    checkToolbar();
+    await click('[aria-label="删除探索点"]');
+    const bar = '[aria-label="确认删除探索点"]';
+    await audit('delete confirmation', () => visible($(bar)));
+    checkToolbar();
+    const panel = $(bar);
+    const buttons = all(bar + ' button');
+    const message = $(bar + ' .tf-clamp-1');
+    check(panel.textContent.includes(`确定删除探索点「${fixture.rich.title}」？此操作不可恢复。`) &&
+      buttons.map(el => el.textContent).join('/') === '取消/确认删除', `${bar}: incorrect confirmation content`);
+    check(visible(message) && message.scrollHeight <= message.clientHeight + 1 &&
+      getComputedStyle(message).whiteSpace === 'nowrap' && buttons.every(el =>
+        visible(el) && Math.abs(el.getBoundingClientRect().top - buttons[0].getBoundingClientRect().top) <= 1) &&
+      panel.scrollWidth <= panel.clientWidth + 1 && panel.offsetHeight <= 56,
+      `${bar} height=${panel.offsetHeight}, scrollWidth=${panel.scrollWidth}, clientWidth=${panel.clientWidth}`);
+
+    await click('[title="移动到其他目标或任务"]');
+    const goals = '[aria-label="移入目标"]';
+    const tasks = '[aria-label="移入任务"]';
+    await audit('move', () => visible($(goals)) && visible($(tasks)));
+    checkToolbar();
+    check(!$(bar), `${bar} still present after opening Move`);
+    choose(goals, fixture.target.id);
+    await wait(() => !!$(`${tasks} option[value="${fixture.destination.id}"]`), 'remote tasks');
+    choose(tasks, fixture.destination.id);
+    await audit('cross-goal destination', () => $(tasks).value === fixture.destination.id);
+    checkToolbar();
+    await click('.tf-point-panel button', '确认移动');
+    await audit('moved', () => !$('.tf-drawer') && cards() === fixture.count - 1);
+  });
+  return { problems, states };
+}
+
+async function verifyViewport({ send, navigate }, home, width, height, report) {
+  const dataDir = join(home, 'data-' + width);
+  process.env.TRIFOLD_DATA_DIR = dataDir;
+  const app = startServer({ host, port: 0, dataDir, seed: false });
+  const { server, store, runner } = app;
+  // Health discovery must not execute the operator's installed CLIs or read their settings.
+  runner.detectHarnesses = async () => ['codex', 'agy'].map(kind => ({
+    kind, available: true, binaryPath: null, version: null, defaultModel: '', models: [],
+  }));
+  try {
+    const fixture = seed(app);
+    server.listen(0, host);
+    await once(server, 'listening');
+    const url = `http://${host}:${server.address().port}/`;
+    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width === 390 });
+    await navigate(url);
+    const { result, exceptionDetails } = await send('Runtime.evaluate', {
+      expression: `(${inspectPage})(${JSON.stringify(fixture)}, ${width}, ${height})`,
+      awaitPromise: true, returnByValue: true,
+    });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    const { states, problems } = result.value;
+    for (const problem of problems) report(problem);
+    const moved = store.getPoint(fixture.rich.id);
+    if (moved?.goalId !== fixture.target.id || moved.taskId !== fixture.destination.id) {
+      report('Cross-goal move was not persisted in the selected task');
+    }
+    console.log(`${width}x${height}: audited ${states.length} states`);
+    await navigate('about:blank');
+  } finally {
+    server.close();
+    server.closeAllConnections();
+    store.close();
+  }
+}
+
+async function main() {
+  assert(existsSync(join(import.meta.dirname, '../dist/web/index.html')), 'Run npm run build:web first.');
+  const chrome = findChrome();
+  const home = mkdtempSync(join(tmpdir(), 'trifold-ui-'));
+  const profile = join(home, 'profile');
+  process.env.HOME = home;
+  process.env.CODEX_HOME = join(home, '.codex');
+  let browser, page;
+  let stderr = '';
+  let viewport = 'startup';
+  const failures = new Set();
+  const report = message => failures.add(`[${viewport}] ${message}`);
+  try {
+    browser = spawn(chrome, [
+      '--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0',
+      '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+      '--disable-extensions', '--user-data-dir=' + profile, 'about:blank',
+    ], { stdio: ['ignore', 'ignore', 'pipe'], env: { HOME: home, TMPDIR: home, PATH: process.env.PATH } });
+    browser.stderr.setEncoding('utf8').on('data', chunk => {
+      stderr = (stderr + chunk).slice(-64 * 1024);
+    });
+    await once(browser, 'spawn');
+    page = await connect(browser, profile, report);
+    for (const [width, height] of viewports) {
+      viewport = `${width}x${height}`;
+      try {
+        await verifyViewport(page, home, width, height, report);
+      } catch (error) {
+        report(error.message);
+        if (page.ws.readyState !== WebSocket.OPEN) break;
+      }
+    }
+  } finally {
+    if (!page || page.ws.readyState !== WebSocket.OPEN || browser.exitCode !== null || browser.signalCode) {
+      if (stderr) console.error('Chrome stderr:\n' + stderr.trimEnd());
+      if (page) report(`Chrome disconnected unexpectedly (${browser.signalCode ?? browser.exitCode ?? 'CDP closed'})`);
+    }
+    page?.ws.close();
+    if (browser?.pid && browser.exitCode === null && !browser.signalCode) {
+      const exited = once(browser, 'exit');
+      browser.kill();
+      const timer = setTimeout(() => browser.kill('SIGKILL'), 3000);
+      await exited;
+      clearTimeout(timer);
+    }
+    rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+  }
+  if (failures.size) {
+    for (const message of failures) console.error(message);
+    throw new Error(`UI verification failed: ${failures.size} distinct findings.`);
+  }
+  console.log('UI verification passed at all three viewports.');
+}
+
+await main();
