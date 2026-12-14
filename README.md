@@ -1,45 +1,56 @@
+**English** | [简体中文](./README.zh-CN.md)
+
 # Trifold
 
-> **Stop managing AI work inside linear chat threads.**  
-> **Trifold** unfolds your local **Codex** and **Antigravity (`agy`)** sessions into one live **`Goal → Task → Point`** graph — where agents reuse prefix KV cache or read each other's sessions directly, and you steer at any single point.
+> **A bootloader for silicon life.**
 
-*(中文简介：告别线性聊天窗口。**Trifold** 将你本机的 **Codex** 与 **Antigravity (`agy`)** 会话升维为一张活的 `Goal → Task → Point` 任务图：同执行器主干自动继承前缀复用 KV Cache，异构/并行分支直接跨点 `read-session` 零传话损耗，人类只需在关键“点”上微调或拍板。)*
+[![MIT License](https://img.shields.io/badge/license-MIT-171717.svg)](./LICENSE)
+[![CI](https://github.com/liubf21/trifold/actions/workflows/ci.yml/badge.svg)](https://github.com/liubf21/trifold/actions/workflows/ci.yml)
 
----
+**Linear chat is a UI built for single-threaded human speech—and the biggest bottleneck for AI tackling complex work.**
 
-## Why Trifold?
+A parallel, traceable task graph—at its core, a topology for organizing tokens—turns isolated chat threads into one coordinated execution fabric: independent branches run concurrently, sequential steps reuse **KV Cache** prefixes, and cross-branch agents read each other’s raw sessions directly via `read-session`. Trifold orchestrates mainstream local agent CLIs inside one live **Goal → Task → Point** graph—shipping native support for **Codex** and **Antigravity** today, and extending to Claude Code, Cursor, and other harnesses—so agents advance work as a single system while you unfold any point on demand and lock the decisions that matter.
 
-Linear chat was designed for human speech, not parallel agent work. Flattening complex tasks into append-only chat logs causes context pollution, serial bottlenecks, and painful mid-flight edits.
+![Billing v2 demo: inspect the runbook, jump to the Antigravity benchmark, then revise the Codex audit](./docs/assets/trifold-demo.gif)
 
-Trifold does **not** rebuild an agent from scratch. It is a thin, local-first graph overlay built on top of the agent harnesses you already run, designed around three principles:
+*Billing v2 · Sample data* — Adding a 24-hour retry case to the webhook audit marks the downstream migration runbook `stale`, while the independent checkout benchmark still stands.
 
-1. **First Principles — Four Primitives, One Edge**
-   - `Goal` → `Task` → `Point` → `Edge` (`A → B`, meaning `B` builds on `A`).
-   - Every `Point` has one unified brief (`prompt`) with a quiet human lock (`lockedByHuman`) and an append-only execution `Session`.
-2. **Physics-Aware Context & KV Cache Economics**
-   - **Same-harness trunk upstream** → automatically inherits the upstream prefix (`codex exec fork` without mutating the parent session, or same-task `agy --conversation`) for maximum **KV-cache reuse** (toggleable to a clean fresh session at any time).
-   - **Pure human decision points** → inlined directly as text with zero cross-read overhead.
-   - **Cross-harness (`Codex ↔ AGY`) or parallel branches** → injected as compact L0 cards with on-demand progressive **`read-session`** (`L0 card → L1 index → L2 slice`) instead of lossy multi-agent telephone games.
-   - **Zero black box**: inspect every point's exact upstream delivery plan and compiled prompt right in the UI.
-3. **Occam's Razor & Antifragility**
-   - **Zero external backend runtime dependencies**: pure Node.js 24 (`node:sqlite` WAL + `node:http` + SSE + append-only JSONL).
-   - **Zero config intrusion**: never modifies `~/.codex/config.toml` or `~/.gemini` settings; automatically discovers your local binaries and models at runtime.
-   - **Causal invalidation**: editing an upstream point marks only affected downstream points `stale` for targeted incremental recomputation. Human-locked briefs are never silently overwritten by planners.
+## Why *Trifold*
 
-```text
-Goal
- ├── Task A
- │    ├── Point 1 (Codex) ──┐
- │    └── Point 2 (AGY)   ──┼──▶ Point 4 (Synthesize: Fork Codex KV Cache + read-session AGY)
- └── Task B                 │
-      └── Point 3 (Human) ──┘
-```
+The name and core mechanics borrow three ideas from Liu Cixin’s *The Three-Body Problem*:
 
----
+- **Dimensional unfolding (*Fold*).** Each node stays a compact **Point** on the canvas, keeping raw tokens folded away; when you or an agent need details, Trifold unfolds the underlying live **Session** on demand.
+- **Transparent thought.** Trisolarans do not separate *thinking* from *speaking*—their thoughts are directly readable. Instead of relaying lossy chat summaries between agents, Trifold lets agents read upstream raw sessions directly via `read-session`.
+- **Three-layer control & mental seal (*Tri*).** Complex work runs as a coupled **Goal → Task → Point** hierarchy. Humans lock key Points (a *mental seal* that planners never silently overwrite) while agents advance independent branches in parallel.
+
+## Core Mechanics
+
+### One Edge, Four Primitives
+
+A **Goal** defines the outcome and workspace. A **Task** groups related work. A **Point** represents one agent run or human decision. An **Edge** has a single meaning: `A → B` means B depends on A.
+
+### Context Assembly: KV Cache Reuse vs. Cross-Session Reading
+
+- **Fork or append (KV Cache reuse).** A Point can inherit one same-harness upstream session prefix to reuse **KV Cache** (actual cache hits depend on the model provider). Codex forks a new branch without mutating the original session; Antigravity (`agy`) appends only within the same Task.
+- **Cross-harness reading.** Parallel branches and other harnesses pass compact summaries by default. When writing the migration runbook, Codex uses `read-session` to scan Antigravity’s event index and fetch only the relevant benchmark output.
+- **Inline human decisions.** Decisions without a session (such as “roll back if p99 exceeds 400 ms”) go directly into the compiled prompt.
+
+### Human Lock & Stale Propagation
+
+Locking a Point prevents the planner from rewriting its title or brief. Editing a completed Point’s brief marks that Point and its downstream dependents `stale`, letting you decide what to rerun.
+
+### Native Session Import
+
+If an investigation is already underway, select **导入原生 Session** (Import Native Session) in the sidebar to import a local Codex or Antigravity JSONL transcript as a Point, inspect past tool calls, and branch from it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/trifold-hero-dark.png">
+  <img src="./docs/assets/trifold-hero.png" alt="The Billing v2 graph connects a webhook audit, a checkout benchmark, and a rollout decision to one migration runbook">
+</picture>
 
 ## Quick Start
 
-Requires **Node.js 24+** (for built-in `node:sqlite` and native TypeScript stripping) and at least one local harness (`codex` or `agy`).
+**Node.js 24+** is enough to browse the graph. To run agents today, install and sign in to the `codex` or `agy` CLI locally (additional harness adapters are planned).
 
 ```bash
 git clone https://github.com/liubf21/trifold.git
@@ -49,64 +60,15 @@ npm run build:web
 npm start
 ```
 
-Open **http://127.0.0.1:4319** in your browser.
+Open `http://127.0.0.1:4319` and select the final Point in the starter graph to inspect how its three upstream inputs are assembled. The web UI is currently in Simplified Chinese.
 
-Or launch via the included CLI:
+Run agents only in a trusted workspace: they can execute shell commands and edit files without per-step confirmation prompts.
 
-```bash
-./bin/trifold.mjs serve
-```
+## For AI Agents
 
-> **Native Session Import**: Click **Import Native Session** in the sidebar to pull existing local Codex (`~/.codex/sessions`) or Antigravity transcripts straight into any task as readable graph points.
+Start with [AGENTS.md](./AGENTS.md) for repository invariants and the [Agent Playbook](./docs/agent-playbook.md) for the HTTP API, CLI, MCP, and RSI (self-bootstrapping) workflow.
 
----
-
-## Agent Cross-Session Protocol (CLI & MCP)
-
-When Trifold runs a `Point` on Codex or AGY, it injects `TRIFOLD_API_URL`, `TRIFOLD_POINT_ID`, `TRIFOLD_GOAL_ID`, and `TRIFOLD_CLI` into the subprocess environment:
-
-```bash
-node "$TRIFOLD_CLI" graph
-node "$TRIFOLD_CLI" read-session <pointId> --level card|index|slice --from 0 --limit 30 [--query "..."]
-node "$TRIFOLD_CLI" spawn-point --task <taskId> --title "..." --prompt "..." [--depends-on id1,id2]
-node "$TRIFOLD_CLI" link <fromPointId> <toPointId>
-node "$TRIFOLD_CLI" ask-human --question "..." --options "A|B|C"
-node "$TRIFOLD_CLI" commit --summary "..." --artifacts "a,b"
-```
-
-An equivalent JSON-RPC 2.0 **MCP stdio server** wrapping the exact same local API is included:
-
-```bash
-./bin/trifold.mjs mcp
-```
-
----
-
-## Architecture
-
-| Layer | Location | Responsibility |
-| --- | --- | --- |
-| Shared Contract | `shared/` | Canonical TypeScript types & module interfaces |
-| Core Engine | `server/src/core/` | SQLite WAL store, DAG cycle/stale propagation, KV-cache context planner, SSE & JSONL session ledger |
-| Harness Layer | `server/src/harnesses/` | Dynamic `codex` & `agy` binary/model detection, NDJSON stream parsers, native session discovery, concurrent runner |
-| API & CLI / MCP | `server/src/api/`, `server/src/mcp/`, `bin/trifold.mjs` | Zero-dependency HTTP/SSE server, agent CLI, and MCP stdio bridge |
-| Web UI | `web/` | Monochrome Geist React + Vite frontend (interactive DAG, attention inbox, point microscope, progressive session viewer) |
-
----
-
-## Development & Verification
-
-```bash
-npm run typecheck
-npm test
-npm run build:web
-```
-
-Environment variables:
-- `TRIFOLD_PORT` (default `4319`)
-- `TRIFOLD_HOST` (default `127.0.0.1`)
-- `TRIFOLD_DATA_DIR` (default `~/.trifold`)
-- `TRIFOLD_CODEX_BIN` / `TRIFOLD_AGY_BIN` (optional explicit binary overrides)
+Trifold also uses its own graph to iterate on itself: both versions of this README were authored by a single Point that read the upstream sessions for CI, agent docs, and demo assets via `read-session`.
 
 ## License
 
