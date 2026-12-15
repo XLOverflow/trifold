@@ -516,12 +516,12 @@ async function inspectPage(fixture, width, height) {
     const dialog = modal + '[aria-label="设置"]';
     const section = dialog + ' section[aria-label="本地执行器"]';
     const refresh = section + ' button[aria-label="重新检测执行器"]';
-    const checkDiagnostics = () => {
+    const checkDiagnostics = (parts = [section, refresh]) => {
       const bounds = $(dialog + ' .tf-modal').getBoundingClientRect();
-      const body = $(section).parentElement;
+      const body = $(parts[0]).parentElement;
       check(body.scrollWidth <= body.clientWidth + 1 && body.scrollHeight <= body.clientHeight + 1,
         `settings body scroll=${body.scrollWidth}x${body.scrollHeight}, client=${body.clientWidth}x${body.clientHeight}`);
-      for (const el of [$(section), $(refresh)]) {
+      for (const el of parts.map(part => $(part))) {
         const rect = el.getBoundingClientRect();
         check(visible(el) && rect.left >= bounds.left && rect.right <= bounds.right &&
           rect.top >= bounds.top && rect.bottom <= bounds.bottom && el.scrollWidth <= el.clientWidth + 1,
@@ -544,6 +544,7 @@ async function inspectPage(fixture, width, height) {
     await audit('harnesses refreshed', () => !!$(refresh + ':enabled') && !!find(section, '2.0') &&
       !find(section, '离线') && !!find('.tf-toast', 'AGY 就绪'));
     checkDiagnostics();
+    check(!$(dialog + ' [aria-label="默认思考强度"]'), 'the harness tab should not show run settings');
     await click(dialog + ' [aria-label="关闭窗口"]');
     await openSidebar();
     check(!!find(summaryBar, 'Codex · AGY +1') && !!find(summaryBar, '3/3'),
@@ -554,12 +555,16 @@ async function inspectPage(fixture, width, height) {
     await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' [aria-label="默认思考强度"]') &&
       !!$(permGroup) && find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
       $(inputSelector)?.value === '4' && !!find(dialog, '已派生 1 / 4') &&
-      !!find(dialog + ' [aria-label="默认思考强度"] button', 'max') && !!find(dialog, '实际强度 medium'));
+      !!find(dialog + ' [aria-label="默认思考强度"] button', 'max') && !!find(dialog, '实际强度'));
+    const modelRows = all(dialog + ' .tf-settings-model-row');
+    check(modelRows.length === 3 && modelRows[0].textContent.endsWith('medium') && !$(section) &&
+      modelRows.every((row, index) => !index || row.getBoundingClientRect().top >= modelRows[index - 1].getBoundingClientRect().bottom),
+      'each harness should have its own model row with the effort it really uses');
     await click(permGroup + ' button', '完全权限');
     await audit('permission mode full-access', () =>
       find(permGroup + ' button', '完全权限')?.getAttribute('aria-pressed') === 'true' &&
       !!find(dialog, 'full-access'));
-    checkDiagnostics();
+    checkDiagnostics([dialog + ' section[aria-label="全局默认配置"]', permGroup]);
     await click(permGroup + ' button', '工作区沙盒');
     await audit('permission mode workspace-write', () =>
       find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&

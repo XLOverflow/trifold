@@ -26,8 +26,12 @@ const PERMISSION_MODE_META: Record<PermissionMode, { label: string; title: strin
   },
 };
 
+export type SettingsTab = 'run' | 'harnesses';
+
 interface SettingsModalProps {
-  open: boolean;
+  /** The open tab, or null when the dialog is closed. */
+  tab: SettingsTab | null;
+  onTabChange: (tab: SettingsTab) => void;
   onClose: () => void;
   health: HealthResponse | null;
   healthError: string | null;
@@ -44,7 +48,8 @@ function clampAutoSpawns(value: number): number {
 }
 
 export function SettingsModal({
-  open,
+  tab,
+  onTabChange,
   onClose,
   health,
   healthError,
@@ -55,6 +60,7 @@ export function SettingsModal({
   onUpdateSettings,
   onUpdateMaxAutoSpawns,
 }: SettingsModalProps) {
+  const open = tab !== null;
   const [savingSettings, setSavingSettings] = useState(false);
   const [savingLimit, setSavingLimit] = useState(false);
   const [draftLimit, setDraftLimit] = useState(String(goal?.maxAutoSpawns ?? 4));
@@ -71,7 +77,6 @@ export function SettingsModal({
   const effortLevels = REASONING_EFFORTS.filter(level => level !== 'max' || defaultEffort === level ||
     harnesses.some(({ info }) => info?.available && info.efforts.includes(level)));
   const permissionMode: PermissionMode = health?.settings?.permissionMode ?? 'workspace-write';
-  const modelHarnesses = harnesses.filter(({ kind, info }) => (info?.models?.length ?? 0) > 0 || Boolean(defaultModels[kind]));
   const goalDisabled = !goal || goal.archived || savingLimit;
 
   useEffect(() => {
@@ -117,7 +122,7 @@ export function SettingsModal({
 
   useEffect(() => {
     const el = limitInputRef.current;
-    if (!open || !el || !goal || goal.archived) return;
+    if (!el || !goal || goal.archived) return;
     const onWheel = (e: WheelEvent) => {
       if (e.deltaY === 0) return;
       e.preventDefault();
@@ -136,7 +141,7 @@ export function SettingsModal({
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [open, goal, commitMaxAutoSpawns]);
+  }, [tab, goal, commitMaxAutoSpawns]);
 
   if (!open) return null;
 
@@ -230,7 +235,16 @@ export function SettingsModal({
             overflowY: 'auto',
           }}
         >
-          <section className="tf-settings-section" aria-label="本地执行器" style={{ gap: 8 }}>
+          <div className="tf-segmented" role="tablist" aria-label="设置分类" style={{ alignSelf: 'flex-start', flexShrink: 0 }}>
+            {([['run', '运行设置'], ['harnesses', `本地执行器 ${harnesses.filter(h => h.info?.available).length}/${harnesses.length}`]] as const).map(([key, label]) => (
+              <button key={key} type="button" role="tab" className="tf-segmented-item"
+                data-active={tab === key} aria-selected={tab === key} onClick={() => onTabChange(key)}>
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {tab === 'harnesses' && <section className="tf-settings-section" aria-label="本地执行器" style={{ gap: 8 }}>
             <div className="tf-settings-label-row">
               <span className="tf-settings-heading">本地执行器</span>
               <button
@@ -275,15 +289,13 @@ export function SettingsModal({
                 )}
               </div>
             ))}
-          </section>
+          </section>}
 
-          <section
+          {tab === 'run' && <section
             className="tf-settings-section"
-            style={{ gap: 8, paddingTop: 10, borderTop: '1px solid var(--color-border)' }}
+            style={{ gap: 10 }}
             aria-label="全局默认配置"
           >
-            <div className="tf-settings-heading">全局默认</div>
-
             <div className="tf-settings-field">
               <div className="tf-settings-label-row">
                 <span className="tf-settings-label">默认思考强度</span>
@@ -356,58 +368,48 @@ export function SettingsModal({
               </div>
             </div>
 
-            {modelHarnesses.length > 0 && (
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-                  gap: 8,
-                }}
-              >
-                {modelHarnesses.map(({ kind, label, info }) => {
-                  const models = info?.models ?? [];
-                  const current = defaultModels[kind] ?? '';
-                  return (
-                    <label key={kind} className="tf-settings-field" style={{ minWidth: 0 }}>
-                      <span className="tf-settings-label-row">
-                        <span className="tf-settings-label">{label}</span>
-                        {info?.available && (
-                          <span className="tf-mono" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
-                            实际强度 {info.defaultEffort}
-                          </span>
-                        )}
-                      </span>
-                      <select
-                        className="tf-select tf-mono"
-                        style={{ width: '100%', minWidth: 0 }}
-                        aria-label={`${label} 默认模型`}
-                        title={`${label} 默认模型`}
-                        disabled={settingsBusy}
-                        value={current}
-                        onChange={(e) =>
-                          void handleSaveSettings({
-                            defaultModels: { [kind]: e.target.value || null },
-                          })
-                        }
-                      >
-                        <option value="">自动（CLI 默认）</option>
-                        {models.map((m) => (
-                          <option key={m} value={m}>
-                            {info?.modelLabels?.[m] ?? m}
-                          </option>
-                        ))}
-                        {current && !models.includes(current) && (
-                          <option value={current}>{current}</option>
-                        )}
-                      </select>
-                    </label>
-                  );
-                })}
+            <div className="tf-settings-field">
+              <div className="tf-settings-label-row">
+                <span className="tf-settings-label">默认模型</span>
+                <span style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>实际强度</span>
               </div>
-            )}
-          </section>
+              {harnesses.map(({ kind, label, info }) => {
+                const models = info?.models ?? [];
+                const current = defaultModels[kind] ?? '';
+                return (
+                  <div key={kind} className="tf-settings-model-row">
+                    <span className="tf-clamp-1" title={label}>{label}</span>
+                    <select
+                      className="tf-select tf-mono"
+                      aria-label={`${label} 默认模型`}
+                      disabled={settingsBusy || (!models.length && !current)}
+                      value={current}
+                      onChange={(e) => void handleSaveSettings({ defaultModels: { [kind]: e.target.value || null } })}
+                    >
+                      <option value="">自动（CLI 默认）</option>
+                      {models.map((m) => (
+                        <option key={m} value={m}>
+                          {info?.modelLabels?.[m] ?? m}
+                        </option>
+                      ))}
+                      {current && !models.includes(current) && (
+                        <option value={current}>{current}</option>
+                      )}
+                    </select>
+                    {info && !info.available ? (
+                      <button type="button" className="tf-btn tf-btn-sm" aria-label={`${label} 离线，查看原因`} onClick={() => onTabChange('harnesses')}>
+                        离线
+                      </button>
+                    ) : (
+                      <span className="tf-mono">{info?.defaultEffort ?? '—'}</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>}
 
-          {goal && (
+          {tab === 'run' && goal && (
             <section
               className="tf-settings-section"
               style={{ gap: 8, paddingTop: 10, borderTop: '1px solid var(--color-border)' }}
