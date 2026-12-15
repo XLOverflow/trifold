@@ -26,6 +26,7 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
+import { HARNESSES } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
@@ -50,6 +51,7 @@ import {
   formatRelativeTime,
   getErrorMessage,
 } from '../lib/api.ts';
+import { COST_NOTE, formatCost } from './ListView.tsx';
 import { markdownPreview, MarkdownView } from './MarkdownView.tsx';
 import {
   computeStaleBlastRadius,
@@ -72,6 +74,7 @@ interface PointDrawerProps {
   defaultEffort?: ReasoningEffort;
   initialTab: 'overview' | 'session';
   liveEventTick: number;
+  liveText: string;
   jumpBackPoint: { id: string; title: string } | null;
   onJumpBack: () => void;
   onNavigatePoint: (
@@ -142,6 +145,7 @@ export function PointDrawer({
   defaultEffort = 'high',
   initialTab,
   liveEventTick,
+  liveText,
   jumpBackPoint,
   onJumpBack,
   onNavigatePoint,
@@ -583,8 +587,9 @@ export function PointDrawer({
             }
             aria-label="切换执行器"
           >
-            <option value="codex">{getHarnessDisplayName('codex')}</option>
-            <option value="agy">{getHarnessDisplayName('agy')}</option>
+            {HARNESSES.map((kind) => (
+              <option key={kind} value={kind}>{getHarnessDisplayName(kind)}</option>
+            ))}
           </select>
 
           <select
@@ -600,11 +605,11 @@ export function PointDrawer({
           >
             <option value="">
               默认 ({harnessInfo?.defaultEffort ?? defaultEffort}
-              {harnessInfo?.defaultModel ? ` · ${harnessInfo.defaultModel}` : ''})
+              {harnessInfo?.defaultModel ? ` · ${harnessInfo.modelLabels?.[harnessInfo.defaultModel] ?? harnessInfo.defaultModel}` : ''})
             </option>
             {modelOptions.map((m) => (
               <option key={m} value={m}>
-                {m}
+                {harnessInfo?.modelLabels?.[m] ?? m}
               </option>
             ))}
             {point.model && !modelOptions.includes(point.model) && (
@@ -1481,6 +1486,7 @@ export function PointDrawer({
           runs={runs}
           liveRunIds={liveRunIds}
           liveEventTick={liveEventTick}
+          liveText={liveText}
           crossReads={crossReads}
           pointsById={pointsById}
           onNavigatePoint={onNavigatePoint}
@@ -1695,7 +1701,7 @@ function RunTelemetry({ run, latest, sessionEvents }: {
   latest?: boolean;
   sessionEvents?: SessionEvent[];
 }) {
-  const { inputTokens, outputTokens, cachedInputTokens, ttftMs, durationMs } = run.usage ?? {};
+  const { inputTokens, outputTokens, cachedInputTokens, ttftMs, durationMs, costUsd } = run.usage ?? {};
   const comparable = cachedInputTokens != null && inputTokens != null &&
     cachedInputTokens >= 0 && cachedInputTokens <= inputTokens;
   const rate = comparable && inputTokens > 0
@@ -1728,6 +1734,7 @@ function RunTelemetry({ run, latest, sessionEvents }: {
       )}
       <span title="首个 Token 延迟">TTFT <b>{formatDuration(ttftMs)}</b></span>
       <span>耗时 <b>{formatDuration(durationMs)}</b></span>
+      {costUsd !== undefined && <span title={COST_NOTE}>费用 <b>{formatCost(costUsd)}</b></span>}
       {(inputTokens !== undefined || outputTokens !== undefined) && (
         <span>in {inputTokens?.toLocaleString() ?? '—'} / out {outputTokens?.toLocaleString() ?? '—'}</span>
       )}
@@ -1736,8 +1743,8 @@ function RunTelemetry({ run, latest, sessionEvents }: {
 }
 
 function SessionPanel({
-  point, runs, liveRunIds, liveEventTick, crossReads, pointsById, onNavigatePoint,
-}: Pick<PointDrawerProps, 'point' | 'liveRunIds' | 'liveEventTick' | 'crossReads' | 'onNavigatePoint'> & {
+  point, runs, liveRunIds, liveEventTick, liveText, crossReads, pointsById, onNavigatePoint,
+}: Pick<PointDrawerProps, 'point' | 'liveRunIds' | 'liveEventTick' | 'liveText' | 'crossReads' | 'onNavigatePoint'> & {
   runs: Run[];
   pointsById: Map<string, Point>;
 }) {
@@ -1775,6 +1782,11 @@ function SessionPanel({
     if (viewport.current) viewport.current.scrollTop = 0;
   }, [run?.id]);
 
+  const showLiveText = live && run.id === runs[0].id && !query && !!liveText;
+  useEffect(() => {
+    if (showLiveText && follow && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
+  }, [liveText, showLiveText, follow]);
+
   // Separate outgoing reads (this point read another) and incoming reads (another read this point)
   const { outgoingCrossReads, incomingCrossReads } = useMemo(() => {
     const outMap = new Map<string, CrossReadRecord>();
@@ -1804,8 +1816,8 @@ function SessionPanel({
   const effectiveHarness = run?.harness ?? point.harness;
   const resumeCliCmd = effectiveNativeSessionId
     ? effectiveHarness === 'codex'
-      ? `codex exec resume ${effectiveNativeSessionId}`
-      : `agy -r ${effectiveNativeSessionId}`
+      ? `codex resume ${effectiveNativeSessionId}`
+      : `${effectiveHarness} -r ${effectiveNativeSessionId}`
     : null;
 
   const handleCopyCmd = async () => {
@@ -2049,6 +2061,9 @@ function SessionPanel({
         pointsById={pointsById}
         onNavigatePoint={onNavigatePoint}
       />
+      {showLiveText && (
+        <div className="tf-live-text" aria-label="正在输出">{liveText}</div>
+      )}
     </div>
   );
 }

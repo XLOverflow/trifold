@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ChevronDown, ChevronRight, Download, Folder, Loader2, RefreshCw, Search, Sparkles, X } from 'lucide-react';
+import { HARNESSES } from '../../../shared/types.ts';
 import type {
   HarnessKind, HarnessStatus, NativeSessionSummary, OrganizedGoalDraft,
   OrganizeSessionItem, OrganizeSessionsPlan, Task,
@@ -260,7 +261,7 @@ export function ImportSessionModal({
           <>
             <fieldset className="tf-import-filters" disabled={!!busy}>
               <div className="tf-segmented" role="tablist" aria-label="按执行器筛选">
-                {(['all', 'codex', 'agy'] as const).map(kind => (
+                {(['all', ...HARNESSES] as const).map(kind => (
                   <button key={kind} type="button" role="tab" className="tf-segmented-item"
                     aria-selected={filter === kind} data-active={filter === kind}
                     onClick={() => { setFilter(kind); setError(''); }}>

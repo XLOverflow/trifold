@@ -1,7 +1,12 @@
 // Trifold canonical shared contract — Occam's Razor V0.2:
 // Four primitives (Goal, Task, Point, Edge), one edge relation, one unified Point brief + human lock.
 
-export type HarnessKind = 'codex' | 'agy';
+export const HARNESSES = ['codex', 'agy', 'claude'] as const;
+export type HarnessKind = (typeof HARNESSES)[number];
+
+export function isHarness(value: unknown): value is HarnessKind {
+  return (HARNESSES as readonly unknown[]).includes(value);
+}
 
 export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
@@ -228,11 +233,13 @@ export interface HarnessStatus {
   binaryPath: string | null;
   version: string | null;
   defaultModel: string;
-  /** Effort a run with the default model really uses; `none` only comes from an AGY model name. */
+  /** Effort a run with the default model really uses; `none` when the model has no effort setting. */
   defaultEffort: ReasoningEffort | 'none';
-  /** Efforts the default model supports. Empty when its name fixes the effort at `none`. */
+  /** Efforts the default model supports. Empty when it has no effort setting. */
   efforts: ReasoningEffort[];
   models: string[];
+  /** Names to show instead of the IDs, when the CLI gives them. */
+  modelLabels?: Record<string, string>;
   detail?: string;
 }
 
@@ -384,6 +391,7 @@ export interface TrifoldSseEvent {
     | 'graph.changed'
     | 'run.started'
     | 'run.event'
+    | 'run.delta'
     | 'run.completed'
     | 'session.cross_read'
     | 'heartbeat';

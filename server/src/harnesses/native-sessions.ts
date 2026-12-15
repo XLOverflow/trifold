@@ -6,13 +6,15 @@ import { fileURLToPath } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
 import type { HarnessKind, NativeSessionSummary } from '../../../shared/types.ts';
 import { codexHome } from './detect.ts';
-import { isCodexContext } from './parsers.ts';
+import { claudeMessage, isCodexContext, parseClaudeNativeTranscript } from './parsers.ts';
 
 const codexRoot = () => join(codexHome(), 'sessions');
 const agyRoot = () => join(homedir(), '.gemini/antigravity');
 const brainRoot = () => join(agyRoot(), 'brain');
 const agySummariesDb = () => join(agyRoot(), 'conversation_summaries.db');
 const cliRoot = () => join(homedir(), '.gemini/antigravity-cli/conversations');
+
+const claudeRoot = () => join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects');
 
 function isCodexRolloutName(name: string): boolean {
   return name.startsWith('rollout-') && (name.endsWith('.jsonl') || name.endsWith('.jsonl.zst'));
@@ -63,6 +65,12 @@ export function findAgySessionFile(id: string): string | null {
   }
   const db = join(cliRoot(), id + '.db');
   return safeFile(cliRoot(), db) ? db : null;
+}
+
+export function findClaudeSessionFile(id: string): string | null {
+  if (!/^[\w-]+$/.test(id)) return null;
+  const root = claudeRoot();
+  return names(root).map(project => join(root, project, id + '.jsonl')).find(path => safeFile(root, path)) ?? null;
 }
 
 const HEADER_INITIAL_BYTES = 32 * 1024;
@@ -122,6 +130,7 @@ function userPrompt(text: string): string {
   }
   const request = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(text)?.[1] ?? text;
   return compact(request.replace(/<ADDITIONAL_METADATA>[\s\S]*/i, '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
     .replace(/<\/?[a-z_][\w:.-]*(?:\s[^<>]*)?\/?>/gi, ' '), 300);
 }
 
@@ -332,11 +341,14 @@ function readHeader(
         summary.sessionId = id;
       }
     }
+    const claude = summary.harness === 'claude' ? claudeMessage(row) : null;
+    if (claude) summary.cwd ??= localPath(row.cwd);
     if (summary.harness === 'agy' && !summary.cwd) {
       summary.cwd = agyWorkspace(row);
     }
     if (!prompt) {
-      const content = row.type === 'USER_INPUT' ? row.content
+      const content = claude?.role === 'user' ? claude.content
+        : row.type === 'USER_INPUT' ? row.content
         : p?.type === 'user_message' ? p.message : p?.role === 'user' ? p.content : null;
       if (content) {
         const raw = messageText(content);
@@ -377,7 +389,8 @@ function lastAssistantMessage(lines: string[], limit = 400): string | undefined 
     const row = parseLine(line);
     if (!row) continue;
     const p = row?.payload;
-    const content = row?.type === 'PLANNER_RESPONSE' || row?.type === 'AGENT_RESPONSE' ? row.content
+    const content = row.type === 'assistant' ? claudeMessage(row)?.content
+      : row?.type === 'PLANNER_RESPONSE' || row?.type === 'AGENT_RESPONSE' ? row.content
       : p?.type === 'agent_message' ? p.message : p?.role === 'assistant' ? p.content : null;
     const message = compact(messageText(content), limit);
     if (message) return message;
@@ -426,8 +439,8 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
   if (!count) return [];
   // Leave time for reading headers even on machines with thousands of conversations.
   const deadline = performance.now() + 500;
-  const agyMetaById = harness === 'codex' ? new Map<string, AgySummaryMeta>() : readAgySummaryMetadata();
-  const codexMetaById = harness === 'agy' ? new Map<string, CodexThreadMeta>() : readCodexThreadMetadata();
+  const agyMetaById = harness !== 'all' && harness !== 'agy' ? new Map<string, AgySummaryMeta>() : readAgySummaryMetadata();
+  const codexMetaById = harness !== 'all' && harness !== 'codex' ? new Map<string, CodexThreadMeta>() : readCodexThreadMetadata();
   const sessions: NativeSessionSummary[] = [];
   function add(
     harness: HarnessKind, sessionId: string, path: string,
@@ -443,11 +456,22 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
       importable: !path.endsWith('.db'),
       updatedAt: meta?.updatedAt ?? stat.mtime.toISOString(),
       sizeBytes: stat.size,
-      title: meta?.title || `${harness === 'codex' ? 'Codex' : 'Antigravity'} · ${sessionId}${path.endsWith('.db') ? ' (metadata only)' : ''}`,
+      title: meta?.title || `${{ codex: 'Codex', agy: 'Antigravity', claude: 'Claude Code' }[harness]} · ${sessionId}${path.endsWith('.db') ? ' (metadata only)' : ''}`,
     });
   }
 
-  if (harness !== 'agy') {
+  if (harness === 'all' || harness === 'claude') {
+    const root = claudeRoot();
+    // Subagent transcripts are in nested folders, so this lists top-level conversations only.
+    for (const project of names(root)) {
+      for (const name of names(join(root, project))) {
+        if (performance.now() >= deadline) break;
+        const path = join(root, project, name);
+        if (name.endsWith('.jsonl') && safeFile(root, path)) add('claude', name.slice(0, -6), path);
+      }
+    }
+  }
+  if (harness === 'all' || harness === 'codex') {
     let scanned = 0;
     for (const path of rollouts()) {
       if (++scanned > Math.max(count * 6, 4000) || performance.now() >= deadline) break;
@@ -459,7 +483,7 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
       add('codex', id, path, meta);
     }
   }
-  if (harness !== 'codex') {
+  if (harness === 'all' || harness === 'agy') {
     const ids = new Set([...names(brainRoot()), ...names(cliRoot()).filter(n => n.endsWith('.db')).map(n => n.slice(0, -3))]);
     for (const id of ids) {
       if (performance.now() >= deadline) break;
@@ -525,6 +549,8 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
           const agyTitle = summary.harness === 'agy' ? agyMetaById.get(summary.sessionId)?.title : undefined;
           const label = prompt || agyTitle || lastSummary;
           if (label) summary.title = compact(label, 120);
+          // The windows can miss a long first message, so read the file before calling it empty.
+          else if (summary.harness === 'claude') skipInternal = !parseClaudeNativeTranscript(summary.path).length;
         }
       } finally { closeSync(fd); }
       if (skipInternal) continue;
