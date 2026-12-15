@@ -89,6 +89,8 @@ async function run() {
       }
       const probes = { version: probe(['--version']), help: probe(kind === 'codex' ? ['exec', '--help'] : ['--help']),
         modelSource: { codex: 'models_cache.json', claude: 'initialize', agy: 'models', dsh: 'headless profile' }[kind] };
+      // DSH documents launcher flags and the profile's own flags on separate pages.
+      if (kind === 'dsh') probes.help.stdout += probe(['--profile', 'headless', '--help']).stdout;
       const flags = [];
       if (kind === 'codex') {
         probes.models = [];
@@ -241,6 +243,14 @@ async function exercise(plan, temp, bin, out, save) {
         const cliPid = existsSync(base + '.pid') ? Number(read(base + '.pid')) : null;
         obs.stop = { childPid, cliPid, leaderPid: run.pid, before, after: size(),
           childAlive: childPid ? alive(childPid) : null, leaderAlive: run.pid ? alive(run.pid) : null, cliAlive: cliPid ? alive(cliPid) : null };
+        if (obs.stop.childAlive) {
+          // Tell a slow exit from a process that outlives the stop: which group it is in, and when it goes.
+          obs.stop.childGroup = spawnSync('ps', ['-o', 'ppid=,pgid=', '-p', String(childPid)], { encoding: 'utf8' }).stdout?.trim() || null;
+          const from = Date.now();
+          while (alive(childPid) && Date.now() - from < 5000) await sleep(50);
+          obs.stop.childGoneMs = alive(childPid) ? null : 350 + Date.now() - from;
+          obs.stop.beatsAtEnd = size();
+        }
       }
       save(id + '.run.json', obs);
       observations.push(obs);

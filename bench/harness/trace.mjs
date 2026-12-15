@@ -24,6 +24,9 @@ if (!probe) {
   writeFileSync(base + '.jsonl', '');
   writeFileSync(base + '.stderr', '');
 }
+// Outlive the CLI: if this wrapper exits first on SIGTERM, Trifold takes that for the CLI's exit and
+// kills the group at once, so the CLI never gets to clean up the commands it started.
+process.on('SIGTERM', () => {});
 const cli = spawn(PROBE_BIN, args, { env, stdio: ['inherit', 'pipe', 'pipe'] });
 if (!probe && cli.pid) writeFileSync(base + '.pid', String(cli.pid));
 for (const stream of ['stdout', 'stderr']) {
