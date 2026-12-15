@@ -44,6 +44,7 @@ type Invocation = {
   harness: HarnessKind; model: string; effort: ReasoningEffort; explicitEffort?: boolean;
   cwd: string; prompt: string; resumeId?: string; forkId?: string;
   env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number };
+  stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
   onSession?: (id: string) => void;
   onEvent?: (event: Event) => void;
@@ -360,6 +361,8 @@ async function execute(
         'Remove them, or choose full access in Settings (permissionMode: full-access) to run without write limits.');
     }
   }
+  // The settings check takes time, and the user may have stopped the run meanwhile.
+  if (args.stopped?.()) throw new Error('Stopped before launch');
   const start = retry.start ?? performance.now();
   const child = spawn(bin, command(args, plain, noEphemeral), { cwd, env, detached: processGroups });
   let stderr = '', output = '', failure = '';
@@ -532,6 +535,7 @@ export class HarnessRunner implements HarnessRunnerLike {
           TRIFOLD_REMOTE_CWD: goal.remote.remoteCwd,
         } : {}),
       },
+      stopped: () => active?.stopping ?? false,
       onSpawn: child => {
         if (!active) {
           active = { child, pointId, runId: run.id, stopping: false, finished: Promise.resolve() };

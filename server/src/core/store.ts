@@ -9,7 +9,7 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  HARNESSES, PERMISSION_MODES, REASONING_EFFORTS,
+  AUTO_SPAWNS, HARNESSES, PERMISSION_MODES, REASONING_EFFORTS,
   type CrossReadRecord, type Edge, type Goal, type GoalGraphSnapshot, type HarnessKind,
   type PermissionMode, type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings,
 } from '../../../shared/types.ts';
@@ -27,8 +27,8 @@ const now = () => new Date().toISOString();
 const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage', 'upstreamVersions', 'remote']);
 const goalFlags = ['autoAdvance', 'pinned', 'archived'] as const;
 const harnessCheck = `CHECK(harness IN (${HARNESSES.map(kind => `'${kind}'`).join(',')}))`;
-const defaultMaxAutoSpawns = 4;
-const spawnLimitColumn = `maxAutoSpawns INTEGER NOT NULL DEFAULT ${defaultMaxAutoSpawns} CHECK(maxAutoSpawns BETWEEN 0 AND 20)`;
+const spawnLimitColumn = `maxAutoSpawns INTEGER NOT NULL DEFAULT ${AUTO_SPAWNS.default}
+  CHECK(maxAutoSpawns BETWEEN ${AUTO_SPAWNS.min} AND ${AUTO_SPAWNS.max})`;
 const effortSet = new Set<string>(REASONING_EFFORTS);
 const permissionModeSet = new Set<string>(PERMISSION_MODES);
 
@@ -161,7 +161,19 @@ export class TrifoldStore implements StoreLike {
     for (const key of goalFlags) {
       if (!goalColumns.has(key)) this.db.exec(`ALTER TABLE goals ADD COLUMN ${key} INTEGER NOT NULL DEFAULT 0`);
     }
-    if (!goalColumns.has('maxAutoSpawns')) this.db.exec(`ALTER TABLE goals ADD COLUMN ${spawnLimitColumn}`);
+    const quota = goalColumns.get('maxAutoSpawns');
+    if (!quota) {
+      // Pre-quota Goals keep the historical migration default, not the new-Goal budget.
+      this.db.exec(`ALTER TABLE goals ADD COLUMN ${spawnLimitColumn}; UPDATE goals SET maxAutoSpawns = 4;`);
+    } else if (quota.dflt_value === '4') {
+      // V0.8 paired DEFAULT 4 with CHECK 0..20. Replace just this column to avoid cascading deletes.
+      this.db.exec(`
+        ALTER TABLE goals RENAME COLUMN maxAutoSpawns TO oldMaxAutoSpawns;
+        ALTER TABLE goals ADD COLUMN ${spawnLimitColumn};
+        UPDATE goals SET maxAutoSpawns = oldMaxAutoSpawns;
+        ALTER TABLE goals DROP COLUMN oldMaxAutoSpawns;
+      `);
+    }
     if (!goalColumns.has('remote')) this.db.exec('ALTER TABLE goals ADD COLUMN remote TEXT');
     if (goalColumns.has('version')) this.db.exec('ALTER TABLE goals DROP COLUMN version');
     const pointColumns = this.columns('points');
@@ -424,7 +436,7 @@ export class TrifoldStore implements StoreLike {
     return this.one<Goal>(`
       INSERT INTO goals (id, title, description, cwd, remote, createdAt, updatedAt, maxAutoSpawns)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, goalId, input.title, input.description ?? '',
-      cwd, remote ? JSON.stringify(remote) : null, timestamp, timestamp, input.maxAutoSpawns ?? defaultMaxAutoSpawns)!;
+      cwd, remote ? JSON.stringify(remote) : null, timestamp, timestamp, input.maxAutoSpawns ?? AUTO_SPAWNS.default)!;
   }
 
   updateGoal(key: string, input: UpdateGoalInput): Goal | null {

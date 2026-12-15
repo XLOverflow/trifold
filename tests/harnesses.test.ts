@@ -720,7 +720,9 @@ test('auto-spawn circuit breaker rejects a third child without changing the grap
   assert.equal(manual.status, 201);
   assert.equal(store.countAutoSpawnedPoints(goalId), 0);
   store.updateGoal(goalId, { maxAutoSpawns: 2 });
-  assert.equal((await post('points', { ...worker, title: 'Fix' })).status, 201);
+  const fix = await post('points', { ...worker, title: 'Fix' });
+  assert.equal(fix.status, 201);
+  store.updatePoint((await fix.json()).point.id, { status: 'done' });
   assert.equal((await post('points', { title: 'Delta' }, { 'X-Trifold-Run-Id': run.id })).status, 201);
   assert.equal(store.countAutoSpawnedPoints(goalId), 2);
   const before = store.getGoalGraphSnapshot(goalId, []);
@@ -1168,6 +1170,7 @@ test('a limited Claude Code worker does not start when user settings allow write
   isolateHome(t, store.dataDir);
   setPlatform(t, 'darwin');
   const userSettings = join(store.dataDir, '.claude/settings.json'), launched = join(store.dataDir, 'launched');
+  const answered = join(store.dataDir, 'answered');
   mkdirSync(dirname(userSettings), { recursive: true });
   // Like the real CLI, the stub merges user settings with --settings and reports the result.
   writeFileSync(bin, `#!/usr/bin/env node
@@ -1180,7 +1183,9 @@ if (fs.readFileSync(0, 'utf8').includes('get_settings')) {
   if (user === 'silent') process.exit();
   if (user === 'hang') return setInterval(() => {}, 1000);
   const effective = merge(JSON.parse(user), JSON.parse(args[args.indexOf('--settings') + 1]));
-  console.log(JSON.stringify({type:'control_response',response:{subtype:'success',request_id:'settings',response:{effective}}}));
+  const reply = JSON.stringify({type:'control_response',response:{subtype:'success',request_id:'settings',response:{effective}}});
+  fs.writeSync(1, reply + '\\n');
+  if (effective.linger) { fs.writeFileSync(effective.linger, ''); return setInterval(() => {}, 1000); }
   process.exit();
 }
 fs.writeFileSync(${JSON.stringify(launched)}, '');
@@ -1195,7 +1200,10 @@ console.log(JSON.stringify({type:'result',result:'OK'}));
       bus.publish = event => { publish(event); if (event.type === 'run.completed') resolve(); };
     });
     const { run } = await runner.startPointRun({ pointId: point.id });
-    if (stop) await runner.stopPointRun(point.id);
+    if (stop) {
+      while (settings !== 'hang' && !existsSync(answered)) await new Promise(resolve => setTimeout(resolve, 10));
+      await runner.stopPointRun(point.id);
+    }
     await done;
     return { ...store.getRun(run.id)!, launched: existsSync(launched) };
   };
@@ -1213,6 +1221,8 @@ console.log(JSON.stringify({type:'result',result:'OK'}));
   }
   const stopped = await run('hang', true);
   assert.deepEqual([stopped.status, stopped.launched], ['stopped', false], 'stopping also ends the check');
+  const late = await run({ linger: answered }, true);
+  assert.deepEqual([late.status, late.launched], ['stopped', false], 'no worker starts when the run stops after the reply');
   // Settings that do not widen the limit still load, and Trifold switches these two off itself.
   const allowed = { permissions: { allow: ['Edit', 'Edit(src/**)'] }, sandbox: { allowAppleEvents: true, filesystem: { disabled: true } } };
   assert.deepEqual([(await run(allowed)).status, existsSync(launched)], ['done', true]);

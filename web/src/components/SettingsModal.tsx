@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Minus, Plus, RefreshCw, X } from 'lucide-react';
 import type { UpdateSettingsInput } from '../../../shared/interfaces.ts';
 import {
+  AUTO_SPAWNS,
   HARNESSES,
   PERMISSION_MODES,
   REASONING_EFFORTS,
@@ -11,9 +12,6 @@ import {
 } from '../../../shared/types.ts';
 import type { HealthResponse } from '../lib/api.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
-
-const MIN_AUTO_SPAWNS = 0;
-const MAX_AUTO_SPAWNS = 20;
 
 const PERMISSION_MODE_META: Record<PermissionMode, { label: string; title: string }> = {
   'workspace-write': {
@@ -44,7 +42,7 @@ interface SettingsModalProps {
 }
 
 function clampAutoSpawns(value: number): number {
-  return Math.min(MAX_AUTO_SPAWNS, Math.max(MIN_AUTO_SPAWNS, Math.round(value)));
+  return Math.min(AUTO_SPAWNS.max, Math.max(AUTO_SPAWNS.min, Math.round(value)));
 }
 
 export function SettingsModal({
@@ -63,7 +61,7 @@ export function SettingsModal({
   const open = tab !== null;
   const [savingSettings, setSavingSettings] = useState(false);
   const [savingLimit, setSavingLimit] = useState(false);
-  const [draftLimit, setDraftLimit] = useState(String(goal?.maxAutoSpawns ?? 4));
+  const [draftLimit, setDraftLimit] = useState(String(goal?.maxAutoSpawns ?? AUTO_SPAWNS.default));
   const limitInputRef = useRef<HTMLInputElement | null>(null);
   const wheelTimerRef = useRef<number | null>(null);
   const pendingWheelValueRef = useRef<number | null>(null);
@@ -189,7 +187,7 @@ export function SettingsModal({
   };
 
   const parsedDraft = Number.parseInt(draftLimit, 10);
-  const currentNumeric = Number.isFinite(parsedDraft) ? parsedDraft : (goal?.maxAutoSpawns ?? 4);
+  const currentNumeric = Number.isFinite(parsedDraft) ? parsedDraft : (goal?.maxAutoSpawns ?? AUTO_SPAWNS.default);
 
   return (
     <div
@@ -443,7 +441,7 @@ export function SettingsModal({
                   <button
                     type="button"
                     className="tf-btn tf-btn-sm"
-                    disabled={goalDisabled || currentNumeric <= MIN_AUTO_SPAWNS}
+                    disabled={goalDisabled || currentNumeric <= AUTO_SPAWNS.min}
                     onClick={() => handleStep(-1)}
                     aria-label="减少自动派生上限"
                   >
@@ -454,8 +452,8 @@ export function SettingsModal({
                     ref={limitInputRef}
                     type="number"
                     inputMode="numeric"
-                    min={MIN_AUTO_SPAWNS}
-                    max={MAX_AUTO_SPAWNS}
+                    min={AUTO_SPAWNS.min}
+                    max={AUTO_SPAWNS.max}
                     step={1}
                     disabled={goalDisabled}
                     className="tf-input tf-mono tf-tabular tf-stepper-input"
@@ -473,7 +471,7 @@ export function SettingsModal({
                   <button
                     type="button"
                     className="tf-btn tf-btn-sm"
-                    disabled={goalDisabled || currentNumeric >= MAX_AUTO_SPAWNS}
+                    disabled={goalDisabled || currentNumeric >= AUTO_SPAWNS.max}
                     onClick={() => handleStep(1)}
                     aria-label="增加自动派生上限"
                   >
@@ -483,14 +481,14 @@ export function SettingsModal({
                     className="tf-mono tf-tabular"
                     style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)', marginLeft: 4 }}
                   >
-                    0–{MAX_AUTO_SPAWNS}
+                    {AUTO_SPAWNS.min}–{AUTO_SPAWNS.max}
                   </span>
                 </div>
 
                 <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
                   {goal.archived
                     ? '已归档目标不可修改，取消归档后可调整。'
-                    : '防止 Agent 无限自派生节点的熔断上限，支持直接输入或滚轮调整；设为 0 则禁止自动派生。'}
+                    : '已完成的派生节点也计入额度。可直接输入或滚轮调整，设为 0 则禁止自动派生。'}
                 </div>
               </div>
             </section>
