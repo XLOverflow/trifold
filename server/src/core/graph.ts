@@ -49,11 +49,21 @@ function requirePoint(store: StoreLike, id: string): Point {
   return point;
 }
 
+function isUntouched(point: Point): boolean {
+  return point.version === 1 && !point.conclusion && !point.lastRunId && !point.activeRunId;
+}
+
+export function isActiveHumanGate(point: Point, pointsById: Map<string, Point>, edges: Edge[]): boolean {
+  if (point.status !== 'needs_human') return false;
+  return !isUntouched(point) ||
+    edges.every(e => e.toPointId !== point.id || pointsById.get(e.fromPointId)?.status === 'done');
+}
+
 function markStale(store: StoreLike, points: Point[], edges: Edge[], reason: string): string[] {
   // Check readiness before any writes so gate invalidation does not depend on traversal order.
   const changed = points.filter(point => {
     if (point.status !== 'needs_human') return point.status === 'done';
-    if (point.version === 1 && !point.conclusion && !point.lastRunId && !point.activeRunId) return false;
+    if (isUntouched(point)) return false;
     return !edges.some(e => e.toPointId === point.id && store.getPoint(e.fromPointId)?.status !== 'done');
   });
   for (const point of changed) {
@@ -68,6 +78,21 @@ export function propagateStale(store: StoreLike, sourcePointId: string, reason: 
     const edges = store.listEdges(source.goalId);
     const ids = getDownstreamPointIds(edges, sourcePointId);
     return markStale(store, ids.map(id => requirePoint(store, id)), edges, reason);
+  });
+}
+
+export function invalidateAddedPrerequisite(
+  store: StoreLike,
+  fromPointId: string,
+  toPointId: string,
+  edgesBefore: Edge[],
+): string[] {
+  return atomic(store, () => {
+    const from = requirePoint(store, fromPointId);
+    const to = requirePoint(store, toPointId);
+    const reason = `新增前置依赖「${from.title}」`;
+    const targets = [to, ...getDownstreamPointIds(edgesBefore, toPointId).map(id => requirePoint(store, id))];
+    return markStale(store, targets, edgesBefore, reason);
   });
 }
 
@@ -248,7 +273,11 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
           break;
         }
         case 'add_edge': {
+          const prevStatus = new Map(store.listPoints(goalId).map(p => [p.id, p.status]));
           store.createEdge({ goalId, fromPointId: resolve(op.fromPointId), toPointId: resolve(op.toPointId) });
+          for (const p of store.listPoints(goalId)) {
+            if (p.status === 'stale' && prevStatus.get(p.id) !== 'stale') staled.add(p.id);
+          }
           break;
         }
         case 'update_point': {

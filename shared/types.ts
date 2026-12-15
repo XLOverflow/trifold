@@ -27,6 +27,7 @@ export interface Goal {
   description: string;
   cwd: string;
   autoAdvance: boolean;
+  maxAutoSpawns: number;
   pinned: boolean;
   archived: boolean;
   createdAt: string;
@@ -75,6 +76,7 @@ export interface Point {
   version: number;
   activeRunId: string | null;
   lastRunId: string | null;
+  spawnedByRunId: string | null;
   nativeSessionId: string | null;
   nativeSessionPath: string | null;
   /** Point version reflected in the native session, or null if unknown. */

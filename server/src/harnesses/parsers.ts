@@ -337,13 +337,39 @@ export function isCodexContext(body: string): boolean {
   return /^\s*(<environment_context>|# AGENTS\.md instructions)/.test(body);
 }
 
+function nativeToolTitle(name: string, payload: unknown): string {
+  const clean = (value: string) => value.trim().replace(/\s+/g, ' ').slice(0, 120);
+  const label = name || 'tool';
+  let obj: Row | null = null;
+  if (payload && typeof payload === 'object') {
+    obj = payload as Row;
+  } else if (typeof payload === 'string' && payload.trimStart().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(payload);
+      if (parsed && typeof parsed === 'object') obj = parsed as Row;
+    } catch { /* Non-JSON tool input (e.g., Codex desktop exec JS snippets). */ }
+  }
+  if (obj) {
+    const cmd = string(obj.cmd ?? obj.command ?? obj.task_name ?? obj.agent_type ?? obj.path);
+    if (cmd) return `${label}: ${clean(cmd)}`;
+  }
+  if (typeof payload === 'string' && payload.trim()) {
+    const execCmd = /^\s*(?:text\s*\(\s*)?(?:await\s+)?(?:tools\.)?exec_command\s*\(\s*\{\s*cmd\s*:\s*([`'"])([\s\S]*?)\1\s*[,}]/.exec(payload)?.[2];
+    if (execCmd) return `${label}: ${clean(execCmd)}`;
+    const firstLine = payload.split('\n').map(l => l.trim()).find(Boolean);
+    if (firstLine) return `${label}: ${clean(firstLine)}`;
+  }
+  return label;
+}
+
 function codexNative(row: Row, now: string): Event[] {
   const p = object(row.payload);
   switch (row.type) {
     case 'session_meta':
       return [event(now, 'system', 'Codex session', p.cwd ?? p.id)];
     case 'token_usage_record':
-      return [event(now, 'usage', 'Token usage', p.usage ?? p.turn_token_usage)];
+      // Per-step token records are coalesced into one final Turn completed usage event below.
+      return [];
     case 'event_msg':
       if (p.type === 'user_message') return [event(now, isCodexContext(text(p.message)) ? 'system' : 'user', 'User', p.message)];
       if (p.type === 'agent_message') return [event(now, 'message', 'Codex', p.message)];
@@ -362,8 +388,11 @@ function codexNative(row: Row, now: string): Event[] {
           return summary ? [event(now, 'thinking', 'Reasoning', summary)] : [];
         }
         case 'function_call':
-        case 'custom_tool_call':
-          return [{ ...event(now, 'tool_call', string(p.name), p.arguments ?? p.input), toolName: string(p.name) }];
+        case 'custom_tool_call': {
+          const name = string(p.name);
+          const body = p.arguments ?? p.input;
+          return [{ ...event(now, 'tool_call', nativeToolTitle(name, body), body), toolName: name }];
+        }
         case 'function_call_output':
         case 'custom_tool_call_output':
           return [event(now, 'tool_result', 'Tool output', p.output)];
@@ -376,9 +405,42 @@ export function parseCodexNativeRollout(filePath: string): SessionEvent[] {
   // Some versions mirror the same message in both response_item and event_msg.
   let previous: Event | undefined;
   let previousType: unknown;
-  return nativeEvents(filePath, (row, now) => {
-    const events = codexNative(row, now);
-    const e = events[0];
+  let totalUsage: RunUsage | undefined;
+  let summedUsage: RunUsage | undefined;
+  let turnUsage: RunUsage | undefined;
+  let usageTimestamp = '';
+  const events = nativeEvents(filePath, (row, now) => {
+    const p = object(row.payload);
+    if (row.type === 'event_msg' && p.type === 'token_count') {
+      const parsed = usage({ usage: object(p.info).total_token_usage });
+      if (parsed) {
+        totalUsage = parsed;
+        usageTimestamp = now;
+      }
+    } else if (row.type === 'token_usage_record') {
+      const step = usage({ usage: p.usage });
+      if (step) {
+        summedUsage = {
+          ...(summedUsage?.inputTokens !== undefined || step.inputTokens !== undefined
+            ? { inputTokens: (summedUsage?.inputTokens ?? 0) + (step.inputTokens ?? 0) } : {}),
+          ...(summedUsage?.cachedInputTokens !== undefined || step.cachedInputTokens !== undefined
+            ? { cachedInputTokens: (summedUsage?.cachedInputTokens ?? 0) + (step.cachedInputTokens ?? 0) } : {}),
+          ...(summedUsage?.cacheWriteTokens !== undefined || step.cacheWriteTokens !== undefined
+            ? { cacheWriteTokens: (summedUsage?.cacheWriteTokens ?? 0) + (step.cacheWriteTokens ?? 0) } : {}),
+          ...(summedUsage?.outputTokens !== undefined || step.outputTokens !== undefined
+            ? { outputTokens: (summedUsage?.outputTokens ?? 0) + (step.outputTokens ?? 0) } : {}),
+        };
+        usageTimestamp = now;
+      } else {
+        const turn = usage({ usage: p.turn_token_usage });
+        if (turn) {
+          turnUsage = turn;
+          usageTimestamp = now;
+        }
+      }
+    }
+    const items = codexNative(row, now);
+    const e = items[0];
     if (e && ['user', 'thinking', 'message'].includes(e.kind)) {
       if (previousType !== row.type && previous?.kind === e.kind && previous.text === e.text) {
         previous = undefined;
@@ -387,8 +449,20 @@ export function parseCodexNativeRollout(filePath: string): SessionEvent[] {
       previous = e;
       previousType = row.type;
     }
-    return events;
+    return items;
   });
+  const finalUsage = totalUsage ?? summedUsage ?? turnUsage;
+  if (finalUsage) {
+    events.push({ ...event(usageTimestamp || new Date().toISOString(), 'usage', 'Turn completed', finalUsage, 'ok'), index: events.length });
+  }
+  return events;
+}
+
+export function extractUsageFromEvents(events: SessionEvent[]): RunUsage | undefined {
+  const last = events.findLast(e => e.kind === 'usage' && e.text.trim());
+  if (!last) return undefined;
+  const parsed = decode(last.text);
+  return usage(parsed) ?? usage({ usage: parsed });
 }
 
 export function parseAgyNativeTranscript(filePath: string): SessionEvent[] {
@@ -404,7 +478,8 @@ export function parseAgyNativeTranscript(filePath: string): SessionEvent[] {
     if (Array.isArray(row.tool_calls)) {
       for (const tool of row.tool_calls.map(object)) {
         const name = string(tool.name);
-        events.push({ ...event(now, 'tool_call', name, tool.args ?? tool.arguments), toolName: name });
+        const body = tool.args ?? tool.arguments;
+        events.push({ ...event(now, 'tool_call', nativeToolTitle(name, body), body), toolName: name });
       }
     }
     return events;

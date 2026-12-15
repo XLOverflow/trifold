@@ -5,9 +5,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
 import type { HarnessKind, NativeSessionSummary } from '../../../shared/types.ts';
+import { codexHome } from './detect.ts';
 import { isCodexContext } from './parsers.ts';
 
-const codexHome = () => join(homedir(), '.codex');
 const codexRoot = () => join(codexHome(), 'sessions');
 const agyRoot = () => join(homedir(), '.gemini/antigravity');
 const brainRoot = () => join(agyRoot(), 'brain');

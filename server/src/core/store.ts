@@ -13,15 +13,18 @@ import {
   type CrossReadRecord, type Edge, type Goal, type GoalGraphSnapshot, type HarnessKind,
   type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings,
 } from '../../../shared/types.ts';
-import { EdgeConflictError, propagateStale, wouldCreateCycle } from './graph.ts';
+import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, wouldCreateCycle } from './graph.ts';
 
 export class TargetGoalNotFoundError extends Error {}
 export class InvalidTargetTaskError extends Error {}
+export class InvalidEdgeEndpointError extends Error {}
 
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
 const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage', 'upstreamVersions']);
 const goalFlags = ['autoAdvance', 'pinned', 'archived'] as const;
+const defaultMaxAutoSpawns = 4;
+const spawnLimitColumn = `maxAutoSpawns INTEGER NOT NULL DEFAULT ${defaultMaxAutoSpawns} CHECK(maxAutoSpawns BETWEEN 0 AND 20)`;
 const effortSet = new Set<string>(REASONING_EFFORTS);
 
 function parseEffort(value: unknown): ReasoningEffort | null {
@@ -93,6 +96,7 @@ export class TrifoldStore implements StoreLike {
         id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
         cwd TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
         autoAdvance INTEGER NOT NULL DEFAULT 0,
+        ${spawnLimitColumn},
         pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0
       ) STRICT;
       CREATE TABLE IF NOT EXISTS tasks (
@@ -106,7 +110,7 @@ export class TrifoldStore implements StoreLike {
         model TEXT, status TEXT NOT NULL DEFAULT 'pending'
           CHECK(status IN ('pending','running','needs_human','done','stale','failed')),
         locked_by_human INTEGER NOT NULL DEFAULT 0, conclusion TEXT, pendingQuestion TEXT, staleReason TEXT,
-        version INTEGER NOT NULL DEFAULT 1, activeRunId TEXT, lastRunId TEXT,
+        version INTEGER NOT NULL DEFAULT 1, activeRunId TEXT, lastRunId TEXT, spawnedByRunId TEXT,
         nativeSessionId TEXT, nativeSessionPath TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
         UNIQUE(goalId, id), FOREIGN KEY(goalId, taskId) REFERENCES tasks(goalId, id) ON DELETE CASCADE
       ) STRICT;
@@ -142,8 +146,10 @@ export class TrifoldStore implements StoreLike {
     for (const key of goalFlags) {
       if (!goalColumns.has(key)) this.db.exec(`ALTER TABLE goals ADD COLUMN ${key} INTEGER NOT NULL DEFAULT 0`);
     }
+    if (!goalColumns.has('maxAutoSpawns')) this.db.exec(`ALTER TABLE goals ADD COLUMN ${spawnLimitColumn}`);
     if (goalColumns.has('version')) this.db.exec('ALTER TABLE goals DROP COLUMN version');
     const pointColumns = this.columns('points');
+    if (!pointColumns.has('spawnedByRunId')) this.db.exec('ALTER TABLE points ADD COLUMN spawnedByRunId TEXT');
     if (!pointColumns.has('locked_by_human')) {
       this.db.exec('ALTER TABLE points ADD COLUMN locked_by_human INTEGER NOT NULL DEFAULT 0');
     }
@@ -366,13 +372,13 @@ export class TrifoldStore implements StoreLike {
   createGoal(input: CreateGoalInput): Goal {
     const timestamp = now();
     return this.one<Goal>(`
-      INSERT INTO goals (id, title, description, cwd, createdAt, updatedAt)
-      VALUES (?, ?, ?, ?, ?, ?) RETURNING *`, id('g'), input.title, input.description ?? '',
-      input.cwd ?? process.cwd(), timestamp, timestamp)!;
+      INSERT INTO goals (id, title, description, cwd, createdAt, updatedAt, maxAutoSpawns)
+      VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('g'), input.title, input.description ?? '',
+      input.cwd ?? process.cwd(), timestamp, timestamp, input.maxAutoSpawns ?? defaultMaxAutoSpawns)!;
   }
 
   updateGoal(key: string, input: UpdateGoalInput): Goal | null {
-    return this.update<Goal>('goals', key, input, ['title', 'description', 'cwd', ...goalFlags]);
+    return this.update<Goal>('goals', key, input, ['title', 'description', 'cwd', 'maxAutoSpawns', ...goalFlags]);
   }
 
   deleteGoal(key: string): boolean {
@@ -407,21 +413,34 @@ export class TrifoldStore implements StoreLike {
     return this.all('SELECT * FROM points WHERE goalId = ? ORDER BY rowid', goalId);
   }
 
+  countAutoSpawnedPoints(goalId: string): number {
+    return this.one<{ count: number }>(
+      'SELECT count(*) AS count FROM points WHERE goalId = ? AND spawnedByRunId IS NOT NULL', goalId,
+    )!.count;
+  }
+
   getPoint(key: string): Point | null {
     return this.one('SELECT * FROM points WHERE id = ?', key);
   }
 
   createPoint(input: CreatePointInput): { point: Point; edges: Edge[] } {
     return this.transaction(() => {
+      if (this.getTask(input.taskId)?.goalId !== input.goalId) {
+        throw new InvalidTargetTaskError(`Task not found in target goal: ${input.taskId}`);
+      }
       const timestamp = now();
       const point = this.one<Point>(`
-        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, locked_by_human, createdAt, updatedAt)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
+        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, locked_by_human, createdAt, updatedAt, spawnedByRunId)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
         input.title, input.prompt, input.harness ?? 'codex', input.model ?? null,
-        Number(input.lockedByHuman ?? false), timestamp, timestamp)!;
-      const edges = [...new Set(input.dependsOn)].map(fromPointId => this.createEdge({
-        goalId: point.goalId, fromPointId, toPointId: point.id,
-      }));
+        Number(input.lockedByHuman ?? false), timestamp, timestamp, input.spawnedByRunId ?? null)!;
+      const edges: Edge[] = [];
+      for (const fromPointId of input.dependsOn ?? []) {
+        edges.push(this.createEdge({ goalId: point.goalId, fromPointId, toPointId: point.id }));
+      }
+      for (const toPointId of input.insertBefore ?? []) {
+        edges.push(this.createEdge({ goalId: point.goalId, fromPointId: point.id, toPointId }));
+      }
       return { point, edges };
     });
   }
@@ -490,16 +509,21 @@ export class TrifoldStore implements StoreLike {
   }
 
   createEdge(input: Parameters<StoreLike['createEdge']>[0]): Edge {
-    const { goalId, fromPointId, toPointId } = input;
+    const { goalId, fromPointId, toPointId, invalidate = true } = input;
     return this.transaction(() => {
-      if (wouldCreateCycle(this.listEdges(goalId), fromPointId, toPointId)) {
+      const edgesBefore = this.listEdges(goalId);
+      if (wouldCreateCycle(edgesBefore, fromPointId, toPointId)) {
         throw new EdgeConflictError('Dependency would create a cycle');
       }
+      const endpoints = this.db.prepare('SELECT id FROM points WHERE goalId = ? AND id IN (?, ?)')
+        .all(goalId, fromPointId, toPointId);
+      if (endpoints.length !== 2) throw new InvalidEdgeEndpointError('Both points must belong to this goal');
       const edge = this.one<Edge>(`
         INSERT INTO edges (id, goal_id, from_point_id, to_point_id, created_at)
         VALUES (?, ?, ?, ?, ?) ON CONFLICT(goal_id, from_point_id, to_point_id) DO NOTHING
         RETURNING ${edgeFields}`, id('e'), goalId, fromPointId, toPointId, now());
       if (!edge) throw new EdgeConflictError('Duplicate edge');
+      if (invalidate) invalidateAddedPrerequisite(this, fromPointId, toPointId, edgesBefore);
       return edge;
     });
   }

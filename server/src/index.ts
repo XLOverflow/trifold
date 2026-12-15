@@ -48,9 +48,10 @@ export function startServer(options?: { port?: number; host?: string; dataDir?: 
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const { server, apiUrl, store } = startServer();
+  const { server, apiUrl, store, runner } = startServer();
   server.listen(PORT, HOST, () => {
     console.log(`[trifold] listening on ${apiUrl}`);
     console.log(`[trifold] data directory: ${store.dataDir}`);
+    void runner.detectHarnesses().catch(() => {});
   });
 }

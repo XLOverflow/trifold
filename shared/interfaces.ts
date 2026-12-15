@@ -30,6 +30,7 @@ export interface CreateGoalInput {
   title: string;
   description?: string;
   cwd?: string;
+  maxAutoSpawns?: number;
 }
 
 export interface UpdateGoalInput {
@@ -37,6 +38,7 @@ export interface UpdateGoalInput {
   description?: string;
   cwd?: string;
   autoAdvance?: boolean;
+  maxAutoSpawns?: number;
   pinned?: boolean;
   archived?: boolean;
 }
@@ -56,6 +58,8 @@ export interface CreatePointInput {
   harness?: HarnessKind;
   model?: string | null;
   dependsOn?: string[];
+  insertBefore?: string[];
+  spawnedByRunId?: string | null;
 }
 
 export interface UpdatePointInput {
@@ -157,6 +161,7 @@ export interface StoreLike {
   deleteTask(id: string): boolean;
 
   listPoints(goalId: string): Point[];
+  countAutoSpawnedPoints(goalId: string): number;
   getPoint(id: string): Point | null;
   createPoint(input: CreatePointInput): { point: Point; edges: Edge[] };
   updatePoint(id: string, input: UpdatePointInput): Point | null;
@@ -169,6 +174,7 @@ export interface StoreLike {
     goalId: string;
     fromPointId: string;
     toPointId: string;
+    invalidate?: boolean;
   }): Edge;
   deleteEdge(id: string): boolean;
 
@@ -191,9 +197,10 @@ export interface StoreLike {
 }
 
 export type InheritStrategy = 'auto' | 'append' | 'fork';
+export type HarnessDetectionOptions = { forceRefresh?: boolean };
 
 export interface HarnessRunnerLike {
-  detectHarnesses(settings?: TrifoldSettings): Promise<HarnessStatus[]>;
+  detectHarnesses(settings?: TrifoldSettings, opts?: HarnessDetectionOptions): Promise<HarnessStatus[]>;
   getLiveRunIds(): string[];
   startPointRun(args: {
     pointId: string;

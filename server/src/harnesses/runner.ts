@@ -1,25 +1,24 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { closeSync, mkdirSync, openSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, delimiter, dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import type {
   CommitOrganizedGoalsResult, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
-  Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
+  Point, ReasoningEffort, Run, RunUsage, SessionEvent,
 } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
 import {
-  getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
+  getReadyPoints, graphPatchFields, isActiveHumanGate, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { TargetGoalNotFoundError } from '../core/store.ts';
-import { detectHarnesses, resolveAgyBin, resolveCodexBin } from './detect.ts';
+import { detectHarnesses, harnessPath, resolveAgyBin, resolveCodexBin } from './detect.ts';
 import { extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, listNativeSessions } from './native-sessions.ts';
 import {
-  extractJsonFromText, parseAgyNativeTranscript, parseAgyStreamLine, parseCodexNativeRollout, parseCodexStreamLine,
-  readCodexCumulativeUsage,
+  extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine,
+  parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from './parsers.ts';
 
 type Event = Omit<SessionEvent, 'index'>;
@@ -31,7 +30,7 @@ type RunnerOptions = {
 };
 type Args<K extends keyof HarnessRunnerLike> = Parameters<HarnessRunnerLike[K]>[0];
 type PreparedSession = OrganizeSessionItem & {
-  eventsPath: string; prompt: string; summary: string; saved: boolean;
+  eventsPath: string; prompt: string; summary: string; usage?: RunUsage; saved: boolean;
 };
 type Active = { child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void> };
 type Result = { message: string; usage?: RunUsage; error?: string };
@@ -214,10 +213,12 @@ async function execute(
   const { harness, cwd, prompt, planning } = args;
   const plain = Boolean(retry.plain);
   const noEphemeral = Boolean(retry.noEphemeral);
+  if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`Working directory does not exist: ${cwd}`);
+  }
   const bin = harness === 'codex' ? resolveCodexBin() : resolveAgyBin();
   if (!bin) throw new Error(`${harness} executable not found`);
-  const env: NodeJS.ProcessEnv = { ...process.env, ...args.env,
-    PATH: [dirname(process.execPath), join(homedir(), '.local/bin'), process.env.PATH].join(delimiter) };
+  const env: NodeJS.ProcessEnv = { ...process.env, ...args.env, PATH: harnessPath(bin) };
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
   }
@@ -260,7 +261,7 @@ async function execute(
   const code = await closed;
   const { result, seen, lastError } = parser.finish();
   // Never replay a turn after a model/transport failure: only retry an argument parser rejection.
-  if (code && harness === 'codex' && args.resumeId && !plain && !failure && !seen &&
+  if (code && harness === 'codex' && (args.resumeId || args.forkId) && !plain && !failure && !seen &&
       /(?:unexpected|unknown|unrecognized|unsupported)[^\n]*--json\b|--json\b[^\n]*not supported/i.test(stderr)) {
     return execute(args, { start, plain: true, noEphemeral });
   }
@@ -287,8 +288,8 @@ export class HarnessRunner implements HarnessRunnerLike {
     this.options = options;
   }
 
-  detectHarnesses = (settings?: TrifoldSettings) =>
-    detectHarnesses(settings ?? this.options.store.getSettings());
+  detectHarnesses: HarnessRunnerLike['detectHarnesses'] = (settings, opts) =>
+    detectHarnesses(settings ?? this.options.store.getSettings(), opts);
   listNativeSessions = listNativeSessions;
 
   getLiveRunIds() {
@@ -477,7 +478,10 @@ export class HarnessRunner implements HarnessRunnerLike {
     const { store } = this.options;
     try {
       if (!store.getGoal(goalId)?.autoAdvance) return { startedRuns: [] };
-      const blocker = store.listPoints(goalId).find(p => p.status === 'needs_human' || p.status === 'failed');
+      const points = store.listPoints(goalId);
+      const pointsById = new Map(points.map(p => [p.id, p]));
+      const edges = store.listEdges(goalId);
+      const blocker = points.find(p => p.status === 'failed' || isActiveHumanGate(p, pointsById, edges));
       if (blocker) return { startedRuns: [], pausedReason: blocker.status };
 
       const { startedRuns } = await this.runReadyPoints(
@@ -587,9 +591,10 @@ export class HarnessRunner implements HarnessRunnerLike {
         if (!events.length) throw new InvalidNativeSessionError('Empty native session');
         const prompt = events.find(e => e.kind === 'user')?.text || item.title || sessionId;
         const summary = events.findLast(e => e.kind === 'message' && e.text.trim())?.text || prompt;
+        const usage = extractUsageFromEvents(events);
         const eventsPath = this.eventsPath();
         mkdirSync(dirname(eventsPath));
-        prepared.set(sessionId, { ...item, prompt, summary: truncateSummary(summary), eventsPath, saved: false });
+        prepared.set(sessionId, { ...item, prompt, summary: truncateSummary(summary), usage, eventsPath, saved: false });
         // Parsers already assign contiguous indices. No other writer can see this new file before commit.
         const fd = openSync(eventsPath, 'wx');
         try {
@@ -621,7 +626,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       conclusion: { summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'native_import' },
     });
     session.saved = true;
-    return { point: imported, run: store.updateRun(run.id, { status: 'done', endedAt })! };
+    return { point: imported, run: store.updateRun(run.id, { status: 'done', endedAt, usage: session.usage })! };
   }
 
   async importNativeSession(item: Args<'importNativeSession'>) {
@@ -670,6 +675,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         }
 
         // Cross-task dependencies can reference sessions imported later, or already present.
+        const createdPoints = new Set(entry.createdPointIds);
         const edges = new Set(store.listEdges(goalId).map(e => e.fromPointId + ':' + e.toPointId));
         for (const [index, task] of draft.tasks.entries()) {
           for (const edge of task.edges ?? []) {
@@ -677,7 +683,7 @@ export class HarnessRunner implements HarnessRunnerLike {
             const toPointId = ids.get(edge.to)!;
             const key = fromPointId + ':' + toPointId;
             if (fromPointId === toPointId || edges.has(key)) continue;
-            store.createEdge({ goalId, fromPointId, toPointId });
+            store.createEdge({ goalId, fromPointId, toPointId, invalidate: !createdPoints.has(toPointId) });
             edges.add(key);
             entry.createdEdgeCount++;
           }

@@ -49,10 +49,28 @@ function stripMarkdown(value: string): string {
   return value.replace(/[#*`>_]+/g, '').replace(/\s+/g, ' ').trim();
 }
 
+const CARD_SUMMARY_LIMIT = 400;
+const HUMAN_CARD_SUMMARY_LIMIT = 2000;
+const HUMAN_CARD_HEAD_CHARS = 300;
+const HUMAN_CARD_TAIL_MIN_CHARS = 1600;
+
+function slicePrefix(value: string, limit: number): string {
+  return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+}
+
+function sliceSuffix(value: string, limit: number): string {
+  return value.slice(-limit).replace(/^[\uDC00-\uDFFF]/, '');
+}
+
 function summarizePoint(point: Point): string {
-  const raw = point.conclusion?.summary || point.pendingQuestion?.question || point.prompt;
+  const latestHighlight = point.conclusion?.source === 'human_edit'
+    ? point.conclusion.highlights?.map(stripMarkdown).filter(Boolean).at(-1)
+    : undefined;
+  const raw = latestHighlight || point.conclusion?.summary || point.pendingQuestion?.question || point.prompt;
   const clean = stripMarkdown(raw);
-  return clean.length > 220 ? clean.slice(0, 219) + '…' : clean;
+  if (clean.length <= 220) return clean;
+  if (point.conclusion?.source === 'human_edit') return '…' + sliceSuffix(clean, 219);
+  return slicePrefix(clean, 219) + '…';
 }
 
 interface SyncDeltaInfo {
@@ -130,15 +148,42 @@ function formatSyncDeltaBlock(target: Point, reason: string, scope: 'upstream' |
   return lines.join('\n');
 }
 
+function formatCardSummary(item: UpstreamContextItem, point: Point): string {
+  const rawSummary = point.conclusion?.summary ?? '';
+  const summary = rawSummary.replace(/\s+/g, ' ').trim();
+  const highlights = point.conclusion?.highlights?.map((h) => h.replace(/\s+/g, ' ').trim()).filter(Boolean) ?? [];
+  const isHumanOrInline = point.conclusion?.source === 'human_edit' || item.delivery === 'inline_text';
+  if (!isHumanOrInline) {
+    return summary.length > CARD_SUMMARY_LIMIT ? slicePrefix(summary, CARD_SUMMARY_LIMIT - 1) + '…' : summary;
+  }
+  const latestHighlight = highlights.at(-1) ?? '';
+  let body = summary;
+  if (body.length > HUMAN_CARD_SUMMARY_LIMIT) {
+    const lastParagraph = rawSummary
+      .split(/\n\s*\n/)
+      .map((part) => part.replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .at(-1) ?? '';
+    const tailSize = Math.max(HUMAN_CARD_TAIL_MIN_CHARS, latestHighlight.length, lastParagraph.length);
+    body = body.length <= HUMAN_CARD_HEAD_CHARS + tailSize + 3
+      ? body
+      : `${slicePrefix(body, HUMAN_CARD_HEAD_CHARS).trimEnd()} … ${sliceSuffix(body, tailSize).trimStart()}`;
+  }
+  if (latestHighlight && !body.includes(latestHighlight)) {
+    body = body ? `${body} | latest decision: ${latestHighlight}` : latestHighlight;
+  }
+  return body;
+}
+
 function formatUpstreamCard(item: UpstreamContextItem, point: Point): string {
-  const summary = point.conclusion?.summary.replace(/\s+/g, ' ') ?? '';
+  const summary = formatCardSummary(item, point);
   const artifacts = point.conclusion?.artifacts ?? [];
   const prefix = item.delivery === 'inline_text' ? 'decision/inline' : 'upstream';
   return [
     prefix,
     point.id,
     point.title,
-    summary.length > 400 ? summary.slice(0, 399) + '…' : summary,
+    summary,
     artifacts.length && 'artifacts: ' + artifacts.join(', '),
   ]
     .filter(Boolean)

@@ -9,6 +9,7 @@ const usage = `Usage: trifold <command>
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]
   spawn-point --task <id> --title '...' --prompt '...' [--harness codex|agy] [--depends-on id1,id2]
+              [--insert-before id1,id2]
   link <fromPointId> <toPointId>
   ask-human --question '...' [--options 'A|B|C']
   commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2']
@@ -32,9 +33,9 @@ export const tools = [
     eventIndex: { type: 'integer', minimum: 0, description: 'Read one full event by its index, ignoring filters and paging. Set maxChars to cap it.' },
     includeRaw: { type: 'boolean', description: 'Include original raw payloads (off by default).' },
   }, ['pointId']),
-  tool('spawn_point', 'Create a point in a task with optional dependencies.', {
+  tool('spawn_point', 'Create a point after dependsOn and before insertBefore, preserving existing edges.', {
     goalId: string, taskId: string, title: string, prompt: string, harness: { ...string, enum: ['codex', 'agy'] },
-    dependsOn: strings,
+    dependsOn: strings, insertBefore: strings,
   }, ['taskId', 'title', 'prompt']),
   tool('link_points', 'Link points: toPoint builds on fromPoint.', {
     goalId: string, fromPointId: string, toPointId: string,
@@ -106,13 +107,15 @@ export async function callTool(name, args = {}) {
     case 'trifold_ask_human': {
       if (!caller) throw new Error('TRIFOLD_POINT_ID is required');
       const runId = process.env.TRIFOLD_RUN_ID;
-      const payload = runId ? { ...args, runId } : args;
-      return request(`points/${id(caller)}/agent/${name === 'trifold_commit' ? 'commit' : 'ask-human'}`, payload);
+      if (!runId) throw new Error('TRIFOLD_RUN_ID is required');
+      return request(`points/${id(caller)}/agent/${name === 'trifold_commit' ? 'commit' : 'ask-human'}`, { ...args, runId });
     }
     default: {
       const goal = id(await resolveGoal(args, caller));
       if (name === 'trifold_graph') return request(`goals/${goal}/graph`);
       const { goalId, ...body } = args;
+      if (caller) body.callerPointId = caller;
+      if (process.env.TRIFOLD_RUN_ID) body.runId = process.env.TRIFOLD_RUN_ID;
       return request(`goals/${goal}/${name === 'trifold_spawn_point' ? 'points' : 'edges'}`, body);
     }
   }
@@ -145,9 +148,12 @@ async function main([command, ...argv]) {
   }
   if (command === 'serve') {
     const { startServer } = await import('../server/src/index.ts');
-    const { server, apiUrl } = startServer();
+    const { server, apiUrl, runner } = startServer();
     const url = new URL(apiUrl);
-    server.listen(Number(url.port || 80), url.hostname, () => console.log('[trifold] listening on ' + apiUrl));
+    server.listen(Number(url.port || 80), url.hostname, () => {
+      console.log('[trifold] listening on ' + apiUrl);
+      void runner.detectHarnesses().catch(() => {});
+    });
     return;
   }
 
@@ -155,7 +161,7 @@ async function main([command, ...argv]) {
   const schema = tools.find(t => t.name === name)?.inputSchema;
   if (!schema) throw new Error(usage);
   const positional = command === 'link' ? ['fromPointId', 'toPointId'] : command === 'read-session' ? ['pointId'] : [];
-  const flags = { goalId: 'goal', taskId: 'task', dependsOn: 'depends-on',
+  const flags = { goalId: 'goal', taskId: 'task', dependsOn: 'depends-on', insertBefore: 'insert-before',
     maxChars: 'max-chars', eventIndex: 'event-index', includeRaw: 'include-raw' };
   const options = {};
   const fields = {};
