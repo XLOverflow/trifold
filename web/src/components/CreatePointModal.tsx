@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Loader2, Play, X } from 'lucide-react';
-import type {
-  HarnessKind,
-  HarnessStatus,
-  Point,
-  ReasoningEffort,
-  Task,
+import {
+  HARNESSES,
+  type HarnessKind,
+  type HarnessStatus,
+  type Point,
+  type ReasoningEffort,
+  type Task,
 } from '../../../shared/types.ts';
 import { getHarnessDisplayName } from '../lib/layout.ts';
 
@@ -279,8 +280,9 @@ export function CreatePointModal({
                     setModel('');
                   }}
                 >
-                  <option value="codex">{getHarnessDisplayName('codex')}</option>
-                  <option value="agy">{getHarnessDisplayName('agy')}</option>
+                  {HARNESSES.map((kind) => (
+                    <option key={kind} value={kind}>{getHarnessDisplayName(kind)}</option>
+                  ))}
                 </select>
                 <select
                   className="tf-select tf-mono"
@@ -292,13 +294,13 @@ export function CreatePointModal({
                   <option value="">
                     默认 ({defaultEffort}
                     {harnessInfo?.defaultModel
-                      ? ` · ${harnessInfo.defaultModel}`
+                      ? ` · ${harnessInfo.modelLabels?.[harnessInfo.defaultModel] ?? harnessInfo.defaultModel}`
                       : ''}
                     )
                   </option>
                   {availableModels.map((m) => (
                     <option key={m} value={m}>
-                      {m}
+                      {harnessInfo?.modelLabels?.[m] ?? m}
                     </option>
                   ))}
                 </select>

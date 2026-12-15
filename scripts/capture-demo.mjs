@@ -381,7 +381,7 @@ try {
   const points = await seed(home);
   console.log('Verified four locked points, three context deliveries and two session reads');
   browser = spawn(chrome, [
-    '--headless', '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check',
+    '--headless', '--use-mock-keychain', '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--disable-extensions', '--disable-gpu', '--hide-scrollbars',
     '--force-color-profile=srgb', '--window-size=1280,800', '--user-data-dir=' + join(home, 'profile'),
     ...(chrome.endsWith('chrome-headless-shell') ? ['--single-process'] : []), 'about:blank',

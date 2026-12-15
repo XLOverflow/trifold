@@ -28,7 +28,7 @@ import {
   detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin,
 } from '../server/src/harnesses/detect.ts';
 import {
-  extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine,
+  extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
   parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from '../server/src/harnesses/parsers.ts';
 
@@ -101,6 +101,54 @@ test('agy: nested step updates preserve whitespace, result is authoritative', ()
   const failure = parseAgyStreamLine('{"event":"result","result":{"status":"ERROR","response":"timeout"}}');
   assert.equal(failure.events[0].kind, 'error');
   assert.equal(failure.finalMessage, undefined);
+});
+
+test('Claude Code: hooks are ignored, blocks become events, cache tokens count as input and errors come from the result', () => {
+  const parse = (value: unknown) => parseClaudeStreamLine(JSON.stringify(value), now);
+  assert.deepEqual(parse({ type: 'system', subtype: 'hook_started', session_id: 'hook' }), { events: [] });
+  assert.equal(parse({ type: 'system', subtype: 'init', session_id: 'sid', model: 'm' }).sessionId, 'sid');
+  const content = [
+    { type: 'thinking', thinking: '' }, { type: 'thinking', thinking: 'Plan' },
+    { type: 'text', text: 'Checking' }, { type: 'tool_use', name: 'Bash', input: { command: 'pwd' } },
+  ];
+  const { events } = parse({ type: 'assistant', message: { content } });
+  assert.deepEqual(events.map(e => e.kind), ['thinking', 'message', 'tool_call']);
+  assert.equal(events[2].toolName, 'Bash');
+  assert.match(events[2].text, /pwd/);
+  assert.deepEqual(parse({ type: 'assistant', parent_tool_use_id: 'sub', message: { content } }).events.map(e => e.kind),
+    ['thinking', 'tool_call']);
+  const tool = parse({ type: 'user', message: { content: [{ type: 'tool_result', content: 'denied', is_error: true }] } });
+  assert.deepEqual([tool.events[0].kind, tool.events[0].status, tool.events[0].text], ['tool_result', 'error', 'denied']);
+
+  const usage = { input_tokens: 3, cache_read_input_tokens: 90, cache_creation_input_tokens: 7, output_tokens: 5 };
+  const result = parse({ type: 'result', subtype: 'success', is_error: false, result: 'Done', usage, total_cost_usd: 9,
+    model_usage_since_last_result: {
+      main: { inputTokens: 3, cacheReadInputTokens: 90, cacheCreationInputTokens: 7, outputTokens: 5, costUSD: 0.25 },
+      helper: { inputTokens: 10, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 2, costUSD: 0.5 },
+    } });
+  assert.equal(result.finalMessage, 'Done');
+  assert.deepEqual(result.usage, { inputTokens: 110, cachedInputTokens: 90, cacheWriteTokens: 7, outputTokens: 7, costUsd: 0.75 });
+  assert.deepEqual(parse({ type: 'result', result: 'Done', usage, total_cost_usd: 9 }).usage,
+    { inputTokens: 100, cachedInputTokens: 90, cacheWriteTokens: 7, outputTokens: 5 });
+  assert.equal(parse({ type: 'result', result: 'Done', usage,
+    model_usage_since_last_result: { main: { costUSD: 0.25 }, helper: { outputTokens: 2 } } }).usage?.costUsd, undefined);
+  assert.deepEqual(parse({ type: 'result', result: 'Done', usage, duration_ms: 4, model_usage_since_last_result: {} }).usage,
+    { durationMs: 4 });
+
+  // An expired login reports subtype "success" and repeats the error as an assistant message.
+  assert.deepEqual(parse({ type: 'assistant', is_api_error_message: true, message: { content: [{ type: 'text', text: 'x' }] } }).events, []);
+  assert.equal(parse({ type: 'result', subtype: 'success', is_error: true, result: 'Login expired' }).failure, 'Login expired');
+  assert.equal(parse({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['No conversation'] }).failure,
+    'No conversation');
+});
+
+test('Claude Code partial rows give live answer text only and never become stored events', () => {
+  const delta = (value: object, extra = {}) => parseClaudeStreamLine(JSON.stringify({
+    type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', delta: value }, ...extra,
+  }));
+  assert.deepEqual(delta({ type: 'text_delta', text: 'Hi' }), { events: [], delta: 'Hi' });
+  assert.deepEqual(delta({ type: 'thinking_delta', thinking: 'secret' }), { events: [], delta: '' });
+  assert.deepEqual(delta({ type: 'text_delta', text: 'sub' }, { parent_tool_use_id: 'x' }), { events: [] });
 });
 
 test('stream parsers ignore diagnostics, malformed and unknown frames', () => {
@@ -244,7 +292,7 @@ test('Codex desktop rollouts coalesce per-step usage, format exec tool titles, a
 
 test('detection discovers harnesses dynamically without hardcoded private models', async () => {
   const statuses = await detectHarnesses();
-  assert.deepEqual(statuses.map(h => h.kind), ['codex', 'agy']);
+  assert.deepEqual(statuses.map(h => h.kind), ['codex', 'agy', 'claude']);
   for (const status of statuses) {
     assert.ok(Array.isArray(status.models));
     assert.equal(typeof status.defaultModel, 'string');
@@ -260,7 +308,7 @@ test('Codex reads single-quoted TOML defaults and double-quoted profile models',
 model = "secondary"
 [profiles.empty]
 model = "" # use "default"`);
-  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'] });
+  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'], labels: {} });
 });
 
 test('common bin directories resolve both harnesses outside PATH', t => {
@@ -338,6 +386,7 @@ function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://loc
 function isolateHome(t: TestContext, home: string) {
   setEnv(t, 'HOME', home);
   setEnv(t, 'CODEX_HOME', '');
+  setEnv(t, 'CLAUDE_CONFIG_DIR', '');
 }
 
 test('install-skill copies the bundled Skill into a custom directory or the isolated default home', async t => {
@@ -439,21 +488,26 @@ test('KV benchmark runs matching strategies through an isolated server and prese
   writeFileSync(bin, `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
-const agy = args.includes('stream-json');
-const fork = args[1] === 'fork';
-const append = agy ? args.includes('--conversation') : args[1] === 'resume';
+const claude = args.includes('--verbose');
+const agy = args.includes('stream-json') && !claude;
+const fork = claude ? args.includes('--fork-session') : args[1] === 'fork';
+const append = agy ? args.includes('--conversation') : claude ? args.includes('--resume') && !fork : args[1] === 'resume';
 const inherited = fork || append;
 const prompt = agy ? args.at(-1) : fs.readFileSync(0, 'utf8');
 const send = row => console.log(JSON.stringify(row));
 if (!process.env.TRIFOLD_API_URL.endsWith(':' + process.env.TRIFOLD_PORT)) process.exit(2);
 const seed = prompt.includes('Seed the lookup table');
 if (seed) fs.writeFileSync('table', prompt);
-if (inherited && (agy ? args[args.indexOf('--conversation') + 1] : args.at(-2)) !== 'seed') process.exit(3);
+const source_id = agy ? args[args.indexOf('--conversation') + 1] : claude ? args[args.indexOf('--resume') + 1] : args.at(-2);
+if (inherited && source_id !== 'seed') process.exit(3);
 if (inherited && prompt.includes('K017=')) process.exit(4);
 const source = inherited ? fs.readFileSync('table', 'utf8') : prompt;
 const lookup = key => source.split(key + '=')[1].split('\\n')[0];
 const answer = seed ? 'READY' : lookup('K017') + ':' + lookup('K143');
-if (agy) {
+if (claude) {
+  send({type:'system',subtype:'init',session_id:seed || append ? 'seed' : fork ? 'branch' : 'fresh'});
+  send({type:'result',result:answer,usage:{input_tokens:10,cache_read_input_tokens:append ? 90 : fork ? 80 : 0,cache_creation_input_tokens:append ? 0 : fork ? 10 : 90}});
+} else if (agy) {
   send({event:'init',conversation_id:seed || append ? 'seed' : 'fresh',init:{}});
   send({event:'result',result:{status:'SUCCESS',response:answer}});
 } else {
@@ -463,19 +517,21 @@ if (agy) {
 }
 `, { mode: 0o755 });
   const { stdout } = await promisify(execFile)(process.execPath, [
-    'scripts/bench-kv-cache.mjs', '--harness', 'all', '--trials', '2', '--effort', 'low', '--json',
-  ], { env: { ...process.env, HOME: store.dataDir, TRIFOLD_AGY_BIN: bin }, timeout: 20_000 });
+    'scripts/bench-kv-cache.mjs', '--harness', 'all', '--trials', '2', '--effort', 'low', '--full-access', '--json',
+  ], { env: { ...process.env, HOME: store.dataDir, TRIFOLD_AGY_BIN: bin, TRIFOLD_CLAUDE_BIN: bin }, timeout: 20_000 });
   assert.ok(!stdout.includes(store.dataDir));
   const report = JSON.parse(stdout);
-  assert.equal(report.warmups.length, 4);
+  assert.equal(report.warmups.length, 6);
   assert.deepEqual(report.samples.map((s: { strategy: string }) => s.strategy),
     ['fresh', 'fork_upstream', 'append_upstream', 'fresh', 'fork_upstream', 'append_upstream',
-      'fresh', 'append_upstream', 'fresh', 'append_upstream']);
+      'fresh', 'append_upstream', 'fresh', 'append_upstream',
+      'fresh', 'fork_upstream', 'append_upstream', 'fresh', 'fork_upstream', 'append_upstream']);
   assert.deepEqual(report.summary.map((s: { harness: string; strategy: string }) => [s.harness, s.strategy]), [
     ['codex', 'fresh'], ['codex', 'fork_upstream'], ['codex', 'append_upstream'], ['agy', 'fresh'], ['agy', 'append_upstream'],
+    ['claude', 'fresh'], ['claude', 'fork_upstream'], ['claude', 'append_upstream'],
   ]);
-  assert.deepEqual(report.summary.map((s: { means: { hitRate: number | null } }) => s.means.hitRate), [0, 0.8, 0.9, null, null]);
-  assert.deepEqual(report.summary.map((s: { observed: { hitRate: number } }) => s.observed.hitRate), [2, 2, 2, 0, 0]);
+  assert.deepEqual(report.summary.map((s: { means: { hitRate: number | null } }) => s.means.hitRate), [0, 0.8, 0.9, null, null, 0, 0.8, 0.9]);
+  assert.deepEqual(report.summary.map((s: { observed: { hitRate: number } }) => s.observed.hitRate), [2, 2, 2, 0, 0, 2, 2, 2]);
   for (const group of report.summary) {
     assert.equal(group.attempts, 2);
     assert.equal(group.passRate, 1);
@@ -1074,6 +1130,220 @@ send({event:'result',result:{status:'SUCCESS',response:'Hi'}});
   assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
+function setPlatform(t: TestContext, value: NodeJS.Platform) {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...original, value });
+  t.after(() => Object.defineProperty(process, 'platform', original));
+}
+
+test('outside macOS, Claude Code workers are refused until the user turns the sandbox off', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  setPlatform(t, 'linux');
+  const launched = join(store.dataDir, 'launched');
+  writeFileSync(bin, `#!/usr/bin/env node
+require('node:fs').writeFileSync(${JSON.stringify(launched)}, process.argv.slice(2).join(' '));
+console.log(JSON.stringify({type:'result',result:'OK'}));
+`, { mode: 0o755 });
+  const { point } = store.createPoint({ goalId, taskId, title: 'Linux', prompt: 'Test', harness: 'claude' });
+  const run = async () => {
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => { publish(event); if (event.type === 'run.completed') resolve(); };
+    });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    await done;
+    return store.getRun(run.id)!;
+  };
+  const refused = await run();
+  assert.equal(refused.status, 'failed');
+  assert.match(refused.error!, /only on macOS.*permissionMode: full-access/);
+  assert.equal(store.getPoint(point.id)!.status, 'failed');
+  assert.ok(!existsSync(launched), 'nothing may start');
+  store.updateSettings({ permissionMode: 'full-access' });
+  assert.equal((await run()).status, 'done');
+  assert.doesNotMatch(readFileSync(launched, 'utf8'), /"sandbox"/);
+});
+
+test('a limited Claude Code worker does not start when user settings allow writes outside the workspace', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  setPlatform(t, 'darwin');
+  const userSettings = join(store.dataDir, '.claude/settings.json'), launched = join(store.dataDir, 'launched');
+  const answered = join(store.dataDir, 'answered');
+  mkdirSync(dirname(userSettings), { recursive: true });
+  // Like the real CLI, the stub merges user settings with --settings and reports the result.
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const merge = (a, b) => Array.isArray(a) ? [...a, ...b] : a && typeof a === 'object'
+  ? Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])].map(k => [k, k in a && k in b ? merge(a[k], b[k]) : a[k] ?? b[k]])) : b;
+const args = process.argv.slice(2);
+if (fs.readFileSync(0, 'utf8').includes('get_settings')) {
+  const user = fs.readFileSync(${JSON.stringify(userSettings)}, 'utf8');
+  if (user === 'silent') process.exit();
+  if (user === 'hang') return setInterval(() => {}, 1000);
+  const effective = merge(JSON.parse(user), JSON.parse(args[args.indexOf('--settings') + 1]));
+  const reply = JSON.stringify({type:'control_response',response:{subtype:'success',request_id:'settings',response:{effective}}});
+  fs.writeSync(1, reply + '\\n');
+  if (effective.linger) { fs.writeFileSync(effective.linger, ''); return setInterval(() => {}, 1000); }
+  process.exit();
+}
+fs.writeFileSync(${JSON.stringify(launched)}, '');
+console.log(JSON.stringify({type:'result',result:'OK'}));
+`, { mode: 0o755 });
+  const { point } = store.createPoint({ goalId, taskId, title: 'Limited', prompt: 'Test', harness: 'claude' });
+  const run = async (settings: unknown, stop = false) => {
+    writeFileSync(userSettings, typeof settings === 'string' ? settings : JSON.stringify(settings));
+    rmSync(launched, { force: true });
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => { publish(event); if (event.type === 'run.completed') resolve(); };
+    });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    if (stop) {
+      while (settings !== 'hang' && !existsSync(answered)) await new Promise(resolve => setTimeout(resolve, 10));
+      await runner.stopPointRun(point.id);
+    }
+    await done;
+    return { ...store.getRun(run.id)!, launched: existsSync(launched) };
+  };
+  const outside = join(tmpdir(), 'outside-workspace');
+  for (const [settings, name] of [
+    [{ permissions: { additionalDirectories: [outside] } }, 'permissions.additionalDirectories'],
+    [{ permissions: { allow: [`Edit(/${outside}/**)`] } }, 'permissions.allow: Edit(...)'],
+    [{ sandbox: { filesystem: { allowWrite: [outside] } } }, 'sandbox.filesystem.allowWrite'],
+    [{ sandbox: { excludedCommands: ['touch *'] } }, 'sandbox.excludedCommands'],
+    ['silent', 'did not confirm its write limits'],
+  ] as const) {
+    const refused = await run(settings);
+    assert.deepEqual([refused.status, refused.launched], ['failed', false], name);
+    assert.ok(refused.error!.includes(name) && refused.error!.includes('permissionMode: full-access'), refused.error!);
+  }
+  const stopped = await run('hang', true);
+  assert.deepEqual([stopped.status, stopped.launched], ['stopped', false], 'stopping also ends the check');
+  const late = await run({ linger: answered }, true);
+  assert.deepEqual([late.status, late.launched], ['stopped', false], 'no worker starts when the run stops after the reply');
+  // Settings that do not widen the limit still load, and Trifold switches these two off itself.
+  const allowed = { permissions: { allow: ['Edit', 'Edit(src/**)'] }, sandbox: { allowAppleEvents: true, filesystem: { disabled: true } } };
+  assert.deepEqual([(await run(allowed)).status, existsSync(launched)], ['done', true]);
+  store.updateSettings({ permissionMode: 'full-access' });
+  assert.equal((await run({ permissions: { additionalDirectories: [outside] } })).status, 'done');
+});
+
+test('Claude Code hides the cost when a turn that used tokens did not report one', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  store.updateSettings({ permissionMode: 'full-access' });
+  const turn = (inputTokens: number, costUSD?: number) => ({ m: { inputTokens, costUSD } });
+  for (const [turns, tokens, cost] of [
+    [[turn(100, 0.5), turn(20)], 120, undefined],
+    [[turn(20), turn(100, 0.5)], 120, undefined],
+    [[turn(100, 0.5), {}], 100, 0.5],
+    [[{}, turn(100, 0.5)], 100, 0.5],
+    [[turn(100, 0.5), turn(20, 0)], 120, 0.5],
+  ] as const) {
+    writeFileSync(bin, `#!/usr/bin/env node
+for (const since of ${JSON.stringify(turns)}) {
+  console.log(JSON.stringify({type:'result',result:'OK',usage:{},duration_ms:1,model_usage_since_last_result:since}));
+}
+`, { mode: 0o755 });
+    const { point } = store.createPoint({ goalId, taskId, title: 'Cost', prompt: 'Test', harness: 'claude' });
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => { publish(event); if (event.type === 'run.completed') resolve(); };
+    });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    await done;
+    const usage = store.getRun(run.id)!.usage!;
+    assert.deepEqual([usage.inputTokens, usage.costUsd], [tokens, cost], JSON.stringify(turns));
+  }
+});
+
+test('Claude Code runs fresh, append and fork with the matching session flags, and plans without tools', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  setPlatform(t, 'darwin');
+  const projects = join(store.dataDir, '.claude/projects/workspace');
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2), prompt = fs.readFileSync(0, 'utf8');
+if (prompt.includes('get_settings')) {
+  console.log(JSON.stringify({type:'control_response',response:{response:{effective:JSON.parse(args[args.indexOf('--settings') + 1])}}}));
+  process.exit();
+}
+const id = args.includes('--resume') && !args.includes('--fork-session') ? args[args.indexOf('--resume') + 1] : 'sid-' + process.pid;
+const send = row => console.log(JSON.stringify(row));
+send({type:'system',subtype:'init',session_id:id,model:'stub'});
+if (args.includes('--tools')) {
+  if (!JSON.parse(args[args.indexOf('--settings') + 1]).disableAllHooks) process.exit(6);
+  if (args[args.indexOf('--tools') + 1] !== '' || args.includes('bypassPermissions') || process.env.TRIFOLD_POINT_ID) process.exit(4);
+  send({type:'result',is_error:false,result:JSON.stringify({summary:'plan',ops:[]})});
+  process.exit();
+}
+if (!prompt.includes('Point:') || args[args.indexOf('--permission-mode') + 1] !== 'bypassPermissions') process.exit(5);
+fs.writeFileSync(${JSON.stringify(projects)} + '/' + id + '.jsonl', '{}');
+send({type:'stream_event',event:{type:'content_block_delta',delta:{type:'text_delta',text:'Work'}}});
+setTimeout(() => {
+send({type:'assistant',message:{content:[{type:'text',text:'Working'}]}});
+const result = JSON.stringify(args);
+send({type:'assistant',message:{content:[{type:'text',text:result}]}});
+const spent = (n, cost) => ({m:{inputTokens:n,cacheReadInputTokens:0,cacheCreationInputTokens:0,outputTokens:1,costUSD:cost}});
+for (const since of [spent(100, 0.5), {}, spent(20, 0.25)]) send({type:'result',is_error:false,result,usage:{input_tokens:7},model_usage_since_last_result:since});
+}, 200);
+`, { mode: 0o755 });
+  const deltas: unknown[] = [];
+  const create = (title: string, ...dependsOn: string[]) =>
+    store.createPoint({ goalId, taskId, title, prompt: title, harness: 'claude', dependsOn }).point.id;
+  const run = async (pointId: string) => {
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => {
+        publish(event);
+        if (event.type === 'run.delta' && event.pointId === pointId) deltas.push(event.payload);
+        if (event.type === 'run.completed' && event.pointId === pointId) resolve();
+      };
+    });
+    const started = await runner.startPointRun({ pointId });
+    await done;
+    const point = store.getPoint(pointId)!, final = store.getRun(started.run.id)!;
+    assert.equal(final.error, null);
+    const { inputTokens, outputTokens, costUsd } = final.usage!;
+    assert.deepEqual([inputTokens, outputTokens, costUsd], [120, 2, 0.75], 'every result row of the run counts once');
+    assert.equal(final.nativeSessionPath, join(projects, point.nativeSessionId + '.jsonl'));
+    const messages = bus.readSessionEvents(final.eventsPath).filter(e => e.kind === 'message');
+    assert.equal(messages.length, 2, 'the result row must not repeat the final message');
+    return { point, strategy: final.sessionStrategy, args: JSON.parse(point.conclusion!.summary) as string[] };
+  };
+
+  store.updateSettings({ permissionMode: 'workspace-write' });
+  const a = create('A'), b = create('B', a);
+  const fresh = await run(a);
+  assert.deepEqual(deltas, ['Work']);
+  assert.equal(fresh.strategy, 'fresh');
+  assert.ok(!fresh.args.includes('--resume') && !fresh.args.includes('--model'));
+  assert.equal(fresh.args[fresh.args.indexOf('--effort') + 1], 'high');
+  const { sandbox, permissions } = JSON.parse(fresh.args[fresh.args.indexOf('--settings') + 1]);
+  assert.ok(sandbox.enabled && sandbox.failIfUnavailable && !sandbox.allowUnsandboxedCommands);
+  assert.equal(permissions.blockWritesOutsideWorkingDirectories, true);
+
+  const append = await run(b);
+  assert.equal(append.strategy, 'append_upstream');
+  assert.deepEqual(append.args.slice(-2), ['--resume', fresh.point.nativeSessionId]);
+  assert.equal(append.point.nativeSessionId, fresh.point.nativeSessionId);
+
+  store.updateSettings({ permissionMode: 'full-access' });
+  const root = create('Root'), left = create('Left', root);
+  create('Right', root);
+  const source = await run(root), fork = await run(left);
+  assert.equal(fork.strategy, 'fork_upstream');
+  assert.ok(!fork.args.includes('--settings'));
+  assert.deepEqual(fork.args.slice(-3), ['--resume', source.point.nativeSessionId, '--fork-session']);
+  assert.notEqual(fork.point.nativeSessionId, source.point.nativeSessionId);
+
+  assert.equal((await runner.planGraph({ goalId, instruction: 'x', harness: 'claude' })).plannerHarness, 'claude');
+});
+
 test('TTFT starts at spawn, ignores system frames and measures the first delta before AGY flush', async t => {
   const { goalId, taskId, store, bus, bin, runner, completed } = fixture(t, 'TRIFOLD_AGY_BIN');
   writeFileSync(bin, `#!/usr/bin/env node
@@ -1269,6 +1539,43 @@ test('native discovery and import expose a card and full events without acceptin
   assert.equal(view.card.conclusion?.source, 'native_import');
   assert.equal(view.card.conclusion?.summary, 'Native answer');
   assert.equal(bus.readSessionEvents(run.eventsPath).at(-1)?.text, 'Native answer');
+});
+
+test('Claude Code transcripts import the conversation without account, hook, subagent or reminder records', async t => {
+  const { goalId, taskId, store, bus, runner } = fixture(t);
+  isolateHome(t, store.dataDir);
+  const dir = join(store.dataDir, '.claude/projects/workspace');
+  mkdirSync(join(dir, 'sid/subagents'), { recursive: true });
+  const base = { cwd: store.dataDir, timestamp: now };
+  const user = (content: unknown, extra = {}) => ({ ...base, type: 'user', message: { role: 'user', content }, ...extra });
+  const assistant = (block: object, extra = {}) => ({ ...base, type: 'assistant', message: { role: 'assistant', content: [block] }, ...extra });
+  writeFileSync(join(dir, 'sid/subagents/agent.jsonl'), JSON.stringify(user('Nested')));
+  writeFileSync(join(dir, 'sid.jsonl'), [
+    { type: 'session-owner', accountUuid: 'PRIVATE' },
+    { type: 'api-request-blob', message: { role: 'user', content: 'PRIVATE' } },
+    user('PRIVATE', { isMeta: true }),
+    user([{ type: 'text', text: '<system-reminder>PRIVATE</system-reminder>' }, { type: 'text', text: 'Task input' }, { type: 'text', text: 'Limits' }]),
+    assistant({ type: 'thinking', thinking: 'check' }),
+    assistant({ type: 'tool_use', name: 'Bash', input: { command: 'ls' } }),
+    user([{ type: 'tool_result', content: [{ type: 'text', text: 'output' }, { type: 'image', source: { data: 'PRIVATE' } }] }]),
+    assistant({ type: 'text', text: 'PRIVATE' }, { isSidechain: true }),
+    assistant({ type: 'text', text: 'Native answer' }),
+    assistant({ type: 'text', text: 'PRIVATE' }, { isApiErrorMessage: true }),
+  ].map(row => JSON.stringify(row)).join('\n'));
+  writeFileSync(join(dir, 'metadata.jsonl'), JSON.stringify({ type: 'session-owner', accountUuid: 'PRIVATE' }));
+  const sessions = await runner.listNativeSessions({ harness: 'claude' });
+  assert.equal(sessions.length, 1);
+  const [session] = sessions;
+  assert.deepEqual([session.sessionId, session.title, session.cwd, session.startedAt, session.lastSummary],
+    ['sid', 'Task input Limits', store.dataDir, now, 'Native answer']);
+  assert.equal((await runner.listNativeSessions({ harness: 'codex' })).length, 0);
+  const { point, run } = await runner.importNativeSession({ ...session, goalId, taskId });
+  assert.deepEqual([point.harness, point.prompt, point.conclusion?.summary], ['claude', 'Task input\n\nLimits', 'Native answer']);
+  const events = bus.readSessionEvents(run.eventsPath);
+  assert.deepEqual(events.map(e => e.kind), ['user', 'thinking', 'tool_call', 'tool_result', 'message']);
+  assert.ok(!JSON.stringify(events).includes('PRIVATE'));
+  const { goals } = await runner.organizeNativeSessions({ sessions: [session] });
+  assert.match(goals[0].description ?? '', /Claude Code/);
 });
 
 function writeNative(home: string, sessionId: string, cwd: string, harness: HarnessKind = 'codex'): OrganizeSessionItem {
@@ -1740,10 +2047,50 @@ test('native batch failure rolls back earlier goals, staged logs and notificatio
   }
 });
 
+test('Claude Code models and names come from its CLI', async t => {
+  const { store, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  const models = [
+    { value: 'default', displayName: 'Default' },
+    { value: 'alias', displayName: 'Model 2' },
+    { value: 'old', displayName: 'Model 1' },
+    null,
+  ];
+  writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv.includes('--version')) console.log('1.0');
+else process.stdin.once('data', data => {
+  if (JSON.parse(data).request.subtype !== 'initialize' || !process.argv.join(' ').includes('disableAllHooks')) process.exit(1);
+  console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', response: { models: ${JSON.stringify(models)} } } }));
+});
+`, { mode: 0o755 });
+  const claude = async () => (await runner.detectHarnesses(store.getSettings())).find(h => h.kind === 'claude')!;
+  const auto = await claude();
+  assert.deepEqual(auto.models, ['alias', 'old']);
+  assert.deepEqual(auto.modelLabels, { alias: 'Model 2', old: 'Model 1' });
+  assert.equal(auto.defaultModel, '');
+
+  writeFileSync(bin, '#!/bin/sh\necho 1.0.1\n', { mode: 0o755 });
+  const silent = await claude();
+  assert.deepEqual([silent.available, silent.models], [true, []]);
+});
+
+test('every harness names the command or file in its tool call titles, and Codex notices are not errors', () => {
+  const title = (frame: { events: { title: string }[] }) => frame.events[0].title;
+  assert.equal(title(parseClaudeStreamLine(JSON.stringify({ type: 'assistant', message: { content: [
+    { type: 'tool_use', name: 'Bash', input: { command: 'npm test' } }] } }))), 'Bash: npm test');
+  assert.equal(title(parseAgyStreamLine(JSON.stringify({ event: 'step_update', step_update: {
+    step_index: 1, state: 'ACTIVE', step_type: 'tool', tool_info: { name: 'run_command', parameters: { CommandLine: 'npm test' } } } }))),
+  'run_command: npm test');
+  assert.equal(title(parseCodexStreamLine(JSON.stringify({ type: 'item.started',
+    item: { type: 'mcp_tool_call', tool: 'search', arguments: { query: 'abc' } } }))), 'search: abc');
+  const notice = parseCodexStreamLine(JSON.stringify({ type: 'item.completed', item: { type: 'error', message: 'plugin config skipped' } }));
+  assert.equal(notice.events[0].kind, 'system');
+});
+
 test('effort selection defaults to high and honors user settings and overrides', async t => {
   assert.deepEqual(
     parseAgyModelsOutput('\r⠋ Fetching available models...\rmodel-alpha-high   Alpha (High)\nmodel-alpha-low    Alpha (Low)\n'),
-    ['model-alpha-high', 'model-alpha-low'],
+    { models: ['model-alpha-high', 'model-alpha-low'], labels: { 'model-alpha-high': 'Alpha (High)', 'model-alpha-low': 'Alpha (Low)' } },
   );
   assert.equal(
     pickDefaultModelForEffort(['model-alpha-low', 'model-alpha-medium', 'model-alpha-high'], 'high'),
@@ -1990,4 +2337,16 @@ send({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringi
   assert.ok(sshCalls[1].includes('BatchMode=yes'));
   assert.ok(sshCalls[1].includes('--'));
   assert.equal(sshCalls[1][sshCalls[1].indexOf('--') + 1], 'devbox');
+
+  // Claude Code's sandbox blocks SSH, so a limited worker stops before it spends tokens.
+  setPlatform(t, 'darwin');
+  setEnv(t, 'TRIFOLD_CLAUDE_BIN', bin);
+  const claudePoint = store.createPoint({ goalId: okGoal.id, taskId: okTask.id, title: 'C', prompt: 'Check', harness: 'claude' }).point;
+  const refused = new Promise<void>(resolve => {
+    const orig = bus.publish.bind(bus);
+    bus.publish = ev => { orig(ev); if (ev.type === 'run.completed' && ev.pointId === claudePoint.id) resolve(); };
+  });
+  await runner.startPointRun({ pointId: claudePoint.id });
+  await refused;
+  assert.match(store.listRunsForPoint(claudePoint.id)[0].error!, /sandbox blocks SSH.*permissionMode: full-access/);
 });

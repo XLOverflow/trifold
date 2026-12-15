@@ -590,8 +590,8 @@ async function inspectPage(fixture, width, height) {
     };
     await openSidebar();
     const summaryBar = nav + ' button.tf-harness-summary[aria-haspopup="dialog"]';
-    check(visible($(summaryBar)) && !!find(summaryBar, 'Codex') && !!find(summaryBar, '1/2'),
-      `expected single-row harness summary showing Codex and 1/2, got ${$(summaryBar)?.textContent}`);
+    check(visible($(summaryBar)) && !!find(summaryBar, 'Codex') && !!find(summaryBar, '1/3'),
+      `expected single-row harness summary showing Codex and 1/3, got ${$(summaryBar)?.textContent}`);
     await click(summaryBar);
     await audit('local harness diagnostics', () => visible($(refresh)) && !!find(section, '本地执行器'));
     checkDiagnostics();
@@ -606,8 +606,8 @@ async function inspectPage(fixture, width, height) {
     checkDiagnostics();
     await click(dialog + ' [aria-label="关闭窗口"]');
     await openSidebar();
-    check(!!find(summaryBar, 'Codex · AGY') && !!find(summaryBar, '2/2'),
-      `expected refreshed harness summary showing Codex · AGY and 2/2, got ${$(summaryBar)?.textContent}`);
+    check(!!find(summaryBar, 'Codex · AGY +1') && !!find(summaryBar, '3/3'),
+      `expected refreshed harness summary showing Codex · AGY +1 and 3/3, got ${$(summaryBar)?.textContent}`);
     await click('.tf-sidebar button[aria-label="打开设置"]');
     const inputSelector = dialog + ' input[aria-label="Agent 自动派生上限"]';
     const permGroup = dialog + ' [aria-label="执行权限"]';
@@ -997,7 +997,7 @@ fi
   const app = startServer({ host, port: 0, dataDir, seed: false });
   const { server, store, runner } = app;
   // Health discovery must not execute the operator's installed CLIs or read their settings.
-  runner.detectHarnesses = async (_settings, opts) => ['codex', 'agy'].map(kind => {
+  runner.detectHarnesses = async (_settings, opts) => ['codex', 'agy', 'claude'].map(kind => {
     const available = kind === 'codex' || opts?.forceRefresh === true;
     return {
       kind, available, defaultModel: '', models: available ? ['default'] : [],
@@ -1051,6 +1051,7 @@ async function main() {
   const profile = join(home, 'profile');
   process.env.HOME = home;
   process.env.CODEX_HOME = join(home, '.codex');
+  delete process.env.CLAUDE_CONFIG_DIR;
   let browser, page;
   let stderr = '';
   let viewport = 'startup';
@@ -1061,7 +1062,7 @@ async function main() {
     // Fail closed if the zero-token path ever attempts to launch a planner.
     const stub = join(home, 'unexpected-planner');
     writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
-    process.env.TRIFOLD_CODEX_BIN = process.env.TRIFOLD_AGY_BIN = stub;
+    process.env.TRIFOLD_CODEX_BIN = process.env.TRIFOLD_AGY_BIN = process.env.TRIFOLD_CLAUDE_BIN = stub;
     browser = spawn(chrome, [
       '--headless=new',
       '--disable-gpu',

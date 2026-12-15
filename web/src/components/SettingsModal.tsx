@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Minus, Plus, RefreshCw, X } from 'lucide-react';
+import type { UpdateSettingsInput } from '../../../shared/interfaces.ts';
 import {
   AUTO_SPAWNS,
+  HARNESSES,
   PERMISSION_MODES,
   REASONING_EFFORTS,
   type Goal,
-  type HarnessKind,
   type PermissionMode,
   type ReasoningEffort,
 } from '../../../shared/types.ts';
@@ -15,11 +16,11 @@ import { getHarnessShortName } from '../lib/layout.ts';
 const PERMISSION_MODE_META: Record<PermissionMode, { label: string; title: string }> = {
   'workspace-write': {
     label: '工作区沙盒',
-    title: '限制在工作区沙盒内执行（Codex workspace-write / AGY --sandbox），规划类调用始终只读',
+    title: '限制在工作区沙盒内执行（Codex workspace-write / AGY --sandbox / Claude Code 沙箱），规划类调用始终只读。Claude Code 的限制只覆盖 Shell 命令和内置文件工具，不含 hooks 和 MCP，且仅支持 macOS，其他系统会拒绝启动',
   },
   'full-access': {
     label: '完全权限',
-    title: '跳过沙盒与命令审批（Codex --dangerously-bypass-approvals-and-sandbox / AGY 无 --sandbox），允许调用本机 gh / Keychain / 浏览器等；规划类调用仍保持只读',
+    title: '跳过沙盒与命令审批（Codex --dangerously-bypass-approvals-and-sandbox / AGY 无 --sandbox / Claude Code 不启用沙箱），允许调用本机 gh / Keychain / 浏览器等；规划类调用仍保持只读',
   },
 };
 
@@ -32,11 +33,7 @@ interface SettingsModalProps {
   onRefreshHealth: () => Promise<void>;
   goal: Goal | null;
   autoSpawnedCount: number;
-  onUpdateSettings: (body: {
-    defaultEffort?: ReasoningEffort;
-    defaultModels?: Partial<Record<HarnessKind, string | null>>;
-    permissionMode?: PermissionMode;
-  }) => Promise<void>;
+  onUpdateSettings: (body: UpdateSettingsInput) => Promise<void>;
   onUpdateMaxAutoSpawns: (goalId: string, maxAutoSpawns: number) => Promise<void>;
 }
 
@@ -63,7 +60,7 @@ export function SettingsModal({
   const wheelTimerRef = useRef<number | null>(null);
   const pendingWheelValueRef = useRef<number | null>(null);
 
-  const harnesses = (['codex', 'agy'] as const).map(kind => ({
+  const harnesses = HARNESSES.map(kind => ({
     kind, label: getHarnessShortName(kind), info: health?.harnesses.find(h => h.kind === kind),
   }));
   const settingsBusy = savingSettings || refreshingHealth;
@@ -139,11 +136,7 @@ export function SettingsModal({
 
   if (!open) return null;
 
-  const handleSaveSettings = async (body: {
-    defaultEffort?: ReasoningEffort;
-    defaultModels?: Partial<Record<HarnessKind, string | null>>;
-    permissionMode?: PermissionMode;
-  }) => {
+  const handleSaveSettings = async (body: UpdateSettingsInput) => {
     if (savingSettings) return;
     setSavingSettings(true);
     try {
@@ -226,10 +219,10 @@ export function SettingsModal({
         {/* Body */}
         <div
           style={{
-            padding: '12px 18px',
+            padding: '8px 18px',
             display: 'flex',
             flexDirection: 'column',
-            gap: 14,
+            gap: 10,
             overflowY: 'auto',
           }}
         >
@@ -363,7 +356,7 @@ export function SettingsModal({
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+                  gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
                   gap: 8,
                 }}
               >
@@ -372,7 +365,7 @@ export function SettingsModal({
                   const current = defaultModels[kind] ?? '';
                   return (
                     <label key={kind} className="tf-settings-field" style={{ minWidth: 0 }}>
-                      <span className="tf-settings-label">{label} 默认模型</span>
+                      <span className="tf-settings-label" style={{ fontSize: 'var(--text-caption)' }}>{label} 默认模型</span>
                       <select
                         className="tf-select tf-mono"
                         style={{ width: '100%', minWidth: 0 }}
@@ -387,7 +380,7 @@ export function SettingsModal({
                         <option value="">自动（CLI 默认）</option>
                         {models.map((m) => (
                           <option key={m} value={m}>
-                            {m}
+                            {info?.modelLabels?.[m] ?? m}
                           </option>
                         ))}
                         {current && !models.includes(current) && (
