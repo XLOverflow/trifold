@@ -421,7 +421,10 @@ async function inspectPage(fixture, width, height) {
     };
     setVal($(cp + ' input[aria-label="新任务名称"]'), 'Temp lane');
     setVal($(cp + ' #cp-title'), 'Temporary check');
-    setVal($(cp + ' #cp-prompt'), 'Verify temporary task lifecycle.');
+    check(!$(cp + ' button[type="submit"]')?.disabled, 'title-only should enable creating a Point without requiring prompt');
+    setVal($(cp + ' #cp-title'), '');
+    setVal($(cp + ' #cp-prompt'), 'Temporary check\nVerify temporary task lifecycle.');
+    check(!$(cp + ' button[type="submit"]')?.disabled, 'prompt-only should enable creating a Point without requiring title');
     await click(cp + ' button[type="submit"]', '创建探索点');
     await audit('created point in new task', () => !$(cp) && cards() === fixture.count + 1 &&
       $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check');

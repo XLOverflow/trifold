@@ -538,8 +538,17 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (body.lockedByHuman !== undefined && typeof body.lockedByHuman !== 'boolean') {
             return sendError(res, 400, 'lockedByHuman must be a boolean');
           }
-          const title = body.title?.trim();
-          if (!title) return sendError(res, 400, 'title is required');
+          const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+          const firstPromptLine = rawPrompt
+            .split('\n')
+            .map((line) => line.replace(/\s+/g, ' ').trim())
+            .find(Boolean) ?? '';
+          const derivedTitle = firstPromptLine.length <= 80
+            ? firstPromptLine
+            : firstPromptLine.slice(0, 79).replace(/[\uD800-\uDBFF]$/, '') + '…';
+          const title = (typeof body.title === 'string' ? body.title.trim() : '') || derivedTitle;
+          if (!title) return sendError(res, 400, 'title or prompt is required');
+          const prompt = rawPrompt || title;
           for (const key of ['dependsOn', 'insertBefore'] as const) {
             const ids = body[key];
             if (ids !== undefined && (!Array.isArray(ids) || !ids.every(id => typeof id === 'string' && id.trim()))) {
@@ -558,7 +567,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             }
             const taskId = body.taskId || store.listTasks(goalId)[0]?.id || store.createTask({ goalId, title: '主线任务' }).id;
             const created = store.createPoint({
-              goalId, taskId, title, prompt: body.prompt?.trim() || title,
+              goalId, taskId, title, prompt,
               harness: body.harness === 'agy' ? 'agy' : 'codex',
               model: body.model ?? null, lockedByHuman: body.lockedByHuman,
               dependsOn: body.dependsOn, insertBefore: body.insertBefore, spawnedByRunId: run?.id,

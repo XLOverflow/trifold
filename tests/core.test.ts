@@ -1628,3 +1628,19 @@ test('PATCH task validates title and trims fields; DELETE task stops points in t
   assert.equal(store.getPoint(a.id), null);
   assert.deepEqual(store.listTasks(goalId), []);
 });
+
+test('POST points accepts title-only or prompt-only briefs and rejects when both are blank', async t => {
+  const { goalId, task, request } = apiFixture(t);
+  await request('POST', `goals/${goalId}/points`, { taskId: task.id, title: '  ', prompt: '  ' }, 400);
+
+  const titleOnly = await request('POST', `goals/${goalId}/points`, { taskId: task.id, title: 'Quick check' }, 201);
+  assert.equal(titleOnly.point.title, 'Quick check');
+  assert.equal(titleOnly.point.prompt, 'Quick check');
+
+  const promptOnly = await request('POST', `goals/${goalId}/points`, {
+    taskId: task.id,
+    prompt: 'Investigate latency spike\nCompare p95 before and after.',
+  }, 201);
+  assert.equal(promptOnly.point.title, 'Investigate latency spike');
+  assert.equal(promptOnly.point.prompt, 'Investigate latency spike\nCompare p95 before and after.');
+});

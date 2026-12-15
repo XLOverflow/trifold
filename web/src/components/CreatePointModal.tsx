@@ -30,6 +30,15 @@ interface CreatePointModalProps {
 
 const NEW_TASK_OPTION = '__new__';
 
+function deriveTitleFromPrompt(prompt: string): string {
+  const firstLine = prompt
+    .split('\n')
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .find(Boolean) ?? '';
+  if (firstLine.length <= 80) return firstLine;
+  return firstLine.slice(0, 79).replace(/[\uD800-\uDBFF]$/, '') + '…';
+}
+
 export function CreatePointModal({
   open,
   tasks,
@@ -79,17 +88,23 @@ export function CreatePointModal({
     );
   };
 
+  const trimmedTitle = title.trim();
+  const trimmedPrompt = prompt.trim();
+  const hasBrief = Boolean(trimmedTitle || trimmedPrompt);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim() || !prompt.trim() || submitting) return;
+    if (!hasBrief || submitting) return;
     if (creatingNewTask && !newTaskTitle.trim()) return;
+    const finalTitle = trimmedTitle || deriveTitleFromPrompt(trimmedPrompt);
+    const finalPrompt = trimmedPrompt || finalTitle;
     setSubmitting(true);
     try {
       await onCreate({
         taskId: creatingNewTask ? undefined : taskId || undefined,
         newTaskTitle: creatingNewTask ? newTaskTitle.trim() : undefined,
-        title: title.trim(),
-        prompt: prompt.trim(),
+        title: finalTitle,
+        prompt: finalPrompt,
         harness,
         model: model || null,
         dependsOn,
@@ -247,11 +262,10 @@ export function CreatePointModal({
             <input
               id="cp-title"
               className="tf-input"
-              placeholder="简明描述该探索点的研究或执行目标"
+              placeholder="简明标题（留空则自动取意图首行）"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               autoFocus
-              required
             />
           </div>
 
@@ -266,10 +280,9 @@ export function CreatePointModal({
               id="cp-prompt"
               className="tf-textarea"
               rows={4}
-              placeholder="说明需要验证的问题、约束边界与期望产出…"
+              placeholder="补充背景、约束与产出要求（留空则直接沿用标题）"
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              required
             />
           </div>
 
@@ -364,7 +377,7 @@ export function CreatePointModal({
           <button
             type="submit"
             className="tf-btn tf-btn-primary"
-            disabled={!title.trim() || !prompt.trim() || (creatingNewTask && !newTaskTitle.trim()) || submitting}
+            disabled={!hasBrief || (creatingNewTask && !newTaskTitle.trim()) || submitting}
           >
             {submitting ? <Loader2 size={14} className="animate-spin" /> : null}
             <span>创建探索点</span>
