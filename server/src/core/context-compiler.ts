@@ -212,8 +212,6 @@ export function planPointContext(args: {
   inheritStrategy?: InheritStrategy;
   extraInstruction?: string;
   skillInstalled?: boolean;
-  /** Without it, Claude Code workers do not load Skills from the home folder. */
-  claudeUserConfig?: boolean;
 }): PointContextPlan {
   const {
     goal,
@@ -403,9 +401,7 @@ export function planPointContext(args: {
       (failure.status === 'interrupted'
         ? `\nRecovery: run ${failure.id} interrupted (${failure.error ?? 'process stopped'}). Check prior turns and the current workspace, then continue from where it stopped without redoing completed work.`
         : `\nRecovery: run ${failure.id} failed: ${failure.error ?? 'no error recorded'}. Diagnose the cause before retrying.`),
-    needsTrifoldContext && freshToolHint(args.skillInstalled ?? isTrifoldSkillInstalled(
-      goal.cwd, harness === 'claude' && !args.claudeUserConfig ? null : undefined, harness,
-    ), upstreams),
+    needsTrifoldContext && freshToolHint(args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd, undefined, harness), upstreams),
   ]
     .filter(Boolean)
     .join('\n');

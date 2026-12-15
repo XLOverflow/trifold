@@ -18,8 +18,6 @@ export interface TrifoldSettings {
   defaultEffort: ReasoningEffort;
   defaultModels: Partial<Record<HarnessKind, string>>;
   permissionMode: PermissionMode;
-  /** Load the user's own Claude Code hooks, plugins, MCP servers and instructions into workers. */
-  claudeUserConfig: boolean;
 }
 
 export type PointStatus =

@@ -280,21 +280,7 @@ export function SettingsModal({
             style={{ gap: 8, paddingTop: 10, borderTop: '1px solid var(--color-border)' }}
             aria-label="全局默认配置"
           >
-            <div className="tf-settings-label-row">
-              <span className="tf-settings-heading">全局默认</span>
-              <label
-                title="加载你自己的 hooks、插件、MCP、全局说明和自动记忆，会增加 Token 用量。项目内的配置始终加载。"
-                style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-caption)' }}
-              >
-                <input
-                  type="checkbox"
-                  disabled={settingsBusy || !health?.settings}
-                  checked={health?.settings?.claudeUserConfig ?? false}
-                  onChange={(e) => void handleSaveSettings({ claudeUserConfig: e.target.checked })}
-                />
-                <span>Claude 加载个人配置</span>
-              </label>
-            </div>
+            <div className="tf-settings-heading">全局默认</div>
 
             <div className="tf-settings-field">
               <div className="tf-settings-label-row">

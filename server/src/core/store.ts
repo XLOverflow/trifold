@@ -345,7 +345,7 @@ export class TrifoldStore implements StoreLike {
         }
       } catch { /* Ignore corrupted setting JSON and fall back cleanly. */ }
     }
-    return { defaultEffort, defaultModels, permissionMode, claudeUserConfig: map.get('claudeUserConfig') === 'true' };
+    return { defaultEffort, defaultModels, permissionMode };
   }
 
   updateSettings(input: UpdateSettingsInput): TrifoldSettings {
@@ -376,7 +376,6 @@ export class TrifoldStore implements StoreLike {
         }
         upsert.run('defaultModels', JSON.stringify(next), timestamp);
       }
-      if (input.claudeUserConfig !== undefined) upsert.run('claudeUserConfig', String(input.claudeUserConfig), timestamp);
       return this.getSettings();
     });
   }

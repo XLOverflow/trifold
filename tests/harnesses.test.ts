@@ -1252,23 +1252,21 @@ for (const since of [spent(100, 0.5), {}, spent(20, 0.25)]) send({type:'result',
   assert.equal(fresh.strategy, 'fresh');
   assert.ok(!fresh.args.includes('--resume') && !fresh.args.includes('--model'));
   assert.equal(fresh.args[fresh.args.indexOf('--effort') + 1], 'high');
-  assert.equal(fresh.args[fresh.args.indexOf('--setting-sources') + 1], 'project,local');
-  const { sandbox, permissions, autoMemoryEnabled } = JSON.parse(fresh.args[fresh.args.indexOf('--settings') + 1]);
+  const { sandbox, permissions } = JSON.parse(fresh.args[fresh.args.indexOf('--settings') + 1]);
   assert.ok(sandbox.enabled && sandbox.failIfUnavailable && !sandbox.allowUnsandboxedCommands);
   assert.equal(permissions.blockWritesOutsideWorkingDirectories, true);
-  assert.equal(autoMemoryEnabled, false);
 
   const append = await run(b);
   assert.equal(append.strategy, 'append_upstream');
   assert.deepEqual(append.args.slice(-2), ['--resume', fresh.point.nativeSessionId]);
   assert.equal(append.point.nativeSessionId, fresh.point.nativeSessionId);
 
-  store.updateSettings({ permissionMode: 'full-access', claudeUserConfig: true });
+  store.updateSettings({ permissionMode: 'full-access' });
   const root = create('Root'), left = create('Left', root);
   create('Right', root);
   const source = await run(root), fork = await run(left);
   assert.equal(fork.strategy, 'fork_upstream');
-  assert.ok(!fork.args.includes('--settings') && !fork.args.includes('--setting-sources'));
+  assert.ok(!fork.args.includes('--settings'));
   assert.deepEqual(fork.args.slice(-3), ['--resume', source.point.nativeSessionId, '--fork-session']);
   assert.notEqual(fork.point.nativeSessionId, source.point.nativeSessionId);
 

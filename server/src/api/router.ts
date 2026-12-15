@@ -386,9 +386,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             }
           }
         }
-        if (body.claudeUserConfig !== undefined && typeof body.claudeUserConfig !== 'boolean') {
-          return sendError(res, 400, 'claudeUserConfig must be a boolean');
-        }
         const settings = store.updateSettings(body);
         const harnesses = await runner.detectHarnesses(settings);
         sendJson(res, 200, { settings, harnesses });
@@ -954,7 +951,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             mode,
             inheritFromPointId,
             inheritStrategy,
-            claudeUserConfig: store.getSettings().claudeUserConfig,
           });
           sendJson(res, 200, plan);
           return;

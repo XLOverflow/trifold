@@ -1562,10 +1562,6 @@ test('settings default to high effort, persist updates, and validate API inputs'
   assert.equal(initial.settings.defaultEffort, 'high');
   assert.equal(initial.settings.permissionMode, 'workspace-write');
   assert.deepEqual(initial.settings.defaultModels, {});
-  assert.equal(initial.settings.claudeUserConfig, false);
-  const flags = await request('PATCH', 'settings', { claudeUserConfig: true });
-  assert.equal(flags.settings.claudeUserConfig, true);
-  await request('PATCH', 'settings', { claudeUserConfig: 'false' }, 400);
 
   const health = await request('GET', 'health');
   assert.equal(health.settings.defaultEffort, 'high');

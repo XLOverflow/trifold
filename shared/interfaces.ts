@@ -140,7 +140,6 @@ export interface UpdateSettingsInput {
   defaultEffort?: ReasoningEffort;
   defaultModels?: Partial<Record<HarnessKind, string | null>>;
   permissionMode?: PermissionMode;
-  claudeUserConfig?: boolean;
 }
 
 export interface StoreLike {

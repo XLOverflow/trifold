@@ -58,12 +58,10 @@ const CLAUDE_SANDBOX = {
   permissions: { blockWritesOutsideWorkingDirectories: true },
 };
 
-function claudeSettings(planning: boolean, { permissionMode, claudeUserConfig }: TrifoldSettings): string[] {
+function claudeSettings(planning: boolean, { permissionMode }: TrifoldSettings): string[] {
   const settings = {
     // A plan is only a preview, so project hooks must not act on the workspace.
     ...(planning && { disableAllHooks: true }),
-    // --setting-sources does not cover the user's automatic memory.
-    ...(!claudeUserConfig && { autoMemoryEnabled: false }),
     ...(!planning && permissionMode !== 'full-access' && CLAUDE_SANDBOX),
   };
   return Object.keys(settings).length ? ['--settings', JSON.stringify(settings)] : [];
@@ -173,8 +171,6 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
       ...(planning ? ['--tools', '', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence']
         : ['--include-partial-messages', '--permission-mode', 'bypassPermissions']),
       ...claudeSettings(Boolean(planning), settings),
-      // Project instructions and settings still load.
-      ...(settings.claudeUserConfig ? [] : ['--setting-sources', 'project,local']),
       ...(sessionId ? ['--resume', sessionId] : []), ...(forkId ? ['--fork-session'] : [])];
   }
   const modelArgs = useModel ? ['-m', model] : [];
@@ -405,7 +401,6 @@ export class HarnessRunner implements HarnessRunnerLike {
     const plan = planPointContext({
       goal, task, point, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
-      claudeUserConfig: settings.claudeUserConfig,
     });
     const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;
     if (mode === 'resume' && sessionStrategy !== 'resume_self') {
