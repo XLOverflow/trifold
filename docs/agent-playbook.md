@@ -8,6 +8,7 @@ Root architecture & invariants: `AGENTS.md`.
 ## 1. Steward / Operator Protocol (HTTP API)
 
 Default control-plane base URL: `http://127.0.0.1:4319` (`TRIFOLD_HOST` / `TRIFOLD_PORT`).
+`/api` returns `403` when `Origin` is neither loopback nor same-origin, or when `Host` is not loopback, an IP address or the `TRIFOLD_HOST` name. CLI/MCP clients send no `Origin`.
 Request bodies are JSON (max 4 MB). Error shape: `{ "error": "<message>" }`.
 All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), `e_` (Edge), `r_` (Run), `cr_` (CrossRead).
 

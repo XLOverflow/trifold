@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { URL } from 'node:url';
@@ -271,8 +272,32 @@ function serveStatic(res: http.ServerResponse, staticDir: string, pathname: stri
   fs.createReadStream(filePath).pipe(res);
 }
 
+function parseUrl(value: string): URL | null {
+  return URL.canParse(value) ? new URL(value) : null;
+}
+
+function isLoopbackName(hostname: string): boolean {
+  return hostname === 'localhost' || hostname.endsWith('.localhost') || hostname === '[::1]' ||
+    (isIP(hostname) === 4 && hostname.startsWith('127.'));
+}
+
+// The API can launch agents, so other websites must not reach it through the user's browser.
+// CLI/MCP clients send no Origin; the Vite proxy forwards a loopback one.
+function isTrustedRequest(headers: http.IncomingHttpHeaders, configuredHostname?: string): boolean {
+  const host = headers.host === undefined ? undefined : parseUrl(`http://${headers.host}`);
+  if (host === null) return false;
+  // DNS rebinding needs a domain name, so IP literals are safe (and cover TRIFOLD_HOST=0.0.0.0).
+  if (host && !isLoopbackName(host.hostname) && host.hostname !== configuredHostname &&
+    !isIP(host.hostname.replace(/^\[|\]$/g, ''))) return false;
+
+  if (headers.origin === undefined) return true;
+  const origin = parseUrl(headers.origin);
+  return origin !== null && (isLoopbackName(origin.hostname) || origin.host === host?.host);
+}
+
 export function createRequestHandler(deps: RouterDeps): http.RequestListener {
   const { store, eventBus, runner, staticDir } = deps;
+  const configuredHostname = parseUrl(deps.apiUrl ?? '')?.hostname;
 
   function publishGraphOp(run: Run, event: Pick<SessionEvent, 'title' | 'text' | 'targetPointId'>, timestamp = new Date().toISOString()) {
     const payload = eventBus.appendSessionEvent(run.eventsPath, { timestamp, kind: 'graph_op', status: 'ok', ...event });
@@ -284,18 +309,13 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = url.pathname;
 
-    // Local CORS headers for smooth Vite dev + CLI usage
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Trifold-Run-Id');
-    if (method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
+    if (!pathname.startsWith('/api')) {
+      serveStatic(res, staticDir, pathname);
       return;
     }
 
-    if (!pathname.startsWith('/api')) {
-      serveStatic(res, staticDir, pathname);
+    if (!isTrustedRequest(req.headers, configuredHostname)) {
+      sendError(res, 403, 'Cross-origin request or untrusted Host rejected');
       return;
     }
 
