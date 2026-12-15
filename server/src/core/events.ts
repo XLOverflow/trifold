@@ -5,9 +5,11 @@ import type { ServerResponse } from 'node:http';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { EventBusLike } from '../../../shared/interfaces.ts';
-import type { SessionEvent, SessionView, TrifoldSseEvent } from '../../../shared/types.ts';
+import { SESSION_EVENT_KINDS } from '../../../shared/types.ts';
+import type { SessionEvent, SessionEventKind, SessionView, TrifoldSseEvent } from '../../../shared/types.ts';
 
-const signals = new Set<SessionEvent['kind']>(['tool_call', 'cross_read', 'graph_op', 'message', 'error', 'usage']);
+const signals = new Set<SessionEventKind>(['tool_call', 'cross_read', 'graph_op', 'message', 'error', 'usage']);
+const validKinds = new Set<string>(SESSION_EVENT_KINDS);
 type SessionViewArgs = Parameters<EventBusLike['buildSessionView']>[0] & {
   includeRaw?: boolean;
   previewChars?: number;
@@ -169,6 +171,9 @@ export class TrifoldEventBus implements EventBusLike {
     if (eventIndex !== undefined && (!Number.isSafeInteger(eventIndex) || eventIndex < 0)) {
       throw new RangeError('eventIndex must be a non-negative integer');
     }
+    if (args.kinds?.some(kind => !validKinds.has(kind))) {
+      throw new RangeError('kinds must contain valid session event kinds');
+    }
     const exact = eventIndex !== undefined;
     const level = exact ? 'slice' : args.level;
     const { id: pointId, title, status, harness, version, lockedByHuman, conclusion, pendingQuestion, staleReason } = point;
@@ -193,9 +198,11 @@ export class TrifoldEventBus implements EventBusLike {
     let remaining = view.maxChars ?? Infinity;
     if (!run) return view;
     const query = exact ? undefined : args.query?.toLowerCase();
+    const kinds = exact || !args.kinds?.length ? undefined : new Set<SessionEventKind>(args.kinds);
     for (const event of sessionEvents(run.eventsPath)) {
       if (exact && event.index !== eventIndex) continue;
       if (level === 'index' && !signals.has(event.kind)) continue;
+      if (kinds && !kinds.has(event.kind)) continue;
       if (query && ![event.title, event.text, event.toolName].some(field => field?.toLowerCase().includes(query))) continue;
       const position = view.totalEvents++;
       if (view.truncated || position < from || position >= from + limit) continue;

@@ -33,7 +33,7 @@ All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), 
 
 When creating or editing a Goal, select the SSH target first. The directory field suggests distinct paths from existing Goals with the same target, including archived Goals. These are saved values, not proof of connectivity. Typing sends no SSH requests.
 
-Click the folder button to browse from the entered directory or `~` when blank. Each navigation runs one read-only BatchMode SSH command using a POSIX shell (8-second timeout). **选择此目录** fills the draft; it does not save the Goal. Type hidden or unlisted paths manually and use **测试连接** to verify them. Trifold stores no separate path history, directory listings or SSH credentials.
+Click the folder button to browse from the entered directory or `~` when blank. Each navigation runs one read-only BatchMode SSH command using a POSIX shell (8-second timeout). Selecting the directory fills the draft; it does not save the Goal. Type hidden or unlisted paths manually and use the connection test to verify them. Trifold stores no separate path history, directory listings or SSH credentials.
 
 #### SSH connection reuse
 
@@ -51,6 +51,20 @@ Switching a local Goal to SSH without an explicit `cwd` allocates the same isola
 A manual start or ready wave checks its SSH workspace once before creating any Run. While waiting, the Point is reserved, not live. Stop cancels its launch. The runner rechecks the workspace and Point, and re-evaluates wave eligibility (including automatic gates and available slots) before dispatch. A duplicate, cancelled or conflicting manual start returns `409`; failed connectivity returns `502`. For `answer` with `rerunPoint: true`, an SSH pre-flight failure leaves the decision and gate unchanged.
 
 Trifold does not edit SSH configuration or replay remote commands. Batch independent read-only checks in one SSH invocation when practical.
+
+#### SSH session browsing and snapshots
+
+In an SSH Goal, open the SSH badge in the top bar or the SSH Sessions tab in the session import dialog. Use Preview for read-only browsing, or Import Snapshot to copy one transcript into the selected Task as a local Point. No background synchronization, agent launch, model call or remote service is involved. A snapshot can contain sensitive prompts, tool output and reasoning. Only import content you trust and may retain locally.
+
+The SSH account needs `node` on its non-interactive PATH (use Node 24). Each request runs a one-shot reader via BatchMode SSH with a 30-second timeout. It scans Codex `$CODEX_HOME/sessions` (default `~/.codex/sessions`) and Antigravity `~/.gemini/antigravity/brain` JSONL transcripts only. A discoverable session must declare the **same resolved directory** as the current Goal's remote workspace in its first 256 KiB. Child directories, unknown workspaces, database-only metadata, and compressed archives are not included.
+
+| Method & Path | Contract |
+| --- | --- |
+| `GET /api/goals/:goalId/remote-sessions` | `200 { sessions: RemoteSessionSummary[] }`. Up to 200 matches from the newest 1,000 candidates scanned, including title, harness, size, timestamp and opaque revision key. |
+| `GET /api/goals/:goalId/remote-sessions/:key` | Latest 128 KiB or less, parsed into `{ session, events, before, skippedLongLine }`. Request earlier pages with `?before=N` until zero. Preview indices are page-local; very long JSONL records may be skipped. |
+| `POST /api/goals/:goalId/remote-sessions/:key/import` | `{ taskId? }` → `201 { point, run }`. Defaults to the first Task or creates one if absent (optional `newTaskTitle`). Maximum 32 MiB per transcript. Each import creates a separate snapshot; do not blindly retry. |
+
+The server selects the host and workspace from the Goal, never from a browser-supplied path. Refresh the listing after a `409` (source changed or unavailable). Invalid targets return `400`, oversized imports `413`, and SSH or reader failures `502`. Browsing does not persist session data. Import stores normalized events, including a source marker, not a live thread. The Point is `done` with a `native_import` conclusion and no native session binding. Use its Point ID with `read-session` or add it as an upstream for `card_and_read`; it cannot be resumed, appended to or forked as a local CLI thread.
 
 #### Native session organization
 

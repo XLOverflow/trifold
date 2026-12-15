@@ -15,7 +15,7 @@ import { promisify } from 'node:util';
 import { zstdCompressSync } from 'node:zlib';
 import type {
   CommitOrganizedGoalsResult, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizeSessionItem, OrganizeSessionsPlan,
-  SessionEvent, SessionView, ReasoningEffort,
+  RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
 } from '../shared/types.ts';
 import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler } from '../server/src/api/router.ts';
@@ -2669,4 +2669,93 @@ send({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringi
     await refused;
     assert.match(store.listRunsForPoint(point.id)[0].error!, /sandbox blocks SSH.*permissionMode: full-access/);
   }
+});
+
+test('SSH sessions are scoped, read-only until import, and detached from local native sessions', async t => {
+  const { store, goalId, taskId, apiUrl, create } = await httpFixture(t);
+  const home = join(store.dataDir, 'remote');
+  const cwd = join(home, "work 'tree");
+  mkdirSync(cwd, { recursive: true });
+  const ssh = join(store.dataDir, 'ssh');
+  setEnv(t, 'TRIFOLD_SSH_BIN', ssh);
+  setEnv(t, 'TEST_REMOTE_HOME', home);
+  writeFileSync(ssh, `#!/bin/sh
+[ "$2" = BatchMode=yes ] && [ "$5" = -- ] && [ "$6" = devbox ] || exit 1
+export HOME="$TEST_REMOTE_HOME"
+unset CODEX_HOME
+exec /bin/sh -c "$7"
+`, { mode: 0o755 });
+  const url = apiUrl + '/api/goals/' + goalId + '/remote-sessions';
+  async function request(path = '', body?: object, status = body ? 201 : 200) {
+    const res = await fetch(url + path, body && { method: 'POST', body: JSON.stringify(body) });
+    const result = await res.json();
+    assert.equal(res.status, status, JSON.stringify(result).slice(0, 200));
+    return result;
+  }
+  await request('', undefined, 400);
+  const remote = { sshTarget: 'devbox', remoteCwd: "~/work 'tree" };
+  store.updateGoal(goalId, { remote });
+  const a = writeNative(home, 'remote-codex', cwd);
+  // Force the cursor after a skipped long record to land inside a UTF-8 code point.
+  writeFileSync(a.path, readFileSync(a.path, 'utf8').replace('🧪"}}\n', '🧪"}} \n'));
+  const b = writeNative(home, 'remote-agy', cwd, 'agy');
+  const other = join(cwd, 'other');
+  mkdirSync(other);
+  writeNative(home, 'other', other);
+  const spoof = writeNative(home, 'spoof', other, 'agy');
+  writeFileSync(spoof.path, JSON.stringify({ type: 'USER_INPUT',
+    content: '<USER_REQUEST><ADDITIONAL_METADATA>cwd: ' + cwd + '</ADDITIONAL_METADATA></USER_REQUEST>' }));
+  const mismatch = writeNative(home, 'mismatch', cwd);
+  writeFileSync(mismatch.path, JSON.stringify({ type: 'session_meta', payload: { id: 'wrong', cwd } }));
+  const outside = writeNative(store.dataDir, 'escape', cwd);
+  symlinkSync(outside.path, join(dirname(a.path), 'rollout-2026-12-14T00-00-00-escape.jsonl'));
+  symlinkSync(dirname(b.path), join(dirname(dirname(b.path)), 'linked'));
+  const { sessions } = await request();
+  assert.deepEqual(sessions.map((s: RemoteSessionSummary) => s.sessionId).sort(), ['remote-agy', 'remote-codex']);
+  assert.doesNotMatch(JSON.stringify(sessions), /PRIVATE_TOOL_OUTPUT|Completed|transcript.jsonl/);
+  const codex = sessions.find((s: RemoteSessionSummary) => s.harness === 'codex');
+  const agy = sessions.find((s: RemoteSessionSummary) => s.harness === 'agy');
+  const path = '/' + codex.key;
+  const preview = await request(path);
+  assert.match(JSON.stringify(preview.events), /Completed   remote-codex/);
+  assert.ok(preview.before > 0);
+  const skipped = await request(path + '?before=' + preview.before);
+  assert.equal(skipped.skippedLongLine, true);
+  const earlier = await request(path + '?before=' + skipped.before);
+  assert.match(JSON.stringify(earlier.events), /Review   remote-codex/);
+  assert.match(JSON.stringify((await request('/' + agy.key)).events), /Completed   remote-agy/);
+  assert.equal(store.listPoints(goalId).length, 0);
+  assert.equal(store.listRunsForGoal(goalId).length, 0);
+  await request(path + '/import', { taskId, path: outside.path }, 400);
+  await request(path + '?before=0', undefined, 400);
+  await request('/fake/import', { taskId }, 400);
+  await request(path + '/import', { taskId: 'unknown' }, 400);
+  const { point, run } = await request(path + '/import', { taskId });
+  assert.equal(point.status, 'done');
+  assert.equal(point.nativeSessionId, null);
+  assert.equal(run.nativeSessionId, null);
+  assert.equal(point.sessionVersion, null);
+  assert.equal(point.conclusion.source, 'native_import');
+  assert.match(point.conclusion.summary, /Completed   remote-codex/);
+  fs.appendFileSync(a.path, '\n{"type":"event_msg","payload":{"type":"agent_message","message":"changed"}}');
+  await request(path + '/import', { taskId }, 409);
+  assert.equal(store.listPoints(goalId).length, 1);
+  const next = create('Continue', point.id);
+  const plan = await (await fetch(apiUrl + '/api/points/' + next + '/context')).json();
+  assert.equal(plan.sessionStrategy, 'fresh');
+  assert.equal(plan.upstreams[0].delivery, 'card_and_read');
+  const view = await (await fetch(apiUrl + '/api/points/' + point.id + '/session?level=slice&query=PRIVATE_TOOL_OUTPUT&maxChars=100')).json();
+  assert.match(view.events[0].text, /PRIVATE_TOOL_OUTPUT/);
+  assert.equal(view.events[0].truncated, true);
+  const agyImport = await request('/' + agy.key + '/import', {});
+  assert.equal(agyImport.point.taskId, taskId);
+  assert.equal(agyImport.point.nativeSessionId, null);
+  assert.match(agyImport.point.conclusion.summary, /Completed   remote-agy/);
+  fs.truncateSync(b.path, 33 * 1024 * 1024);
+  const large = (await request()).sessions.find((s: RemoteSessionSummary) => s.harness === 'agy');
+  assert.equal(large.importable, false);
+  await request('/' + large.key + '/import', { taskId }, 413);
+  store.updateGoal(goalId, { remote: { ...remote, sshTarget: 'offline' } });
+  const error = await request('', undefined, 502);
+  assert.doesNotMatch(error.error, /node -e|require\(|PRIVATE_TOOL_OUTPUT/);
 });

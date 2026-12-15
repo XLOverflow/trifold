@@ -123,8 +123,15 @@ function seed({ store, eventBus }) {
   store.updatePointRuntime(rich.id, { lastRunId: review.id });
 
   const prior = run(session, 'fixture-simulation');
+  const longReply = '**Checkpoint** ' + 'a'.repeat(4200);
   eventBus.appendSessionEvent(prior.eventsPath, {
-    timestamp: now, kind: 'message', title: 'Simulation checkpoint', text: 'Saved progress before interruption',
+    timestamp: now, kind: 'user', title: 'User', text: 'Run simulation and summarize progress',
+  });
+  eventBus.appendSessionEvent(prior.eventsPath, {
+    timestamp: now, kind: 'tool_call', title: 'run_sim', toolName: 'run_sim', text: '--trials 200', status: 'ok',
+  });
+  eventBus.appendSessionEvent(prior.eventsPath, {
+    timestamp: now, kind: 'message', title: 'Simulation checkpoint', text: longReply, raw: { stage: 'checkpoint' },
   });
   store.updateRun(prior.id, { status: 'interrupted', endedAt: now });
   const trace = run(session, prior.nativeSessionId, 'resume');
@@ -588,6 +595,21 @@ async function inspectPage(fixture, width, height) {
     await audit('SSH suggestions isolated by target', () => !directory().list?.options.length &&
       !find(newGoalForm + ' button', '选择此目录'));
     await click(newGoalForm + ' button', '取消');
+    if (mobile) {
+      await click('.tf-sidebar button', '导入本地会话');
+      await closeSidebar();
+      await click('.tf-import-header button[role="tab"]', 'SSH 会话');
+    } else {
+      await click('.tf-topbar [aria-label="查看 SSH 会话"]');
+    }
+    await audit('SSH list', () => !!find('.tf-import-row', 'Inspect remote changes'));
+    check(!find('.tf-import-row', 'Design the alpha pipeline'), 'local results leaked into SSH tab');
+    await click('.tf-import-row button', '预览');
+    await audit('SSH preview', () => !!find('.tf-import-scroll', 'Remote answer'));
+    await click('.tf-import-footer button', '导入快照');
+    await audit('SSH snapshot', () => !$(modal) && !!find('.tf-drawer', 'Remote answer'));
+    await closeDrawer();
+    await openSidebar();
     await click(action('删除目标'));
     await click('.tf-sidebar section[aria-label="目标列表"] button.tf-btn-danger', '删除');
     await audit('remote ssh goal deleted', () => !$(nav + ' [aria-label="远端 SSH 目标"]') && cards() === fixture.count);
@@ -790,6 +812,34 @@ async function inspectPage(fixture, width, height) {
     await audit('prior interrupted run', () => $('[aria-label="选择运行记录"]')?.value === fixture.priorRunId &&
       !!find('.tf-event-row', 'Simulation checkpoint'));
     check(!$(anchor), `${anchor}: unexpected continuation on the first run`);
+
+    // Replies-only mode ("只看回复") shows user + message dialogue as readable Markdown cards.
+    await click('.tf-timeline-tools button', '只看回复');
+    await audit('replies view', () => all('.tf-reply-card').length === 2 &&
+      !!$('.tf-reply-card[data-role="user"]') &&
+      !!$('.tf-reply-card[data-role="assistant"] .tf-md strong') &&
+      !!find('.tf-timeline', '已展示 2 / 2 条对话'));
+    const expandBtn = find('.tf-reply-card[data-role="assistant"] button', '展开全文');
+    check(!!expandBtn, 'Expected 展开全文 button for long reply');
+    await click('.tf-reply-card[data-role="assistant"] button', '展开全文');
+    await audit('reply expanded', () => !find('.tf-reply-card[data-role="assistant"] button', '展开全文') &&
+      ($('.tf-reply-card[data-role="assistant"] .tf-md')?.textContent?.length ?? 0) > 4200);
+    await click('.tf-reply-card[data-role="assistant"] button', '原始 JSON');
+    await audit('reply raw JSON', () => !!$('.tf-reply-card[data-role="assistant"] pre') &&
+      $('.tf-reply-card[data-role="assistant"] pre').textContent.includes('"checkpoint"'));
+    await click('.tf-reply-card[data-role="assistant"] button', '返回正文');
+    await audit('reply back to markdown', () => !$('.tf-reply-card[data-role="assistant"] pre') &&
+      !!$('.tf-reply-card[data-role="assistant"] .tf-md strong'));
+    await closeDrawer();
+
+    // Empty replies state offers one-click switch back to 关键步骤.
+    await drawer(fixture.rich);
+    await click('.tf-drawer [role="tab"]', 'Session');
+    await click('.tf-timeline-tools button', '只看回复');
+    await audit('replies empty state', () => !!find('.tf-reply-empty', '本次运行暂无文本回复') &&
+      !!find('.tf-reply-empty button', '查看关键步骤'));
+    await click('.tf-reply-empty button', '查看关键步骤');
+    await audit('switch back to key steps', () => !!find('.tf-event-row', 'Agent 派生新节点'));
     await closeDrawer();
   });
 
@@ -1029,6 +1079,14 @@ async function inspectPage(fixture, width, height) {
 async function verifyViewport({ send, navigate }, home, width, height, report) {
   const dataDir = join(home, 'data-' + width);
   process.env.TRIFOLD_DATA_DIR = dataDir;
+  const remoteDir = join(home, 'remote');
+  const sessions = join(remoteDir, '.codex/sessions/2026/01/01');
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(join(sessions, 'rollout-2026-01-01T00-00-00-ssh-test.jsonl'), [
+    { type: 'session_meta', payload: { id: 'ssh-test', cwd: remoteDir } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'Inspect remote changes' } },
+    { type: 'event_msg', payload: { type: 'agent_message', message: 'Remote answer' } },
+  ].map(row => JSON.stringify(row)).join('\n'));
   const fakeSsh = join(home, 'fake-ssh');
   writeFileSync(fakeSsh, `#!/bin/sh
 if [ "$1" = "-G" ]; then
@@ -1036,6 +1094,11 @@ if [ "$1" = "-G" ]; then
   echo "controlpersist no"
 elif [ "$7" != "cd -- '/srv/repo' && pwd" ]; then
   case "$7" in
+    *" && node "*)
+      cd "$HOME/remote" || exit 1
+      export HOME="$PWD" CODEX_HOME="$PWD/.codex"
+      exec /bin/sh -c "\${7#* && }"
+      ;;
     "cd -- ~ && "*|"cd -- '/srv' && "*) printf '\\000/srv\\000repo/\\000very-long-directory-name-that-would-overflow-the-sidebar/\\000' ;;
     "cd -- '/srv/repo' && "*) printf '\\000/srv/repo\\000' ;;
     *) exit 1 ;;

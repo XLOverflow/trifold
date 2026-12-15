@@ -167,17 +167,20 @@ export interface Run {
   endedAt: string | null;
 }
 
-export type SessionEventKind =
-  | 'system'
-  | 'user'
-  | 'thinking'
-  | 'message'
-  | 'tool_call'
-  | 'tool_result'
-  | 'cross_read'
-  | 'graph_op'
-  | 'error'
-  | 'usage';
+export const SESSION_EVENT_KINDS = [
+  'system',
+  'user',
+  'thinking',
+  'message',
+  'tool_call',
+  'tool_result',
+  'cross_read',
+  'graph_op',
+  'error',
+  'usage',
+] as const;
+
+export type SessionEventKind = (typeof SESSION_EVENT_KINDS)[number];
 
 export interface SessionEvent {
   index: number;
@@ -268,6 +271,25 @@ export interface NativeSessionSummary extends OrganizeSessionItem {
   alreadyImported?: boolean;
   importedGoalIds?: string[];
   importedGoalTitles?: string[];
+}
+
+export const REMOTE_SESSION_MAX_BYTES = 32 * 1024 * 1024;
+
+export interface RemoteSessionSummary {
+  key: string;
+  harness: HarnessKind;
+  sessionId: string;
+  title: string;
+  updatedAt: string;
+  sizeBytes: number;
+  importable: boolean;
+}
+
+export interface RemoteSessionPage {
+  session: RemoteSessionSummary;
+  events: SessionEvent[];
+  before: number;
+  skippedLongLine: boolean;
 }
 
 export interface OrganizedTaskDraft {

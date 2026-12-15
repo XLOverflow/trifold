@@ -1469,6 +1469,47 @@ for (const via of ['PATCH', 'apply-patch']) {
   });
 }
 
+test('session kinds filter composes with pagination, search, and rejects invalid values', async t => {
+  const { point, run, eventBus, request } = apiFixture(t);
+  const p = point('Dialogue'), r = run(p);
+  const asked = eventBus.appendSessionEvent(r.eventsPath, event('user', 'Explain the failure'));
+  eventBus.appendSessionEvent(r.eventsPath, event('thinking', 'Checking logs'));
+  eventBus.appendSessionEvent(r.eventsPath, { ...event('tool_call', 'grep error'), toolName: 'shell' });
+  eventBus.appendSessionEvent(r.eventsPath, event('tool_result', 'stack trace'));
+  const reply1 = eventBus.appendSessionEvent(r.eventsPath, event('message', 'First reply: found root cause'));
+  eventBus.appendSessionEvent(r.eventsPath, event('usage', '{"input_tokens":10}'));
+  const reply2 = eventBus.appendSessionEvent(r.eventsPath, event('message', 'Second reply: patch applied'));
+
+  const base = `points/${p.id}/session?runId=${r.id}&level=slice`;
+  const dialogue = await request('GET', `${base}&kinds=user,message&limit=2`);
+  assert.equal(dialogue.totalEvents, 3);
+  assert.deepEqual(dialogue.events.map((e: { index: number }) => e.index), [asked.index, reply1.index]);
+  const page2 = await request('GET', `${base}&kinds=user,message&from=2&limit=2`);
+  assert.equal(page2.totalEvents, 3);
+  assert.deepEqual(page2.events.map((e: { index: number }) => e.index), [reply2.index]);
+
+  const searched = await request('GET', `${base}&kinds=user,message&query=patch`);
+  assert.equal(searched.totalEvents, 1);
+  assert.deepEqual(searched.events.map((e: { index: number }) => e.index), [reply2.index]);
+
+  // Exact eventIndex lookup ignores kinds filter and fetches hidden event.
+  const exact = await request('GET', `${base}&kinds=message&eventIndex=1`);
+  assert.equal(exact.events.length, 1);
+  assert.equal(exact.events[0].kind, 'thinking');
+
+  // Invalid kinds fail fast with 400.
+  for (const bad of ['bogus', 'message,bogus', 'message,']) {
+    await request('GET', `${base}&kinds=${encodeURIComponent(bad)}`, undefined, 400);
+  }
+  assert.throws(
+    () => eventBus.buildSessionView({
+      point: p, run: r, crossReads: [], level: 'slice',
+      kinds: ['bogus' as never],
+    }),
+    RangeError,
+  );
+});
+
 test('same-task inheritance and resume send the human decision without replaying the prefix', async t => {
   const { goal, task, store, point, request } = apiFixture(t);
   const updatedTask = store.updateTask(task.id, { description: 'Task instructions' })!;

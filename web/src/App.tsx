@@ -41,6 +41,7 @@ import {
   forkPoint,
   getErrorMessage,
   importNativeSession,
+  importRemoteSession,
   movePoint,
   pickDirectory,
   planGoal,
@@ -61,7 +62,7 @@ import { GraphCanvas, type ViewportTransform } from './components/GraphCanvas.ts
 import { InboxView } from './components/InboxView.tsx';
 import { ListView, summarizeTokens } from './components/ListView.tsx';
 import { PointDrawer } from './components/PointDrawer.tsx';
-import { ImportSessionModal, type ImportMode } from './components/ImportSessionModal.tsx';
+import { ImportSessionModal, type ImportMode, type ImportSelection } from './components/ImportSessionModal.tsx';
 import { CreatePointModal } from './components/CreatePointModal.tsx';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal.tsx';
 
@@ -229,25 +230,27 @@ export function App() {
 
   // Coalesced SSE refresh so bursty updates never jitter or drop scroll state
   const refreshTimerRef = useRef<number | null>(null);
+  const deletingGoalIdRef = useRef<string | null>(null);
+  const clearScheduledRefresh = useCallback(() => {
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = null;
+    }
+  }, []);
   const scheduleSilentRefresh = useCallback(
     (goalId: string) => {
+      if (deletingGoalIdRef.current === goalId) return;
       if (refreshTimerRef.current !== null) return;
       refreshTimerRef.current = window.setTimeout(() => {
         refreshTimerRef.current = null;
+        if (deletingGoalIdRef.current === goalId) return;
         void refreshGraph(goalId, { silent: true });
       }, 180);
     },
     [refreshGraph],
   );
 
-  useEffect(() => {
-    return () => {
-      if (refreshTimerRef.current !== null) {
-        window.clearTimeout(refreshTimerRef.current);
-        refreshTimerRef.current = null;
-      }
-    };
-  }, [selectedGoalId]);
+  useEffect(() => clearScheduledRefresh, [selectedGoalId, clearScheduledRefresh]);
 
   const handleSseEvent = useCallback(
     (ev: TrifoldSseEvent) => {
@@ -445,9 +448,15 @@ export function App() {
   };
 
   const handleDeleteGoal = async (goalId: string) => {
+    deletingGoalIdRef.current = goalId;
+    if (currentGoalId.current === goalId) clearScheduledRefresh();
     try {
       await deleteGoal(goalId);
       viewports.current.delete(goalId);
+      if (currentGoalId.current === goalId) {
+        clearScheduledRefresh();
+        currentGoalId.current = null;
+      }
       setGoals((prev) => {
         const next = prev.filter((g) => g.id !== goalId);
         if (selectedGoalId === goalId) {
@@ -458,6 +467,8 @@ export function App() {
       pushToast('目标已删除');
     } catch (err) {
       pushToast(`删除目标失败：${getErrorMessage(err)}`, 'error');
+    } finally {
+      if (deletingGoalIdRef.current === goalId) deletingGoalIdRef.current = null;
     }
   };
 
@@ -809,29 +820,16 @@ export function App() {
     pushToast(`已创建 ${created} 个目标，导入 ${result.totalImportedPoints} 个历史会话`);
   };
 
-  const handleImportNativeSession = async (data: {
-    taskId?: string;
-    newTaskTitle?: string;
-    harness: HarnessKind;
-    sessionId: string;
-    path: string;
-    title?: string;
-  }) => {
+  const handleImportNativeSession = async (data: ImportSelection) => {
     if (!selectedGoalId) return;
-    let targetTaskId = data.taskId;
-    if (!targetTaskId) {
-      const { task } = await createTask(selectedGoalId, {
-        title: data.newTaskTitle || '导入的原生会话',
-      });
-      targetTaskId = task.id;
-    }
-    const res = await importNativeSession(selectedGoalId, {
-      taskId: targetTaskId,
-      harness: data.harness,
-      sessionId: data.sessionId,
-      path: data.path,
-      title: data.title,
-    });
+    const { taskId, newTaskTitle } = data;
+    const res = 'remoteKey' in data
+      ? await importRemoteSession(selectedGoalId, data.remoteKey, { taskId, newTaskTitle })
+      : await importNativeSession(selectedGoalId, {
+          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || '导入的原生会话' })).task.id,
+          harness: data.harness, sessionId: data.sessionId, path: data.path, title: data.title,
+        });
+    if (currentGoalId.current !== selectedGoalId) return;
     await refreshGraph(selectedGoalId, { silent: true });
     handleSelectPoint(res.point.id, 'session');
     pushToast(`已导入原生 Session「${res.point.title}」`);
@@ -940,15 +938,18 @@ export function App() {
                 </h1>
                 {selectedGoal.archived && <span className="tf-badge">已归档</span>}
                 {selectedGoal.remote ? (
-                  <span
+                  <button
+                    type="button"
                     className="tf-badge tf-mono tf-goal-cwd"
-                    title={`远端 SSH：${selectedGoal.remote.sshTarget}:${selectedGoal.remote.remoteCwd}\n本地暂存目录：${selectedGoal.cwd}`}
-                    style={{ maxWidth: 280, flexShrink: 1, minWidth: 0 }}
+                    onClick={() => setImportMode('remote')}
+                    aria-label="查看 SSH 会话"
+                    title={`查看 SSH 会话 · ${selectedGoal.remote.sshTarget}:${selectedGoal.remote.remoteCwd}\n本地暂存目录：${selectedGoal.cwd}`}
+                    style={{ maxWidth: 280, flexShrink: 1, minWidth: 0, cursor: 'pointer' }}
                   >
                     <span className="tf-clamp-1">
                       SSH · {selectedGoal.remote.sshTarget}:{selectedGoal.remote.remoteCwd}
                     </span>
-                  </span>
+                  </button>
                 ) : selectedGoal.cwd ? (
                   <span
                     className="tf-mono tf-clamp-1 tf-goal-cwd"
@@ -1275,7 +1276,8 @@ export function App() {
         <ImportSessionModal
           mode={importMode}
           onModeChange={setImportMode}
-          hasGoal={!!selectedGoalId}
+          key={JSON.stringify([selectedGoalId, selectedGoal?.remote])}
+          goal={selectedGoal}
           tasks={tasks}
           harnesses={health?.harnesses ?? []}
           defaultTaskId={focusedTaskId}

@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { zstdDecompressSync } from 'node:zlib';
-import type { RunUsage, SessionEvent } from '../../../shared/types.ts';
+import type { HarnessKind, RunUsage, SessionEvent } from '../../../shared/types.ts';
 
 type Event = Omit<SessionEvent, 'index'>;
 type Row = Record<string, unknown>;
@@ -393,9 +393,9 @@ function readTranscriptText(filePath: string): string {
   }
 }
 
-function nativeEvents(filePath: string, parse: (row: Row, timestamp: string) => Event[]) {
+function nativeEvents(transcript: string, parse: (row: Row, timestamp: string) => Event[]) {
   const events: SessionEvent[] = [];
-  for (const line of readTranscriptText(filePath).split('\n')) {
+  for (const line of transcript.split('\n')) {
     const row = decode(line);
     const timestamp = string(row.timestamp ?? row.created_at) || new Date().toISOString();
     for (const e of parse(row, timestamp)) {
@@ -475,6 +475,16 @@ function codexNative(row: Row, now: string): Event[] {
 }
 
 export function parseCodexNativeRollout(filePath: string): SessionEvent[] {
+  return parseCodexText(readTranscriptText(filePath));
+}
+
+export function parseNativeTranscript(harness: HarnessKind, transcript: string): SessionEvent[] {
+  if (harness === 'codex') return parseCodexText(transcript);
+  if (harness === 'claude') return parseClaudeText(transcript);
+  return parseAgyText(transcript);
+}
+
+function parseCodexText(transcript: string): SessionEvent[] {
   // Some versions mirror the same message in both response_item and event_msg.
   let previous: Event | undefined;
   let previousType: unknown;
@@ -482,7 +492,7 @@ export function parseCodexNativeRollout(filePath: string): SessionEvent[] {
   let summedUsage: RunUsage | undefined;
   let turnUsage: RunUsage | undefined;
   let usageTimestamp = '';
-  const events = nativeEvents(filePath, (row, now) => {
+  const events = nativeEvents(transcript, (row, now) => {
     const p = object(row.payload);
     if (row.type === 'event_msg' && p.type === 'token_count') {
       const parsed = usage({ usage: object(p.info).total_token_usage });
@@ -539,7 +549,11 @@ export function extractUsageFromEvents(events: SessionEvent[]): RunUsage | undef
 }
 
 export function parseAgyNativeTranscript(filePath: string): SessionEvent[] {
-  return nativeEvents(filePath, (row, now) => {
+  return parseAgyText(readTranscriptText(filePath));
+}
+
+function parseAgyText(transcript: string): SessionEvent[] {
+  return nativeEvents(transcript, (row, now) => {
     const events: Event[] = [];
     if (row.thinking) events.push(event(now, 'thinking', 'Thinking', row.thinking));
     if (row.content) {
@@ -566,7 +580,11 @@ export function claudeMessage(row: Row): Row | null {
 }
 
 export function parseClaudeNativeTranscript(filePath: string): SessionEvent[] {
-  return nativeEvents(filePath, (row, now) => {
+  return parseClaudeText(readTranscriptText(filePath));
+}
+
+function parseClaudeText(transcript: string): SessionEvent[] {
+  return nativeEvents(transcript, (row, now) => {
     const message = claudeMessage(row);
     if (!message) return [];
     const blocks = Array.isArray(message.content) ? message.content.map(object) : [{ type: 'text', text: message.content }];

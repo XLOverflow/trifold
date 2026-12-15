@@ -185,14 +185,33 @@ export function listSshHosts(opts?: { configPath?: string; homeDir?: string }): 
 
 const exec = promisify(execFile);
 
-function runSsh(bin: string, args: string[], timeout: number) {
-  return exec(bin, args, {
-    env: { ...process.env, PATH: sshPath() }, timeout, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
-  });
-}
-
 function sshArgs(remote: GoalRemoteConfig) {
   return ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', remote.sshTarget];
+}
+
+function sshOptions(timeout: number) {
+  return { env: { ...process.env, PATH: sshPath() }, timeout, killSignal: 'SIGKILL' as const, maxBuffer: 64 * 1024 };
+}
+
+export class SshReadError extends Error {}
+
+export async function readSshWorkspace(config: GoalRemoteConfig, script: string, maxBuffer: number) {
+  const remote = normalizeGoalRemote(config);
+  if (!remote) throw new InvalidRemoteConfigError('SSH workspace required');
+  const command = `${formatRemoteCd(remote.remoteCwd)} && node --input-type=commonjs -e ${shellSingleQuote(script)}`;
+  try {
+    const bin = process.env.TRIFOLD_SSH_BIN?.trim() || 'ssh';
+    const { stdout } = await exec(bin, [...sshArgs(remote), command], {
+      ...sshOptions(30_000), maxBuffer, encoding: 'buffer',
+    });
+    return stdout;
+  } catch (err) {
+    // execFile errors include the entire command. Do not echo it or remote logs into the API.
+    const e = err as { code?: unknown; killed?: boolean };
+    if (e.code === 127) throw new SshReadError('远端非交互 SSH 环境需要可用的 Node.js（node）。');
+    if (e.killed) throw new SshReadError('SSH 会话读取超时，请检查连接后重试。');
+    throw new SshReadError('无法读取远端会话，请检查 SSH 连接、工作目录和远端 Node.js。');
+  }
 }
 
 export class SshDirectoryError extends Error {}
@@ -219,7 +238,7 @@ export async function listSshDirectories(input: unknown): Promise<SshDirectoryLi
   const command = `${formatRemoteCd(remote.remoteCwd)} && sh -c ${shellSingleQuote(listDirectories)}`;
   let stdout: string;
   try {
-    ({ stdout } = await runSsh(bin, [...sshArgs(remote), command], DEFAULT_SSH_TIMEOUT_MS));
+    ({ stdout } = await exec(bin, [...sshArgs(remote), command], sshOptions(DEFAULT_SSH_TIMEOUT_MS)));
   } catch (err) {
     if ((err as { killed?: boolean }).killed) throw new SshDirectoryError('SSH 目录读取超时，请重试。');
     throw new SshDirectoryError('无法浏览远端目录，请检查 SSH 连接、路径和读取权限。');
@@ -237,9 +256,9 @@ export async function listSshDirectories(input: unknown): Promise<SshDirectoryLi
 }
 
 async function diagnoseReuse(bin: string, args: string[]): Promise<NonNullable<SshTestResult['reuse']>> {
-  const probeTimeout = 1_500;
+  const probeOptions = sshOptions(1_500);
   // A successful directory check must not depend on support for OpenSSH diagnostics.
-  const config = await runSsh(bin, ['-G', ...args], probeTimeout).then(r => r.stdout, () => null);
+  const config = await exec(bin, ['-G', ...args], probeOptions).then(r => r.stdout, () => null);
   if (!config) return 'unknown';
   const master = /^controlmaster[ \t]+(\S+)/im.exec(config)?.[1].toLowerCase();
   const persist = /^controlpersist[ \t]+(\S+)/im.exec(config)?.[1].toLowerCase();
@@ -248,7 +267,7 @@ async function diagnoseReuse(bin: string, args: string[]): Promise<NonNullable<S
   if (!path || path.toLowerCase() === 'none') return 'disabled';
 
   // Check after cd + pwd: this may be the first connection, not a cache hit.
-  const available = await runSsh(bin, ['-O', 'check', ...args], probeTimeout).then(() => true, () => false);
+  const available = await exec(bin, ['-O', 'check', ...args], probeOptions).then(() => true, () => false);
   if (available) return 'available';
   return master === 'auto' && persist !== 'no' && persist !== 'false' ? 'configured' : 'disabled';
 }
@@ -267,7 +286,7 @@ export async function testSshWorkspace(
   const elapsed = () => Math.round(performance.now() - started);
   let stdout: string;
   try {
-    ({ stdout } = await runSsh(bin, [...args, remoteCmd], timeout));
+    ({ stdout } = await exec(bin, [...args, remoteCmd], sshOptions(timeout)));
   } catch (err) {
     const stderr = (err as { stderr?: string }).stderr ?? '';
     return { ok: false, ...remote, latencyMs: elapsed(), error: formatSshFailure(remote, err, stderr) };

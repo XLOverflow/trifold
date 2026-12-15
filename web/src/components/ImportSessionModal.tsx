@@ -1,30 +1,31 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ChevronDown, ChevronRight, Download, Folder, Loader2, RefreshCw, Search, Sparkles, X } from 'lucide-react';
-import { HARNESSES } from '../../../shared/types.ts';
+import { HARNESSES, REMOTE_SESSION_MAX_BYTES } from '../../../shared/types.ts';
 import type {
-  HarnessKind, HarnessStatus, NativeSessionSummary, OrganizedGoalDraft,
-  OrganizeSessionItem, OrganizeSessionsPlan, Task,
+  Goal, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizedGoalDraft,
+  OrganizeSessionItem, OrganizeSessionsPlan, RemoteSessionPage, RemoteSessionSummary, Task,
 } from '../../../shared/types.ts';
 import {
-  fetchNativeSessions, formatBytes, formatRelativeTime, getErrorMessage, organizeNativeSessions,
+  fetchNativeSessions, fetchRemoteSessions, previewRemoteSession, formatBytes, formatRelativeTime, getErrorMessage, organizeNativeSessions,
   type commitOrganizedGoals,
 } from '../lib/api.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
 
-export type ImportMode = 'organize' | 'single';
-type Action = OrganizeSessionsPlan['mode'] | 'commit' | `import:${string}`;
+export type ImportMode = 'organize' | 'single' | 'remote';
+export type ImportSelection = (OrganizeSessionItem | { remoteKey: string }) & { taskId?: string; newTaskTitle?: string };
+type Action = OrganizeSessionsPlan['mode'] | 'commit' | 'read' | `import:${string}`;
 type Preview = Awaited<ReturnType<typeof organizeNativeSessions>>;
 type Commit = (body: Parameters<typeof commitOrganizedGoals>[0]) => Promise<void>;
 
 interface ImportSessionModalProps {
   mode: ImportMode;
   onModeChange: (mode: ImportMode) => void;
-  hasGoal: boolean;
+  goal?: Goal;
   harnesses: HarnessStatus[];
   tasks: Task[];
   defaultTaskId?: string | null;
   onClose: () => void;
-  onImport: (data: OrganizeSessionItem & { taskId?: string; newTaskTitle?: string }) => Promise<void>;
+  onImport: (data: ImportSelection) => Promise<void>;
   onCommit: Commit;
 }
 
@@ -118,13 +119,14 @@ function SessionGroup({ cwd, sessions, selected, expanded, onToggleExpand, onCha
 }
 
 export function ImportSessionModal({
-  mode, onModeChange, hasGoal, tasks, harnesses, defaultTaskId, onClose, onImport, onCommit,
+  mode, onModeChange, goal, tasks, harnesses, defaultTaskId, onClose, onImport, onCommit,
 }: ImportSessionModalProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [filter, setFilter] = useState<'all' | HarnessKind>('all');
   const [query, setQuery] = useState('');
   const [hideImported, setHideImported] = useState(true);
   const [sessions, setSessions] = useState<NativeSessionSummary[]>([]);
+  const [remoteRows, setRemoteRows] = useState<RemoteSessionSummary[]>([]);
   const [selected, setSelected] = useState(new Map<string, NativeSessionSummary>());
   const [expandAll, setExpandAll] = useState(false);
   const [toggledGroups, setToggledGroups] = useState(new Set<string>());
@@ -137,6 +139,9 @@ export function ImportSessionModal({
   const [planner, setPlanner] = useState<HarnessKind>('codex');
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState<Action | null>(null);
+  const remote = mode === 'remote' ? goal?.remote : null;
+  const remoteGoalId = remote ? goal?.id : undefined;
+  const localFilter = remote ? undefined : filter;
   const batch = mode === 'organize';
   const editing = batch && !!preview;
   const writing = busy === 'commit' || busy?.startsWith('import:');
@@ -154,12 +159,13 @@ export function ImportSessionModal({
     let active = true;
     setLoading(true);
     setScanError('');
-    fetchNativeSessions({ harness: filter, limit: 600 })
-      .then(({ sessions }) => { if (active) setSessions(sessions); })
-      .catch(err => { if (active) setScanError(getErrorMessage(err)); })
+    const scan = remoteGoalId
+      ? fetchRemoteSessions(remoteGoalId).then(({ sessions }) => { if (active) setRemoteRows(sessions); })
+      : fetchNativeSessions({ harness: localFilter, limit: 600 }).then(({ sessions }) => { if (active) setSessions(sessions); });
+    scan.catch(err => { if (active) setScanError(getErrorMessage(err)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [filter, refresh]);
+  }, [localFilter, remoteGoalId, refresh]);
 
   const search = query.trim().toLowerCase();
   const visibleSessions: NativeSessionSummary[] = [];
@@ -167,7 +173,7 @@ export function ImportSessionModal({
   let hiddenCount = selected.size;
   let importedTotal = 0;
   let unimportableCount = 0;
-  if (!editing) {
+  if (!editing && !remote) {
     for (const session of sessions) {
       if (!importable(session)) {
         unimportableCount++;
@@ -225,10 +231,10 @@ export function ImportSessionModal({
     });
   }
 
-  function importOne(session: NativeSessionSummary) {
-    return run(`import:${session.path}`, async () => {
+  function importOne(session: NativeSessionSummary | RemoteSessionSummary) {
+    return run(`import:${'key' in session ? session.key : session.path}`, async () => {
       await onImport({
-        ...sessionItem(session), taskId: target?.id,
+        ...('key' in session ? { remoteKey: session.key } : sessionItem(session)), taskId: target?.id,
         newTaskTitle: target ? undefined : newTaskTitle.trim() || '导入的原生会话',
       });
       onClose();
@@ -236,21 +242,21 @@ export function ImportSessionModal({
   }
 
   const canOrganize = !busy && !loading && selected.size > 0;
-  const heading = !batch ? '导入本机原生 Session' : editing ? '编辑预览' : '选择历史会话';
+  const heading = remote ? '远端会话' : !batch ? '导入本机原生 Session' : editing ? '编辑预览' : '选择历史会话';
   return (
-    <dialog className="tf-modal-backdrop tf-import-dialog" ref={dialog} aria-label="导入本机 Codex / AGY 原生 Session"
+    <dialog className="tf-modal-backdrop tf-import-dialog" ref={dialog} aria-label="导入 Codex / AGY 原生 Session"
       onCancel={e => { e.preventDefault(); if (!writing) onClose(); }}
       onClick={e => { if (e.target === e.currentTarget && !writing) onClose(); }}>
       <div className="tf-modal tf-import" aria-busy={!!busy}>
         <header className="tf-import-header">
           <h2>{batch && <span className="tf-mono tf-import-meta">{editing ? '2' : '1'} / 2</span>}{heading}</h2>
           <div className="tf-segmented" role="tablist" aria-label="导入方式">
-            {(['organize', 'single'] as const).map(tab => (
+            {(['organize', 'single', 'remote'] as const).filter(tab => tab !== 'remote' || goal?.remote).map(tab => (
               <button key={tab} type="button" role="tab" className="tf-segmented-item"
                 data-active={mode === tab} aria-selected={mode === tab}
-                disabled={!!busy || (tab === 'single' && !hasGoal)}
+                disabled={!!busy || (tab === 'single' && !goal)}
                 onClick={() => { onModeChange(tab); setError(''); }}>
-                {tab === 'organize' ? '组织成 Goal' : '导入到当前目标'}
+                {tab === 'remote' ? 'SSH 会话' : tab === 'organize' ? '组织成 Goal' : '导入到当前目标'}
               </button>
             ))}
           </div>
@@ -274,10 +280,10 @@ export function ImportSessionModal({
                 <input className="tf-input" type="search" value={query} placeholder="搜索标题、摘要或目录"
                   aria-label="搜索标题、摘要或目录" onChange={e => setQuery(e.target.value)} />
               </label>
-              <label className="tf-import-line">
+              {!remote && <label className="tf-import-line">
                 <input type="checkbox" checked={hideImported} onChange={e => setHideImported(e.target.checked)} />
                 {importedTotal > 0 ? `隐藏已导入 (${importedTotal})` : '隐藏已导入'}
-              </label>
+              </label>}
               {batch && groupKeys.length > 1 && !search && (
                 <button type="button" className="tf-btn tf-btn-ghost tf-btn-sm" onClick={toggleAllGroups}>
                   {allExpanded ? '全部折叠' : '全部展开'}
@@ -296,12 +302,16 @@ export function ImportSessionModal({
                   )}
                 </label>
               )}
-              <button className="tf-icon-btn" disabled={loading} aria-label="刷新本地会话列表" title="刷新"
+              <button className="tf-icon-btn" disabled={loading} aria-label={remote ? '刷新远端会话列表' : '刷新本地会话列表'} title="刷新"
                 onClick={() => { setRefresh(n => n + 1); setError(''); }}>
                 <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
               </button>
             </fieldset>
-            <fieldset className="tf-import-scroll" key={mode + filter} disabled={!!busy}>
+            {remote && goal ? (
+              <RemoteSessions key={JSON.stringify([refresh, filter, search])} goalId={goal.id} source={`${remote.sshTarget}:${remote.remoteCwd}`}
+                sessions={loading ? undefined : remoteRows} error={scanError} filter={filter} search={search}
+                busy={busy} run={run} onImport={goal.archived ? undefined : importOne} />
+            ) : <fieldset className="tf-import-scroll" key={mode + filter} disabled={!!busy}>
               {loading ? (
                 <div className="tf-import-empty" role="status"><Loader2 size={16} className="animate-spin" />正在扫描本地会话…</div>
               ) : scanError ? (
@@ -351,7 +361,7 @@ export function ImportSessionModal({
                   )}
                 </>
               )}
-            </fieldset>
+            </fieldset>}
           </>
         )}
 
@@ -391,6 +401,82 @@ export function ImportSessionModal({
         )}
       </div>
     </dialog>
+  );
+}
+
+function RemoteSessions({ goalId, source, sessions, error, filter, search, busy, run, onImport }: {
+  sessions?: RemoteSessionSummary[];
+  error: string;
+  goalId: string;
+  source: string;
+  filter: HarnessKind | 'all';
+  search: string;
+  busy: Action | null;
+  run: (action: Action, work: () => Promise<void>) => Promise<void>;
+  onImport?: (session: RemoteSessionSummary) => void;
+}) {
+  const [detail, setDetail] = useState<RemoteSessionPage>();
+
+  function read(session: RemoteSessionSummary, before?: number) {
+    return run('read', async () => {
+      setDetail(await previewRemoteSession(goalId, session.key, before));
+    });
+  }
+
+  const rows = sessions?.filter(s => (filter === 'all' || filter === s.harness) &&
+    [s.title, s.sessionId, source].some(text => text.toLowerCase().includes(search)));
+  return (
+    <>
+      <div className="tf-import-back">
+        {detail && <button className="tf-btn tf-btn-sm" disabled={!!busy} onClick={() => setDetail(undefined)}>
+          <ArrowLeft size={13} />列表
+        </button>}
+        <span className="tf-import-meta tf-clamp-1" title={source}>{source}{detail && ` · ${detail.session.title}`}</span>
+        {busy === 'read' && <Loader2 size={14} className="animate-spin" />}
+      </div>
+      <fieldset className="tf-import-scroll" disabled={!!busy} key={detail?.before ?? 'list'}>
+        {error ? <div className="tf-import-error" role="alert">{error}</div>
+          : !rows ? <div className="tf-import-empty" role="status">正在读取 SSH 会话列表…</div>
+          : detail ? (
+            <>
+              {detail.before > 0 && <button className="tf-btn tf-btn-sm" onClick={() => read(detail.session, detail.before)}>
+                查看更早记录
+              </button>}
+              {detail.skippedLongLine && <p className="tf-import-meta">本段包含超长记录，预览已跳过。导入可保留完整记录。</p>}
+              {!detail.events.length && <p className="tf-import-meta">本段没有可显示的消息。</p>}
+              {detail.events.map(e => (
+                <div className="tf-import-row" key={e.index}>
+                  <div className="tf-import-info" style={{ overflowWrap: 'anywhere' }}>
+                    <strong className="tf-import-meta">{e.title} · {e.kind}</strong>
+                    <div style={{ whiteSpace: 'pre-wrap' }}>{e.text}</div>
+                  </div>
+                </div>
+              ))}
+            </>
+          ) : !rows.length ? <div className="tf-import-empty">当前工作目录下未找到匹配的 Codex / AGY JSONL 会话。</div>
+          : rows.map(s => (
+            <div className="tf-import-row" key={s.key}>
+              <span className="tf-import-info">
+                <span className="tf-clamp-1" title={s.title}>{s.title}</span>
+                <span className="tf-import-meta">{getHarnessShortName(s.harness)} · {formatRelativeTime(s.updatedAt)} · {formatBytes(s.sizeBytes)}
+                  {!s.importable && ' · 仅预览'}
+                </span>
+              </span>
+              <button className="tf-btn tf-btn-sm" onClick={() => read(s)}>预览</button>
+            </div>
+          ))}
+      </fieldset>
+      <footer className="tf-import-footer">
+        {detail && onImport && <button className="tf-btn tf-btn-primary" disabled={!!busy || !detail.session.importable}
+          onClick={() => onImport(detail.session)}>
+          {busy?.startsWith('import:') ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+          导入快照 · {formatBytes(detail.session.sizeBytes)}
+        </button>}
+        <span className="tf-import-hint">{onImport
+          ? `只读预览 · 导入会在本地保存会话，可能包含敏感信息。超过 ${REMOTE_SESSION_MAX_BYTES / 1024 ** 2} MiB 仅可预览，不支持远端续跑。`
+          : '目标已归档，仅可预览。'}</span>
+      </footer>
+    </>
   );
 }
 

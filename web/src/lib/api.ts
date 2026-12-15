@@ -20,7 +20,10 @@ import type {
   PointContextPlan,
   PointStatus,
   ReasoningEffort,
+  RemoteSessionPage,
+  RemoteSessionSummary,
   Run,
+  SessionEventKind,
   SessionView,
   SshDirectoryListing,
   SshHostEntry,
@@ -346,6 +349,7 @@ export function fetchPointContext(
     mode?: 'auto' | 'fresh' | 'resume';
     harness?: HarnessKind;
     inheritFromPointId?: string | null;
+    signal?: AbortSignal;
   },
 ): Promise<PointContextPlan> {
   const sp = new URLSearchParams();
@@ -355,6 +359,7 @@ export function fetchPointContext(
   const qs = sp.toString();
   return requestJson<PointContextPlan>(
     `/api/points/${encodeURIComponent(pointId)}/context${qs ? `?${qs}` : ''}`,
+    params?.signal ? { signal: params.signal } : undefined,
   );
 }
 
@@ -393,6 +398,7 @@ export function fetchPointSession(
     eventIndex?: number;
     includeRaw?: boolean;
     query?: string;
+    kinds?: SessionEventKind[];
     runId?: string;
   },
 ): Promise<SessionView> {
@@ -405,6 +411,7 @@ export function fetchPointSession(
   if (params?.eventIndex !== undefined) sp.set('eventIndex', String(params.eventIndex));
   if (params?.includeRaw) sp.set('includeRaw', 'true');
   if (params?.query) sp.set('query', params.query);
+  if (params?.kinds?.length) sp.set('kinds', params.kinds.join(','));
   if (params?.runId) sp.set('runId', params.runId);
   const qs = sp.toString();
   return requestJson<SessionView>(
@@ -451,6 +458,26 @@ export function fetchNativeSessions(params?: {
   return requestJson<{ sessions: NativeSessionSummary[] }>(
     `/api/native-sessions${qs ? `?${qs}` : ''}`,
   );
+}
+
+function remoteSessionsUrl(goalId: string) {
+  return `/api/goals/${encodeURIComponent(goalId)}/remote-sessions`;
+}
+
+export function fetchRemoteSessions(goalId: string): Promise<{ sessions: RemoteSessionSummary[] }> {
+  return requestJson(remoteSessionsUrl(goalId));
+}
+
+export function previewRemoteSession(goalId: string, key: string, before?: number): Promise<RemoteSessionPage> {
+  return requestJson(`${remoteSessionsUrl(goalId)}/${encodeURIComponent(key)}${before ? '?before=' + before : ''}`);
+}
+
+export function importRemoteSession(
+  goalId: string, key: string, target: { taskId?: string; newTaskTitle?: string },
+): Promise<{ point: Point; run: Run }> {
+  return requestJson(`${remoteSessionsUrl(goalId)}/${encodeURIComponent(key)}/import`, {
+    method: 'POST', body: JSON.stringify(target),
+  });
 }
 
 export function organizeNativeSessions(body: {

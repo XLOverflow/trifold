@@ -40,6 +40,7 @@ import type {
   ReasoningEffort,
   Run,
   SessionEvent,
+  SessionEventKind,
   SessionView,
   Task,
 } from '../../../shared/types.ts';
@@ -120,6 +121,14 @@ interface PointDrawerProps {
 }
 
 const SESSION_PAGE_LIMIT = 200;
+const REPLY_PREVIEW_CHARS = 4000;
+const REPLY_KINDS: SessionEventKind[] = ['user', 'message'];
+type TimelineScope = 'replies' | 'index' | 'slice';
+const TIMELINE_SCOPES: ReadonlyArray<{ id: TimelineScope; label: string }> = [
+  { id: 'replies', label: '只看回复' },
+  { id: 'index', label: '关键步骤' },
+  { id: 'slice', label: '全部轨迹' },
+];
 const SESSION_STRATEGY_LABEL: Record<PointContextPlan['sessionStrategy'], string> = {
   fork_upstream: '分叉继承',
   append_upstream: '同线程续接',
@@ -162,6 +171,7 @@ export function PointDrawer({
   onDeleteEdge,
 }: PointDrawerProps) {
   const [tab, setTab] = useState<'overview' | 'session'>(initialTab);
+  const [timelineScope, setTimelineScope] = useState<TimelineScope>('index');
 
   // Sync tab when caller explicitly switches point with a target tab
   useEffect(() => {
@@ -246,19 +256,20 @@ export function PointDrawer({
   }, [point.id, latestRun?.id]);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     void fetchPointContext(point.id, {
       mode: runContextMode,
       harness: point.harness,
+      signal: controller.signal,
     })
       .then((plan) => {
-        if (!cancelled) setPreview(plan);
+        if (!controller.signal.aborted) setPreview(plan);
       })
       .catch(() => {
-        if (!cancelled) setPreview(null);
+        if (!controller.signal.aborted) setPreview(null);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [point.id, point.harness, allPoints, edges, runs.length, runContextMode]);
 
@@ -1489,6 +1500,8 @@ export function PointDrawer({
           liveText={liveText}
           crossReads={crossReads}
           pointsById={pointsById}
+          scope={timelineScope}
+          onScopeChange={setTimelineScope}
           onNavigatePoint={onNavigatePoint}
         />
       )}
@@ -1743,10 +1756,12 @@ function RunTelemetry({ run, latest, sessionEvents }: {
 }
 
 function SessionPanel({
-  point, runs, liveRunIds, liveEventTick, liveText, crossReads, pointsById, onNavigatePoint,
+  point, runs, liveRunIds, liveEventTick, liveText, crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
 }: Pick<PointDrawerProps, 'point' | 'liveRunIds' | 'liveEventTick' | 'liveText' | 'crossReads' | 'onNavigatePoint'> & {
   runs: Run[];
   pointsById: Map<string, Point>;
+  scope: TimelineScope;
+  onScopeChange: (scope: TimelineScope) => void;
 }) {
   const [selectedRunId, setSelectedRunId] = useState('');
   const runIndex = selectedRunId ? runs.findIndex(r => r.id === selectedRunId) : 0;
@@ -1759,7 +1774,6 @@ function SessionPanel({
   const resumeLabel = priorRun
     ? `承接自${priorRun.status === 'interrupted' ? '中断运行' : '前序运行'} ${priorRun.id} · 同一会话 ${run.nativeSessionId?.slice(0, 8)}…`
     : undefined;
-  const [level, setLevel] = useState<'index' | 'slice'>('index');
   const [searchQuery, setSearchQuery] = useState('');
   const [query, setQuery] = useState('');
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -1768,7 +1782,7 @@ function SessionPanel({
   const viewport = useRef<HTMLDivElement>(null);
   const live = !!run && liveRunIds.includes(run.id);
   const timeline = useSessionTimeline(
-    point.id, run?.id, level, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0),
+    point.id, run?.id, scope, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0),
   );
 
   useEffect(() => {
@@ -1863,7 +1877,12 @@ function SessionPanel({
             ))}
           </select>
         )}
-        {run && <RunTelemetry run={run} sessionEvents={timeline.view?.events} />}
+        {run && (
+          <RunTelemetry
+            run={run}
+            sessionEvents={scope === 'replies' ? undefined : timeline.view?.events}
+          />
+        )}
       </div>
       <details className="tf-session-card">
         <summary>
@@ -1997,16 +2016,16 @@ function SessionPanel({
 
       <div className="tf-timeline-tools">
         <div className="tf-segmented" role="group" aria-label="时间线范围">
-          {(['index', 'slice'] as const).map(mode => (
+          {TIMELINE_SCOPES.map(item => (
             <button
-              key={mode}
+              key={item.id}
               type="button"
               className="tf-segmented-item"
-              data-active={level === mode}
-              aria-pressed={level === mode}
-              onClick={() => setLevel(mode)}
+              data-active={scope === item.id}
+              aria-pressed={scope === item.id}
+              onClick={() => onScopeChange(item.id)}
             >
-              {mode === 'index' ? '仅关键步骤' : '全部轨迹'}
+              {item.label}
             </button>
           ))}
         </div>
@@ -2055,10 +2074,14 @@ function SessionPanel({
       <SessionTimeline
         timeline={timeline}
         pointId={point.id}
+        scope={scope}
         query={query}
+        live={live}
+        runStatus={run?.status}
         viewport={viewport}
         follow={live && follow && !query}
         pointsById={pointsById}
+        onSwitchToIndex={() => onScopeChange('index')}
         onNavigatePoint={onNavigatePoint}
       />
       {showLiveText && (
@@ -2082,9 +2105,9 @@ const EVENT_KIND_LABEL: Record<SessionEvent['kind'], string> = {
 };
 
 function useSessionTimeline(
-  pointId: string, runId: string | undefined, level: 'index' | 'slice', query: string, refresh: number,
+  pointId: string, runId: string | undefined, scope: TimelineScope, query: string, refresh: number,
 ) {
-  const key = JSON.stringify([pointId, runId, level, query]);
+  const key = JSON.stringify([pointId, runId, scope, query]);
   const [view, setView] = useState<SessionView | null>(null);
   const [pageStart, setPageStart] = useState({ key, from: 0 });
   const [loading, setLoading] = useState(true);
@@ -2102,8 +2125,11 @@ function useSessionTimeline(
     const { from } = pageStart;
     setLoading(true);
     setError(null);
+    const level = scope === 'index' ? 'index' : 'slice';
+    const kinds = scope === 'replies' ? REPLY_KINDS : undefined;
+    const previewChars = scope === 'replies' ? REPLY_PREVIEW_CHARS : 240;
     void fetchPointSession(pointId, {
-      level, runId, query, from, limit: SESSION_PAGE_LIMIT, previewChars: 240,
+      level, kinds, runId, query, from, limit: SESSION_PAGE_LIMIT, previewChars,
     }).then(page => {
       if (cancelled) return;
       // Logs are append-only. Refresh the current page without dropping earlier pages.
@@ -2116,25 +2142,45 @@ function useSessionTimeline(
       if (!cancelled) setLoading(false);
     });
     return () => { cancelled = true; };
-  }, [pointId, runId, level, query, pageStart, refresh]);
+  }, [pointId, runId, scope, query, pageStart, refresh]);
 
   return { view, loading, error, loadMore: () => setPageStart({ key, from: view?.events.length ?? 0 }) };
 }
 
+async function fetchFullSessionEvent(
+  pointId: string, runId: string | null, event: SessionEvent, includeRaw: boolean,
+): Promise<SessionEvent> {
+  const page = await fetchPointSession(pointId, {
+    level: 'slice', runId: runId ?? undefined, eventIndex: event.index, includeRaw,
+    maxChars: Math.max(200_000, event.originalLength ?? event.text.length),
+  });
+  const full = page.events[0];
+  if (page.runId !== runId || full?.index !== event.index || full.truncated) {
+    throw new Error('未能读取该事件的完整内容');
+  }
+  return full;
+}
+
 function SessionTimeline({
-  timeline, pointId, query, viewport, follow, pointsById, onNavigatePoint,
+  timeline, pointId, scope, query, live, runStatus, viewport, follow, pointsById, onSwitchToIndex, onNavigatePoint,
 }: {
   timeline: ReturnType<typeof useSessionTimeline>;
   pointId: string;
+  scope: TimelineScope;
   query: string;
+  live: boolean;
+  runStatus?: Run['status'];
   viewport: React.RefObject<HTMLDivElement | null>;
   follow: boolean;
   pointsById: Map<string, Point>;
+  onSwitchToIndex: () => void;
   onNavigatePoint: PointDrawerProps['onNavigatePoint'];
 }) {
   const { view, loading, error, loadMore } = timeline;
   const count = view?.events.length ?? 0;
   const remaining = (view?.totalEvents ?? 0) - count;
+  const repliesMode = scope === 'replies';
+  const hasUser = repliesMode && (view?.events.some(e => e.kind === 'user') ?? false);
   useEffect(() => {
     if (follow && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
   }, [count, follow, viewport]);
@@ -2143,19 +2189,51 @@ function SessionTimeline({
     <div className="tf-timeline" aria-busy={loading}>
       {error && <div role="alert">读取时间线失败：{error}</div>}
       {!view && loading && <span role="status">正在加载时间线…</span>}
-      {view && !count && !error && (query ? `未找到匹配「${query}」的事件。` : '暂无运行事件。')}
+      {view && !count && !error && (
+        repliesMode ? (
+          <div className="tf-reply-empty">
+            <span>
+              {query
+                ? `未找到匹配「${query}」的回复。`
+                : live
+                  ? '正在执行中，尚未输出文本回复…'
+                  : runStatus === 'failed'
+                    ? '本次运行失败，未产生文本回复。'
+                    : '本次运行暂无文本回复。'}
+            </span>
+            {!query && (
+              <button type="button" className="tf-btn tf-btn-sm" onClick={onSwitchToIndex}>
+                查看关键步骤
+              </button>
+            )}
+          </div>
+        ) : (
+          query ? `未找到匹配「${query}」的事件。` : '暂无运行事件。'
+        )
+      )}
       {view && count > 0 && (
         <>
-          <div className="tf-tabular">已展示 {count} / {view.totalEvents} 条事件</div>
+          <div className="tf-tabular">
+            已展示 {count} / {view.totalEvents} 条{repliesMode ? (hasUser ? '对话' : '回复') : '事件'}
+          </div>
           {view.events.map(event => (
-            <SessionEventRow
-              key={event.index}
-              event={event}
-              pointId={pointId}
-              runId={view.runId}
-              targetPointTitle={event.targetPointId ? pointsById.get(event.targetPointId)?.title : undefined}
-              onJumpTarget={id => onNavigatePoint(id, event.kind === 'graph_op' ? 'overview' : 'session', true)}
-            />
+            repliesMode ? (
+              <SessionReplyCard
+                key={event.index}
+                event={event}
+                pointId={pointId}
+                runId={view.runId}
+              />
+            ) : (
+              <SessionEventRow
+                key={event.index}
+                event={event}
+                pointId={pointId}
+                runId={view.runId}
+                targetPointTitle={event.targetPointId ? pointsById.get(event.targetPointId)?.title : undefined}
+                onJumpTarget={id => onNavigatePoint(id, event.kind === 'graph_op' ? 'overview' : 'session', true)}
+              />
+            )
           ))}
           {remaining > 0 && (
             <button
@@ -2171,6 +2249,94 @@ function SessionTimeline({
         </>
       )}
     </div>
+  );
+}
+
+function SessionReplyCard({
+  event, pointId, runId,
+}: {
+  event: SessionEvent;
+  pointId: string;
+  runId: string | null;
+}) {
+  const [showRaw, setShowRaw] = useState(false);
+  const [detail, setDetail] = useState<SessionEvent | null>(null);
+  const [rawRequested, setRawRequested] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const current = detail ?? event;
+  const isUser = event.kind === 'user';
+  const label = EVENT_KIND_LABEL[event.kind];
+  const title = event.title && event.title !== label ? event.title : '';
+
+  const loadDetail = async (includeRaw: boolean) => {
+    if (loading) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const full = await fetchFullSessionEvent(pointId, runId, event, includeRaw);
+      setDetail(full);
+      setRawRequested(includeRaw);
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <article className="tf-reply-card" data-role={isUser ? 'user' : 'assistant'}>
+      <header className="tf-reply-header">
+        <span className="tf-mono">#{event.index}</span>
+        <span className="tf-badge">{label}</span>
+        {title && <strong className="tf-clamp-1" title={title}>{title}</strong>}
+        <div className="tf-reply-meta">
+          <time dateTime={event.timestamp}>{formatRelativeTime(event.timestamp)}</time>
+          <button
+            type="button"
+            className="tf-btn tf-btn-sm tf-btn-ghost"
+            aria-pressed={showRaw}
+            disabled={loading}
+            onClick={() => {
+              setShowRaw(!showRaw);
+              setError(null);
+              if (!showRaw && current.raw === undefined && !rawRequested) void loadDetail(true);
+            }}
+          >
+            {showRaw ? '返回正文' : '原始 JSON'}
+          </button>
+        </div>
+      </header>
+      <div className="tf-reply-body">
+        {loading && <span role="status">正在读取完整内容…</span>}
+        {error && (
+          <div role="alert">
+            {error}{' '}
+            <button type="button" className="tf-btn tf-btn-sm" onClick={() => void loadDetail(showRaw)}>
+              重试
+            </button>
+          </div>
+        )}
+        {showRaw ? (
+          !loading && !error && <pre>{JSON.stringify(current, null, 2)}</pre>
+        ) : isUser ? (
+          <div className="tf-reply-user-text">{current.text}</div>
+        ) : (
+          <MarkdownView text={current.text} />
+        )}
+        {!showRaw && current.truncated && !loading && (
+          <div className="tf-reply-more">
+            <button
+              type="button"
+              className="tf-btn tf-btn-sm"
+              onClick={() => void loadDetail(false)}
+            >
+              展开全文{current.originalLength ? `（共 ${current.originalLength.toLocaleString()} 字）` : ''}
+            </button>
+          </div>
+        )}
+      </div>
+    </article>
   );
 }
 
@@ -2200,14 +2366,7 @@ function SessionEventRow({
     setLoading(true);
     setError(null);
     try {
-      const page = await fetchPointSession(pointId, {
-        level: 'slice', runId: runId ?? undefined, eventIndex: event.index, includeRaw,
-        maxChars: Math.max(200_000, event.originalLength ?? event.text.length),
-      });
-      const full = page.events[0];
-      if (page.runId !== runId || full?.index !== event.index || full.truncated) {
-        throw new Error('未能读取该事件的完整内容');
-      }
+      const full = await fetchFullSessionEvent(pointId, runId, event, includeRaw);
       setDetail(full);
       setRawRequested(includeRaw);
     } catch (err) {

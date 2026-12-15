@@ -24,6 +24,7 @@ import {
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
   parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from './parsers.ts';
+import { readRemoteSession, RemoteSessionChangedError } from './remote-sessions.ts';
 import { sameGoalRemote, testSshWorkspace } from './ssh.ts';
 
 export class SshPrecheckError extends Error {}
@@ -37,7 +38,9 @@ type RunnerOptions = {
   cliPath: string;
 };
 type Args<K extends keyof HarnessRunnerLike> = Parameters<HarnessRunnerLike[K]>[0];
-type PreparedSession = OrganizeSessionItem & {
+type Snapshot = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & { path: null; events: SessionEvent[] };
+type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & {
+  path: string | null;
   eventsPath: string; prompt: string; summary: string; usage?: RunUsage; saved: boolean;
 };
 type Active = { child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void> };
@@ -862,21 +865,21 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   private withNativeImports<T>(
-    sessions: OrganizeSessionItem[], work: (prepared: Map<string, PreparedSession>) => T,
+    sessions: (OrganizeSessionItem | Snapshot)[], work: (prepared: Map<string, PreparedSession>) => T,
   ): T {
     const prepared = new Map<string, PreparedSession>();
     let committed = false;
     try {
       for (const item of sessions) {
         const { harness, path, sessionId } = item;
-        const events = transcriptParsers[harness](path);
+        const events = item.path === null ? item.events : transcriptParsers[harness](item.path);
         if (!events.length) throw new InvalidNativeSessionError('Empty native session');
         const prompt = events.find(e => e.kind === 'user')?.text || item.title || sessionId;
         const summary = events.findLast(e => e.kind === 'message' && e.text.trim())?.text || prompt;
         const usage = extractUsageFromEvents(events);
         const eventsPath = this.eventsPath();
         mkdirSync(dirname(eventsPath));
-        prepared.set(sessionId, { ...item, prompt, summary: truncateSummary(summary), usage, eventsPath, saved: false });
+        prepared.set(sessionId, { harness, sessionId, path, title: item.title, prompt, summary: truncateSummary(summary), usage, eventsPath, saved: false });
         // Parsers already assign contiguous indices. No other writer can see this new file before commit.
         const fd = openSync(eventsPath, 'wx');
         try {
@@ -899,16 +902,37 @@ export class HarnessRunner implements HarnessRunnerLike {
     const { store } = this.options;
     const { harness, sessionId, path, title, prompt, summary, eventsPath } = session;
     const { point } = store.createPoint({ goalId, taskId, harness, title: title?.trim() || prompt.slice(0, 100), prompt });
-    const native = { nativeSessionId: sessionId, nativeSessionPath: path };
+    const native = { nativeSessionId: path === null ? null : sessionId, nativeSessionPath: path };
     const run = store.createRun({ goalId, pointId: point.id, harness, model: 'native', mode: 'fresh',
       eventsPath, compiledPrompt: prompt, ...native });
     const endedAt = now();
     const imported = this.runtime(point.id, {
-      ...native, lastRunId: run.id, status: 'done', sessionVersion: 0,
+      ...native, lastRunId: run.id, status: 'done', sessionVersion: path === null ? null : 0,
       conclusion: { summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'native_import' },
     });
     session.saved = true;
     return { point: imported, run: store.updateRun(run.id, { status: 'done', endedAt, usage: session.usage })! };
+  }
+
+  async importRemoteSession({ goalId, remote, key, taskId, newTaskTitle }: Args<'importRemoteSession'>) {
+    const { store, eventBus } = this.options;
+    const { session, events } = await readRemoteSession(remote, { key, snapshot: true });
+    if (!events.some(e => e.kind === 'user' || e.kind === 'message')) {
+      throw new InvalidNativeSessionError('No messages found in remote session');
+    }
+    events.push({ index: events.length, kind: 'system', title: 'SSH 快照', timestamp: now(),
+      text: `${remote.sshTarget}:${remote.remoteCwd} · ${session.harness} · ${session.sessionId} · ${session.updatedAt}` });
+    const result = this.withNativeImports([{ ...session, path: null, events }], prepared => {
+      const goal = store.getGoal(goalId);
+      if (!goal || !sameGoalRemote(remote, goal.remote)) throw new RemoteSessionChangedError('SSH 工作区已更改，请刷新。');
+      if (goal.archived) throw new InvalidNativeSessionError('Cannot import into an archived goal');
+      if (taskId && store.getTask(taskId)?.goalId !== goalId) throw new InvalidNativeSessionError('Invalid target task');
+      const target = taskId ?? store.listTasks(goalId)[0]?.id ??
+        store.createTask({ goalId, title: newTaskTitle?.trim() || 'SSH 快照' }).id;
+      return this.saveNativeSession(goalId, target, prepared.get(session.sessionId)!);
+    });
+    eventBus.publish({ type: 'graph.changed', goalId, pointId: result.point.id });
+    return result;
   }
 
   async importNativeSession(item: Args<'importNativeSession'>) {

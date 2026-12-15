@@ -10,9 +10,9 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  AUTO_SPAWNS, isHarness, PERMISSION_MODES, REASONING_EFFORTS,
+  AUTO_SPAWNS, isHarness, PERMISSION_MODES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
   type Edge, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort,
-  type Run, type SessionEvent, type SshHostEntry, type SshTestResult,
+  type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult,
 } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
 import {
@@ -37,7 +37,10 @@ import {
   type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
 import {
-  listSshDirectories, listSshHosts, normalizeGoalRemote, sameGoalRemote, SshDirectoryError, testSshWorkspace,
+  listRemoteSessions, readRemoteSession, RemoteSessionChangedError, RemoteSessionTooLargeError,
+} from '../harnesses/remote-sessions.ts';
+import {
+  listSshDirectories, listSshHosts, normalizeGoalRemote, sameGoalRemote, SshDirectoryError, SshReadError, testSshWorkspace,
 } from '../harnesses/ssh.ts';
 
 export interface PickDirectoryResult {
@@ -523,6 +526,34 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       if (goalMatch) {
         const goalId = decodeURIComponent(goalMatch[1]);
         const sub = goalMatch[2] || '';
+
+        const remoteSessions = /^remote-sessions(?:\/([^/]+)(\/import)?)?$/.exec(sub);
+        if (remoteSessions && method === (remoteSessions[2] ? 'POST' : 'GET')) {
+          const goal = store.getGoal(goalId);
+          if (!goal) return sendError(res, 404, 'Goal not found');
+          const remote = goal.remote;
+          if (!remote) return sendError(res, 400, 'SSH workspace required');
+          const key = remoteSessions[1];
+          if (!key) return sendJson(res, 200, { sessions: await listRemoteSessions(remote) });
+          if (!/^[a-f0-9]{64}$/.test(key)) return sendError(res, 400, 'Invalid remote session key');
+          if (method === 'GET') {
+            const before = url.searchParams.has('before') ? Number(url.searchParams.get('before')) : undefined;
+            if (before !== undefined && (!Number.isSafeInteger(before) || before <= 0)) {
+              return sendError(res, 400, 'Invalid preview cursor');
+            }
+            return sendJson(res, 200, await readRemoteSession(remote, { key, before }));
+          }
+          const body = await readJsonBody<{ taskId?: string; newTaskTitle?: string }>(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body) ||
+              Object.keys(body).some(k => k !== 'taskId' && k !== 'newTaskTitle') ||
+              (body.taskId !== undefined && (typeof body.taskId !== 'string' || store.getTask(body.taskId)?.goalId !== goalId)) ||
+              (body.newTaskTitle !== undefined && typeof body.newTaskTitle !== 'string') || goal.archived) {
+            return sendError(res, 400, 'Invalid SSH snapshot destination');
+          }
+          return sendJson(res, 201, await runner.importRemoteSession({
+            goalId, remote, key, taskId: body.taskId, newTaskTitle: body.newTaskTitle,
+          }));
+        }
 
         if (!sub && method === 'PATCH') {
           const body = await readJsonBody<UpdateGoalInput>(req);
@@ -1049,6 +1080,15 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const from = Math.max(0, Number(url.searchParams.get('from') || '0'));
           const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || '60')));
           const query = url.searchParams.get('query') || undefined;
+          const rawKinds = url.searchParams.get('kinds');
+          let kinds: SessionEventKind[] | undefined;
+          if (rawKinds !== null && rawKinds.trim() !== '') {
+            const parsed = rawKinds.split(',').map((k) => k.trim());
+            if (parsed.some((k) => !k || !(SESSION_EVENT_KINDS as readonly string[]).includes(k))) {
+              return sendError(res, 400, 'kinds must be a comma-separated list of valid session event kinds');
+            }
+            kinds = [...new Set(parsed)] as SessionEventKind[];
+          }
           const runId = url.searchParams.get('runId');
           const callerPointId = url.searchParams.get('callerPointId');
 
@@ -1102,6 +1142,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             from,
             limit,
             query,
+            kinds,
             maxChars,
             previewChars,
             eventIndex,
@@ -1185,8 +1226,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       if (err instanceof InvalidRequestError || err instanceof InvalidEdgeEndpointError ||
           err instanceof InvalidTargetTaskError || err instanceof InvalidNativeSessionError ||
           err instanceof InvalidRemoteConfigError) return sendError(res, 400, message);
+      if (err instanceof RemoteSessionChangedError) return sendError(res, 409, message);
+      if (err instanceof RemoteSessionTooLargeError) return sendError(res, 413, message);
       if (err instanceof SessionPlannerError || err instanceof SshPrecheckError ||
-          err instanceof SshDirectoryError) return sendError(res, 502, message);
+          err instanceof SshDirectoryError || err instanceof SshReadError) return sendError(res, 502, message);
       const conflict = err instanceof EdgeConflictError || err instanceof WorkerConflictError || err instanceof PointRunConflictError;
       sendError(res, conflict ? 409 : 500, message);
     }

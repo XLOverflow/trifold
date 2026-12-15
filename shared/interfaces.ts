@@ -22,6 +22,7 @@ import type {
   RunStatus,
   RunUsage,
   SessionEvent,
+  SessionEventKind,
   SessionView,
   Task,
   TrifoldSettings,
@@ -136,6 +137,7 @@ export interface EventBusLike {
     maxChars?: number;
     eventIndex?: number;
     query?: string;
+    kinds?: SessionEventKind[];
   }): SessionView;
 }
 
@@ -242,6 +244,13 @@ export interface HarnessRunnerLike {
     sessions: OrganizeSessionItem[];
     plan: OrganizeSessionsPlan;
   }): Promise<CommitOrganizedGoalsResult>;
+  importRemoteSession(args: {
+    goalId: string;
+    remote: GoalRemoteConfig;
+    key: string;
+    taskId?: string;
+    newTaskTitle?: string;
+  }): Promise<{ point: Point; run: Run }>;
   importNativeSession(args: {
     goalId: string;
     taskId: string;
