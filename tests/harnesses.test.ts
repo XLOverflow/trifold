@@ -2260,7 +2260,24 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
     const p1 = store.createPoint({ goalId, taskId, title: 'A1', prompt: 'Hi', harness: 'agy' }).point;
     const sandboxArgs = await runAndRead(p1.id);
     assert.ok(sandboxArgs.includes('--sandbox'));
-    assert.ok(sandboxArgs.includes('--dangerously-skip-permissions'));
+    // This flag would let a worker leave the sandbox and write anywhere.
+    assert.ok(!sandboxArgs.includes('--dangerously-skip-permissions'));
+    const { permissions } = JSON.parse(sandboxArgs[sandboxArgs.indexOf('--settings') + 1]);
+    // AGY approves a command when its words start with the words of a rule, and an MCP tool by `mcp(server/tool)`.
+    const approved = (action: string, target: string) => (permissions.allow as string[]).some(rule => {
+      const [, kind, value] = /^(\w+)\((.*)\)$/.exec(rule)!;
+      return kind === action && (value === '*' || `${target} `.startsWith(`${value} `));
+    });
+    const { tools } = await import(new URL('../bin/trifold.mjs', import.meta.url).href);
+    const commands = tools.map(({ name }: { name: string }) => name.slice('trifold_'.length).replace('link_points', 'link').replaceAll('_', '-'));
+    for (const needed of ['read-session', 'ask-human', 'commit']) assert.ok(commands.includes(needed));
+    for (const name of commands) assert.ok(approved('command', `node "$TRIFOLD_CLI" ${name} --option value`), name);
+    for (const name of ['', 'install-skill --dir /outside', 'mcp', 'serve', 'commit-other']) {
+      assert.ok(!approved('command', `node "$TRIFOLD_CLI" ${name}`.trim()), name || 'bare CLI');
+    }
+    assert.ok(!approved('command', 'touch /outside/file'));
+    assert.ok(!approved('mcp', 'other-server/delete'));
+    assert.ok(!approved('write_file', '/outside/file'));
 
     store.updateSettings({ permissionMode: 'full-access' });
     const p2 = store.createPoint({ goalId, taskId, title: 'A2', prompt: 'Hi', harness: 'agy' }).point;
@@ -2338,15 +2355,18 @@ send({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringi
   assert.ok(sshCalls[1].includes('--'));
   assert.equal(sshCalls[1][sshCalls[1].indexOf('--') + 1], 'devbox');
 
-  // Claude Code's sandbox blocks SSH, so a limited worker stops before it spends tokens.
+  // These sandboxes block SSH, so a limited worker stops before it spends tokens.
   setPlatform(t, 'darwin');
   setEnv(t, 'TRIFOLD_CLAUDE_BIN', bin);
-  const claudePoint = store.createPoint({ goalId: okGoal.id, taskId: okTask.id, title: 'C', prompt: 'Check', harness: 'claude' }).point;
-  const refused = new Promise<void>(resolve => {
-    const orig = bus.publish.bind(bus);
-    bus.publish = ev => { orig(ev); if (ev.type === 'run.completed' && ev.pointId === claudePoint.id) resolve(); };
-  });
-  await runner.startPointRun({ pointId: claudePoint.id });
-  await refused;
-  assert.match(store.listRunsForPoint(claudePoint.id)[0].error!, /sandbox blocks SSH.*permissionMode: full-access/);
+  setEnv(t, 'TRIFOLD_AGY_BIN', bin);
+  for (const harness of ['claude', 'agy'] as const) {
+    const point = store.createPoint({ goalId: okGoal.id, taskId: okTask.id, title: harness, prompt: 'Check', harness }).point;
+    const refused = new Promise<void>(resolve => {
+      const orig = bus.publish.bind(bus);
+      bus.publish = ev => { orig(ev); if (ev.type === 'run.completed' && ev.pointId === point.id) resolve(); };
+    });
+    await runner.startPointRun({ pointId: point.id });
+    await refused;
+    assert.match(store.listRunsForPoint(point.id)[0].error!, /sandbox blocks SSH.*permissionMode: full-access/);
+  }
 });

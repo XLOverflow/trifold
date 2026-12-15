@@ -39,7 +39,7 @@ type PreparedSession = OrganizeSessionItem & {
   eventsPath: string; prompt: string; summary: string; usage?: RunUsage; saved: boolean;
 };
 type Active = { child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void> };
-type Result = { message: string; usage?: RunUsage; error?: string };
+type Result = { message: string; usage?: RunUsage; error?: string; stderr?: string };
 type Invocation = {
   harness: HarnessKind; model: string; effort: ReasoningEffort; explicitEffort?: boolean;
   cwd: string; prompt: string; resumeId?: string; forkId?: string;
@@ -72,6 +72,16 @@ function claudeSettings(planning: boolean, { permissionMode }: TrifoldSettings):
   };
   return Object.keys(settings).length ? ['--settings', JSON.stringify(settings)] : [];
 }
+
+// `--dangerously-skip-permissions` also approves leaving the sandbox, so limited AGY workers must not get it.
+// Nobody can answer a prompt here: AGY refuses whatever these rules do not allow.
+const AGY_LIMITS = JSON.stringify({
+  enableTerminalSandbox: true, toolPermission: 'proceed-in-sandbox',
+  // The sandbox blocks this machine's ports, so the Trifold commands a worker needs may run outside it. Others may not:
+  // `install-skill --dir`, for example, writes to any folder.
+  permissions: { allow: ['read_file(*)', 'read_url(*)',
+    ...['graph', 'read-session', 'spawn-point', 'link', 'ask-human', 'commit'].map(name => `command(node "$TRIFOLD_CLI" ${name})`)] },
+});
 
 /**
  * Names the settings that let a limited worker write outside the workspace. `--settings` cannot remove them, because the
@@ -207,7 +217,7 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
       ? ['plan', '--sandbox', '--disable-slash-commands']
       : fullAccess
         ? ['auto', '--dangerously-skip-permissions']
-        : ['auto', '--sandbox', '--dangerously-skip-permissions'];
+        : ['accept-edits', '--sandbox', '--settings', AGY_LIMITS];
     return ['--output-format', 'stream-json', ...(useModel ? ['--model', model] : []), ...effortArgs, '--mode',
       ...modeArgs,
       ...(resumeId ? ['--conversation', resumeId] : []), '-p=' + prompt];
@@ -331,7 +341,8 @@ async function execute(
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
   // Elsewhere the sandbox has its own loopback, so a worker could not reach the Trifold API. Never drop the limit silently.
-  const limitClaude = harness === 'claude' && !planning && args.settings.permissionMode !== 'full-access';
+  const limited = !planning && args.settings.permissionMode !== 'full-access';
+  const limitClaude = limited && harness === 'claude', limitAgy = limited && harness === 'agy';
   if (limitClaude && process.platform !== 'darwin') {
     throw new Error('Trifold can limit Claude Code writes to the workspace only on macOS, so this run was not started. ' +
       'To run it without write limits, choose full access in Settings (permissionMode: full-access).');
@@ -342,8 +353,8 @@ async function execute(
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
   }
-  if (limitClaude && args.env?.TRIFOLD_SSH_TARGET) {
-    throw new Error("Claude Code's sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. " +
+  if ((limitClaude || limitAgy) && args.env?.TRIFOLD_SSH_TARGET) {
+    throw new Error(`${limitAgy ? 'AGY' : 'Claude Code'}'s sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. ` +
       'Use another harness, or choose full access in Settings (permissionMode: full-access).');
   }
   if (limitClaude) {
@@ -408,6 +419,7 @@ async function execute(
   }
   if (failure || code !== 0) result.error = failure || result.error || stderr.trim() || lastError || `${harness} exited (${code ?? child.signalCode})`;
   if (!result.message && lastError) result.error ||= lastError;
+  result.stderr = stderr.trim();
   result.usage = { ...result.usage, durationMs: Math.round(performance.now() - start) };
   if (ttftMs !== undefined) result.usage.ttftMs = ttftMs;
   return result;
@@ -604,7 +616,8 @@ export class HarnessRunner implements HarnessRunnerLike {
         if (!point || !current) return null;
         const { nativeSessionId } = current;
         const nativeSessionPath = nativeSessionId === run.nativeSessionId ? path ?? current.nativeSessionPath : current.nativeSessionPath;
-        const error = stopped ? null : result.error || (point.status === 'running' && !summary ? 'No final assistant message' : null);
+        const error = stopped ? null : result.error || (point.status === 'running' && !summary
+          ? ['No final assistant message', result.stderr].filter(Boolean).join('\n') : null);
         const finished = store.updateRun(runId, {
           status: stopped ? 'stopped' : error ? 'failed' : 'done', endedAt, error, usage: result.usage, nativeSessionPath,
         });
