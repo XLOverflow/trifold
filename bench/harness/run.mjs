@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
@@ -35,6 +35,8 @@ function limit(name, integral = true) {
 }
 
 async function run() {
+  // Sandboxes allow writes to the temp folder, so a real write probe has to run outside it. Read before HOME changes.
+  const liveBase = join(homedir(), '.trifold-bench/work');
   const inPoint = !!process.env.TRIFOLD_POINT_ID;
   const simulated = !!(opt.stub || opt['bad-stub']);
   const h = opt.harness ?? 'codex';
@@ -66,7 +68,8 @@ async function run() {
   const { discoverCodexModels } = await import('../../subjects/main/server/src/harnesses/detect.ts');
   const reports = [];
   for (const kind of h === 'all' ? kinds : [h]) {
-    const temp = realpathSync(mkdtempSync(join(tmpdir(), 'harness-')));
+    if (opt.live) mkdirSync(liveBase, { recursive: true });
+    const temp = realpathSync(mkdtempSync(join(opt.live ? liveBase : tmpdir(), 'harness-')));
     try {
       for (const k of Object.keys(process.env)) if (/^(TRIFOLD_|PROBE_|STUB_|CODEX_HOME|CLAUDE_CONFIG_DIR|DSH_HOME)/.test(k)) delete process.env[k];
       const dir = simulated ? temp : realpathSync(login);
@@ -95,7 +98,6 @@ async function run() {
             .filter(m => m.visibility !== 'hide' && m.supported_in_api !== false && known.models.includes(m.slug)).map(m => m.slug);
         } catch { /* A configured default alone is not a model list. */ }
         probes.features = probe(['features', 'list']);
-        flags.push('-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true');
         for (const key of ['multi_agent', 'multi_agent_v2']) {
           if (output(probes.help).includes('--disable') && output(probes.features).split('\n').some(line => line.trim().split(/\s+/)[0] === key))
             flags.push('--disable', key);
