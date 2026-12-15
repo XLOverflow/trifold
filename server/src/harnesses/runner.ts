@@ -20,6 +20,9 @@ import {
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine,
   parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from './parsers.ts';
+import { testSshWorkspace } from './ssh.ts';
+
+export class SshPrecheckError extends Error {}
 
 type Event = Omit<SessionEvent, 'index'>;
 type RunnerOptions = {
@@ -337,6 +340,15 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (!goal || !task) throw new Error('Goal or task not found');
     const harness = args.harness ?? point.harness;
     if (harness !== 'codex' && harness !== 'agy') throw new Error('Invalid harness');
+    if (goal.remote) {
+      const sshCheck = await testSshWorkspace(goal.remote);
+      if (!sshCheck.ok) {
+        throw new SshPrecheckError(sshCheck.error || `SSH check failed for ${goal.remote.sshTarget}`);
+      }
+      if (goal.cwd === join(store.dataDir, 'remote-workspaces', goal.id)) {
+        mkdirSync(goal.cwd, { recursive: true });
+      }
+    }
     const settings = store.getSettings();
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
@@ -384,8 +396,14 @@ export class HarnessRunner implements HarnessRunnerLike {
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined,
       cwd: goal.cwd,
-      env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: pointId, TRIFOLD_RUN_ID: run.id,
-        TRIFOLD_GOAL_ID: goalId, TRIFOLD_CLI: cliPath },
+      env: {
+        TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: pointId, TRIFOLD_RUN_ID: run.id,
+        TRIFOLD_GOAL_ID: goalId, TRIFOLD_CLI: cliPath,
+        ...(goal.remote ? {
+          TRIFOLD_SSH_TARGET: goal.remote.sshTarget,
+          TRIFOLD_REMOTE_CWD: goal.remote.remoteCwd,
+        } : {}),
+      },
       onSpawn: child => {
         if (!active) {
           active = { child, pointId, runId: run.id, stopping: false, finished: Promise.resolve() };

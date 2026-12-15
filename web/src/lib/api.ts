@@ -5,6 +5,7 @@ import type {
   Edge,
   Goal,
   GoalGraphSnapshot,
+  GoalRemoteConfig,
   GraphPatchOp,
   HarnessKind,
   HarnessStatus,
@@ -21,6 +22,8 @@ import type {
   ReasoningEffort,
   Run,
   SessionView,
+  SshHostEntry,
+  SshTestResult,
   Task,
   TrifoldSettings,
   TrifoldSseEvent,
@@ -113,6 +116,17 @@ export function pickDirectory(
   );
 }
 
+export function fetchSshHosts(): Promise<{ hosts: SshHostEntry[] }> {
+  return requestJson<{ hosts: SshHostEntry[] }>('/api/system/ssh-hosts');
+}
+
+export function testSshConnection(body: GoalRemoteConfig): Promise<SshTestResult> {
+  return requestJson<SshTestResult>('/api/system/test-ssh', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
 export function fetchGoals(): Promise<{ goals: Goal[] }> {
   return requestJson<{ goals: Goal[] }>('/api/goals');
 }
@@ -121,6 +135,7 @@ export function createGoal(body: {
   title: string;
   description?: string;
   cwd?: string;
+  remote?: GoalRemoteConfig | null;
 }): Promise<{ goal: Goal }> {
   return requestJson<{ goal: Goal }>('/api/goals', {
     method: 'POST',

@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -30,6 +31,7 @@ import { markdownPreview } from './MarkdownView.tsx';
 
 interface GraphCanvasProps {
   goalId: string;
+  viewports: React.RefObject<Map<string, ViewportTransform>>;
   tasks: Task[];
   points: Point[];
   edges: Edge[];
@@ -42,18 +44,20 @@ interface GraphCanvasProps {
   onContinuePoint: (point: Point) => void;
 }
 
-interface ViewportTransform {
+export interface ViewportTransform {
   x: number;
   y: number;
   scale: number;
 }
 
+const UNFITTED_VIEW: ViewportTransform = { x: 24, y: 24, scale: 1 };
 const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.8;
 const READABLE_MIN_SCALE = 0.85;
 
 export function GraphCanvas({
   goalId,
+  viewports,
   tasks,
   points,
   edges,
@@ -66,11 +70,7 @@ export function GraphCanvas({
   onContinuePoint,
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [transform, setTransform] = useState<ViewportTransform>({
-    x: 24,
-    y: 24,
-    scale: 1,
-  });
+  const [transform, setTransform] = useState(UNFITTED_VIEW);
   const [panning, setPanning] = useState(false);
   const panStartRef = useRef<{
     pointerId: number;
@@ -80,7 +80,6 @@ export function GraphCanvas({
     originY: number;
   } | null>(null);
   const [hoveredPointId, setHoveredPointId] = useState<string | null>(null);
-  const fittedGoalRef = useRef<string | null>(null);
   const lastFocusedTaskRef = useRef<string | null>(null);
 
   const layout = useMemo(
@@ -169,8 +168,6 @@ export function GraphCanvas({
     [layout.width, layout.height, layout.nodes, layout.nodesById, selectedPointId, liveRunIds],
   );
 
-  const fitViewRef = useRef(fitView);
-  fitViewRef.current = fitView;
   const lanesRef = useRef(layout.lanes);
   lanesRef.current = layout.lanes;
 
@@ -190,14 +187,16 @@ export function GraphCanvas({
     fitView(canZoomOutToOverview && atReadableZoom ? 'overview' : 'readable');
   };
 
-  // Fit once when entering a Goal; never jump the viewport when opening/closing the drawer or clicking nodes.
-  useEffect(() => {
-    if (points.length === 0 && tasks.length === 0) return;
-    if (fittedGoalRef.current === goalId) return;
-    fittedGoalRef.current = goalId;
-    const id = window.requestAnimationFrame(() => fitViewRef.current());
-    return () => window.cancelAnimationFrame(id);
-  }, [goalId, points.length, tasks.length]);
+  // The canvas remounts on Goal switches. Restore before paint, fitting only on first visit.
+  useLayoutEffect(() => {
+    if (transform !== UNFITTED_VIEW) {
+      viewports.current.set(goalId, transform);
+      return;
+    }
+    const saved = viewports.current.get(goalId);
+    if (saved) setTransform(saved);
+    else fitView();
+  }, [goalId, viewports, transform, fitView]);
 
   // Pan to focused task swimlane only when the user actively picks a new task in Sidebar.
   useEffect(() => {

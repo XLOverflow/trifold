@@ -25,11 +25,35 @@ export type PointStatus =
 
 export type RunStatus = 'running' | 'done' | 'failed' | 'stopped' | 'interrupted';
 
+export interface GoalRemoteConfig {
+  sshTarget: string;
+  remoteCwd: string;
+}
+
+export interface SshHostEntry {
+  alias: string;
+  hostName?: string;
+  user?: string;
+}
+
+export interface SshTestResult {
+  ok: boolean;
+  sshTarget: string;
+  remoteCwd: string;
+  resolvedRemoteCwd?: string;
+  error?: string;
+  latencyMs: number;
+  reuse?: 'available' | 'configured' | 'disabled' | 'unknown';
+}
+
+export const AUTO_SPAWNS = { min: 0, default: 20, max: 200 } as const;
+
 export interface Goal {
   id: string;
   title: string;
   description: string;
   cwd: string;
+  remote: GoalRemoteConfig | null;
   autoAdvance: boolean;
   maxAutoSpawns: number;
   pinned: boolean;

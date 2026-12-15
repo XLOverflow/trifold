@@ -317,6 +317,11 @@ async function inspectPage(fixture, width, height) {
     if ($(nav).dataset.open === 'true') await click('[aria-label="关闭侧边栏"]');
     await wait(() => $(nav).getBoundingClientRect().right <= 0, 'mobile sidebar closed');
   }
+  async function goal(title) {
+    await openSidebar();
+    await click(`${nav} button[title="${title}"]`);
+    await closeSidebar();
+  }
   const closeDrawer = () => click('[aria-label="关闭探索点面板"]');
   async function scenario(name, run) {
     state = name;
@@ -348,6 +353,37 @@ async function inspectPage(fixture, width, height) {
     await click(toggle);
     await audit('readable graph');
     check(zoom() >= 85, `canvas zoom=${zoom}% after restoring readable mode`);
+  });
+
+  await scenario('canvas position per goal', async () => {
+    const main = $(nav + ' button[aria-current="true"]').title;
+    const transform = () => $('.tf-canvas-viewport > div').style.transform;
+    const visit = async title => {
+      await goal(title);
+      await audit('canvas: ' + title, () => title === main
+        ? cards() === fixture.count
+        : !!find('.tf-workspace-body', 'Backlog'));
+    };
+    const initial = transform();
+    await click('[aria-label="放大画布"]');
+    const zoomed = transform();
+    check(zoomed !== initial, 'zoom button did not change the canvas');
+    $('.tf-canvas-viewport').dispatchEvent(new WheelEvent('wheel', { deltaX: 73, deltaY: 41 }));
+    await frame();
+    const first = transform();
+    check(first !== zoomed, 'wheel did not pan the canvas');
+    await visit(fixture.target.title);
+    check(transform() !== first, 'new goal inherited the previous viewport');
+    await click('[aria-label="缩小画布"]');
+    const second = transform();
+    await visit(main);
+    check(transform() === first, `expected ${first}, got ${transform()}`);
+    await visit(fixture.target.title);
+    check(transform() === second, `expected ${second}, got ${transform()}`);
+    await visit(main);
+    await click(toggle);
+    if (zoom() < 85) await click(toggle);
+    check(transform() === initial, `manual fit did not restore ${initial}, got ${transform()}`);
   });
 
   await scenario('goal deletion', async () => {
@@ -490,6 +526,30 @@ async function inspectPage(fixture, width, height) {
     await click(action('删除任务 Renamed lane'));
     await click(delConfirm);
     await audit('task deleted', () => !$(action('删除任务 Renamed lane')) && cards() === fixture.count);
+    await click(action('新建目标'));
+    const newGoalForm = '.tf-sidebar section[aria-label="目标列表"] form';
+    await audit('new goal ssh tab', () => !!$(newGoalForm + ' [role="tablist"][aria-label="工作区类型"]'));
+    await click(newGoalForm + ' [role="tab"]', '远端 SSH');
+    await audit('new goal ssh inputs', () => !!$(newGoalForm + ' select[aria-label="SSH 目标"]') &&
+      !!$(newGoalForm + ' input[aria-label="远端目录"]'));
+    setVal($(newGoalForm + ' input[placeholder="目标标题（必填）"]'), 'Remote SSH Box');
+    choose(newGoalForm + ' select[aria-label="SSH 目标"]', 'devbox');
+    setVal($(newGoalForm + ' input[aria-label="远端目录"]'), '/srv/repo');
+    await click(newGoalForm + ' button', '测试连接');
+    await audit('ssh connection tested', () => !!find(newGoalForm, '已连通') && !!find(newGoalForm, '未启用自动复用'));
+    await click(newGoalForm + ' summary', '未启用自动复用');
+    await audit('ssh reuse guidance', () => !!find(newGoalForm + ' pre', 'ControlMaster auto') &&
+      !!find(newGoalForm + ' button', '复制配置'));
+    setVal($(newGoalForm + ' input[aria-label="远端目录"]'), '/srv/repo/');
+    await audit('ssh diagnostics reset', () => !find(newGoalForm, '已连通'));
+    setVal($(newGoalForm + ' input[aria-label="远端目录"]'), '/srv/repo');
+    await click(newGoalForm + ' button[type="submit"]', '创建');
+    await audit('remote ssh goal created', () => !$(newGoalForm) &&
+      !!$(nav + ' [aria-label="远端 SSH 目标"]') &&
+      (mobile || !!find('.tf-topbar', 'SSH · devbox:/srv/repo')));
+    await click(action('删除目标'));
+    await click('.tf-sidebar section[aria-label="目标列表"] button.tf-btn-danger', '删除');
+    await audit('remote ssh goal deleted', () => !$(nav + ' [aria-label="远端 SSH 目标"]') && cards() === fixture.count);
     await click('.tf-sidebar button', '导入本地会话');
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');
@@ -553,7 +613,7 @@ async function inspectPage(fixture, width, height) {
     const permGroup = dialog + ' [aria-label="执行权限"]';
     await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' [aria-label="默认思考强度"]') &&
       !!$(permGroup) && find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
-      $(inputSelector)?.value === '4' && !!find(dialog, '已派生 1 / 4') &&
+      $(inputSelector)?.value === '20' && !!find(dialog, '已派生 1 / 20') &&
       !!find(dialog + ' [aria-label="默认思考强度"] button', 'max') && !!find(dialog, '实际强度 medium'));
     await click(permGroup + ' button', '完全权限');
     await audit('permission mode full-access', () =>
@@ -566,14 +626,14 @@ async function inspectPage(fixture, width, height) {
       !!find(dialog, 'workspace-write'));
     const input = $(inputSelector);
     input.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true }));
-    await audit('wheel quota', () => $(inputSelector)?.value === '5' && !!find(dialog, '已派生 1 / 5'));
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '19');
+    await audit('wheel quota', () => $(inputSelector)?.value === '21' && !!find(dialog, '已派生 1 / 21'));
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '199');
     input.dispatchEvent(new Event('input', { bubbles: true }));
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-    await audit('typed quota', () => !input.disabled && $(inputSelector)?.value === '19' && !!find(dialog, '已派生 1 / 19'));
+    await audit('typed quota', () => !input.disabled && $(inputSelector)?.value === '199' && !!find(dialog, '已派生 1 / 199'));
     await click(dialog + ' button[aria-label="增加自动派生上限"]');
-    await audit('stepped quota', () => !input.disabled && $(inputSelector)?.value === '20' &&
-      !!find(dialog, '已派生 1 / 20') && $(dialog + ' button[aria-label="增加自动派生上限"]')?.disabled);
+    await audit('stepped quota', () => !input.disabled && $(inputSelector)?.value === '200' &&
+      !!find(dialog, '已派生 1 / 200') && $(dialog + ' button[aria-label="增加自动派生上限"]')?.disabled);
     await click(dialog + ' [aria-label="关闭窗口"]');
     await audit('settings closed', () => !$(dialog));
   });
@@ -766,11 +826,6 @@ async function inspectPage(fixture, width, height) {
     const { fetch } = window;
     const reply = Promise.withResolvers();
     window.fetch = (url, init) => /\/plan$/.test(url) ? reply.promise : fetch(url, init);
-    const goal = async title => {
-      await openSidebar();
-      await click(`${nav} button[title="${title}"]`);
-      await closeSidebar();
-    };
     const preview = '[aria-label="图谱改动预览"]';
     const main = $(nav + ' button[aria-current="true"]').title;
     try {
@@ -928,6 +983,18 @@ async function inspectPage(fixture, width, height) {
 async function verifyViewport({ send, navigate }, home, width, height, report) {
   const dataDir = join(home, 'data-' + width);
   process.env.TRIFOLD_DATA_DIR = dataDir;
+  const fakeSsh = join(home, 'fake-ssh');
+  writeFileSync(fakeSsh, `#!/bin/sh
+if [ "$1" = "-G" ]; then
+  echo "controlmaster false"
+  echo "controlpersist no"
+else
+  echo "/srv/repo"
+fi
+`, { mode: 0o755 });
+  process.env.TRIFOLD_SSH_BIN = fakeSsh;
+  mkdirSync(join(home, '.ssh'), { recursive: true });
+  writeFileSync(join(home, '.ssh', 'config'), 'Host devbox\n  HostName 10.0.0.8\n  User dev\n');
   const app = startServer({ host, port: 0, dataDir, seed: false });
   const { server, store, runner } = app;
   // Health discovery must not execute the operator's installed CLIs or read their settings.
@@ -955,7 +1022,7 @@ async function verifyViewport({ send, navigate }, home, width, height, report) {
     const { states, problems } = result.value;
     for (const problem of problems) report(problem);
     const updated = store.getGoal(fixture.spawned.goalId);
-    if (updated?.maxAutoSpawns !== 20 || updated.autoAdvance) {
+    if (updated?.maxAutoSpawns !== 200 || updated.autoAdvance) {
       report('Auto-spawn quota was not persisted independently of autoAdvance');
     }
     const moved = store.getPoint(fixture.rich.id);

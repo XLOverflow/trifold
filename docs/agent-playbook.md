@@ -25,6 +25,19 @@ All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), 
 | `POST /api/native-sessions/organize` | `{ sessions: OrganizeSessionItem[], mode?, harness?, model? }` | `200 { plan: OrganizeSessionsPlan, digests: NativeSessionSummary[] }` — preview only. |
 | `POST /api/native-sessions/commit-goals` | `{ goals: OrganizedGoalDraft[], sessions: OrganizeSessionItem[] }` | `201 CommitOrganizedGoalsResult` — one transaction for the entire batch. |
 | `POST /api/system/pick-directory` | `{ initialPath? }` | `200 { path, cancelled }` via native OS folder picker (`501` if unavailable in headless/unsupported environment). |
+| `GET /api/system/ssh-hosts` | — | `200 { hosts: Array<{ alias, hostName?, user? }> }` parsed read-only from `~/.ssh/config` and `Include` files (skips wildcard patterns; never reads keys). |
+| `POST /api/system/test-ssh` | `{ sshTarget, remoteCwd }` | `200 SshTestResult` (`ok`, `sshTarget`, `remoteCwd`, `resolvedRemoteCwd?`, `error?`, `latencyMs`, `reuse?`). Validates target/path (`400` on invalid input) and runs non-interactive `ssh -o BatchMode=yes -o ConnectTimeout=5 -- <sshTarget> "cd ... && pwd"`. |
+
+#### SSH connection reuse
+
+**Test connection** checks the directory first. Its latency includes the SSH command but excludes the following local diagnostics. On success Trifold checks effective settings with `ssh -G` and, when a control path exists, the master with `ssh -O check`. Run pre-flight skips both probes.
+
+- `available`: a master answered **after** the directory check. The check may have created it; test again to measure a warm command.
+- `configured`: automatic persistence is configured but no master was confirmed. Check the socket directory and permissions.
+- `disabled`: no automatic persistent reuse detected. To opt in, use the sidebar’s copy button and put the options at the start of the matching host-specific block in `~/.ssh/config`. This affects other clients using that host too. The suggested master expires after five idle minutes.
+- `unknown`: the effective configuration could not be read. This does not fail a successful workspace check.
+
+Trifold does not edit SSH configuration or replay remote commands. Batch independent read-only checks in one SSH invocation when practical.
 
 #### Native session organization
 
@@ -49,8 +62,8 @@ The server parses each distinct transcript locally before the SQLite transaction
 | Method & Path | Body / Params | Response & Side Effects |
 | --- | --- | --- |
 | `GET /api/goals` | — | `200 { goals: Goal[] }` includes archived Goals. Order: `archived ASC, pinned DESC, updatedAt DESC, rowid DESC`. |
-| `POST /api/goals` | `{ title, description?, cwd?, maxAutoSpawns?: number }` | `201 { goal }`. Creates one default Task. `cwd` defaults to server `process.cwd()`. New Goals start with `autoAdvance`, `pinned` and `archived` all `false`. Migration defaults missing flags to `false`. |
-| `PATCH /api/goals/:goalId` | `{ title?, description?, cwd?, autoAdvance?: boolean, maxAutoSpawns?: number, pinned?: boolean, archived?: boolean }` | `200 { goal, staledPointIds }`. Invalid flags, quotas or conflicting requests return 400 (see below). Sending `autoAdvance: true` triggers a readiness check (§1.3). Changing `description` or `cwd` invalidates completed work goal-wide (subject to the gate rules below) and bumps active running Points so in-flight runs finish `stale` instead of advancing downstream. |
+| `POST /api/goals` | `{ title, description?, cwd?, remote?: { sshTarget, remoteCwd }\|null, maxAutoSpawns?: number }` | `201 { goal }`. Creates one default Task. `cwd` defaults to server `process.cwd()` for local Goals, or an isolated empty scratch directory under `<dataDir>/remote-workspaces/<goalId>` when `remote` is set and `cwd` is omitted. New Goals start with `autoAdvance`, `pinned` and `archived` all `false`. Migration defaults missing flags to `false` and `remote` to `null`. |
+| `PATCH /api/goals/:goalId` | `{ title?, description?, cwd?, remote?: { sshTarget, remoteCwd }\|null, autoAdvance?: boolean, maxAutoSpawns?: number, pinned?: boolean, archived?: boolean }` | `200 { goal, staledPointIds }`. Invalid flags, quotas, malformed `remote` or conflicting requests return 400 (see below). Sending `autoAdvance: true` triggers a readiness check (§1.3). Changing `description`, `cwd` or `remote` invalidates completed work goal-wide (subject to the gate rules below) and bumps active running Points so in-flight runs finish `stale` instead of advancing downstream. |
 | `DELETE /api/goals/:goalId` | — | `200 { ok: true }`. Cascades tasks, points, edges, runs, cross-reads. |
 | `GET /api/goals/:goalId/graph` | — | `200 GoalGraphSnapshot` (`goal`, `tasks`, `points`, `edges`, `runsByPoint`, `crossReads`, `liveRunIds`). |
 | `POST /api/goals/:goalId/tasks` | `{ title, description? }` | `201 { task }`. |
@@ -63,7 +76,7 @@ The server parses each distinct transcript locally before the SQLite transaction
 | `POST /api/goals/:goalId/edges` | `{ fromPointId, toPointId, callerPointId?, runId? }` | `201 { edge }` ("`toPoint` builds on `fromPoint`"). Returns `409` on cycle, self-edge, or duplicate pair. |
 | `DELETE /api/edges/:edgeId` | — | `200 { ok: true }`. |
 
-**Bounded worker changes (V0.8).** `Goal.maxAutoSpawns` defaults to 4 for new and migrated Goals. POST and PATCH accept only integers from 0 through 20; invalid values return `400` without partial writes. Changing the limit alone neither enables dispatch nor removes Points. The bottom-left Settings modal shows current usage / limit with a numeric stepper and wheel control.
+**Bounded worker changes (V0.8).** `Goal.maxAutoSpawns` defaults to 20 for new Goals. POST and PATCH accept only integers from 0 through 200; invalid values return `400` without partial writes. Upgrades preserve every stored limit (including 0); Goals predating the quota keep the historical migration default of 4. Changing the limit alone neither enables dispatch nor removes Points, and does not change the three-run auto-advance cap. The bottom-left Settings modal shows current usage / limit with a numeric stepper and wheel control.
 
 - **Add only.** `dependsOn` and `insertBefore` are arrays of nonblank Point IDs in this Goal. Each dependency points to the new Point; the new Point points to each insertion target. Existing edges remain. A malformed list, missing endpoint or foreign endpoint returns `400`; a cycle or duplicate returns `409`. Either failure rolls back the Point and all its edges.
 - **Identify the worker.** Supply a nonblank `runId` in the body or `X-Trifold-Run-Id` header (invalid value or `callerPointId` without `runId`: `400`). For both mutations the server checks, in the write transaction, that the Run belongs to this Goal, is `running`, matches the caller's `activeRunId` and agrees with `callerPointId` if supplied. Missing, stopped, ended, superseded or mismatched Runs return `409`. Stop rather than retrying as a manual caller.
@@ -154,6 +167,7 @@ Harness invocation flags (`server/src/harnesses/runner.ts`):
 - **Codex worker**: fresh, fork and resume pass `-m <model>` for a non-default model, `--json`, `-c model_reasoning_effort="<effort>"`, and `--skip-git-repo-check` (fresh also passes `-C <cwd>`). Under `permissionMode: "workspace-write"` (default), workers pass `-c approval_policy="never"`, `-c sandbox_mode="workspace-write"`, `-c sandbox_workspace_write.network_access=true` (and `--sandbox workspace-write` on fresh). Under `permissionMode: "full-access"`, workers pass `--dangerously-bypass-approvals-and-sandbox` instead. Prompts arrive on stdin. Resume retries without `--json` only when the CLI rejects that flag before producing session output.
 - **AGY worker**: `agy --output-format stream-json [--model <model>] [--effort <effort>] --mode auto [--sandbox] --dangerously-skip-permissions [--conversation <id>] -p=<prompt>` (`--sandbox` is passed under `permissionMode: "workspace-write"` and omitted under `"full-access"`; `--effort <effort>` is passed by default unless the selected model already encodes a tier suffix and no explicit per-run `effort` override was given).
 - **Planners**: graph-patch and AI session-organization planners always run read-only and sandboxed (`codex` `read-only` + `--ephemeral`, `agy` `--mode plan --sandbox --disable-slash-commands`) regardless of `permissionMode`.
+- **Remote SSH Goals (`Goal.remote`)**: when `Goal.remote` (`{ sshTarget, remoteCwd }`) is configured, workers still execute via the local harness CLI in the Goal's local scratch `cwd`, receive a compact remote SSH execution contract in compiled context plus `TRIFOLD_SSH_TARGET` and `TRIFOLD_REMOTE_CWD` env vars, and `startPointRun` verifies non-interactive SSH connectivity and remote directory existence before spawning (returning `502` on pre-flight failure without burning tokens).
 
 ### 1.3 Operator Execution Pattern (Parallel Waves & Gates)
 

@@ -5,6 +5,7 @@ import type {
   Edge,
   Goal,
   GoalGraphSnapshot,
+  GoalRemoteConfig,
   GraphPatchOp,
   HarnessKind,
   HarnessStatus,
@@ -31,6 +32,7 @@ export interface CreateGoalInput {
   title: string;
   description?: string;
   cwd?: string;
+  remote?: GoalRemoteConfig | null;
   maxAutoSpawns?: number;
 }
 
@@ -38,6 +40,7 @@ export interface UpdateGoalInput {
   title?: string;
   description?: string;
   cwd?: string;
+  remote?: GoalRemoteConfig | null;
   autoAdvance?: boolean;
   maxAutoSpawns?: number;
   pinned?: boolean;

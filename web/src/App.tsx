@@ -13,6 +13,7 @@ import type { UpdateGoalInput } from '../../shared/interfaces.ts';
 import type {
   Goal,
   GoalGraphSnapshot,
+  GoalRemoteConfig,
   HarnessKind,
   PermissionMode,
   PlanResult,
@@ -56,7 +57,7 @@ import {
 import { computeReadyPointIds, getHarnessShortName, isPointLive } from './lib/layout.ts';
 import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
 import { CommandBar } from './components/CommandBar.tsx';
-import { GraphCanvas } from './components/GraphCanvas.tsx';
+import { GraphCanvas, type ViewportTransform } from './components/GraphCanvas.tsx';
 import { InboxView } from './components/InboxView.tsx';
 import { ListView, summarizeTokens } from './components/ListView.tsx';
 import { PointDrawer } from './components/PointDrawer.tsx';
@@ -113,6 +114,7 @@ export function App() {
   const [graphError, setGraphError] = useState<string | null>(null);
 
   const [activeView, setActiveView] = useState<ViewMode>('graph');
+  const viewports = useRef(new Map<string, ViewportTransform>());
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [drawerInitialTab, setDrawerInitialTab] = useState<
     'overview' | 'session'
@@ -391,6 +393,7 @@ export function App() {
     title: string;
     description?: string;
     cwd?: string;
+    remote?: GoalRemoteConfig | null;
   }) => {
     try {
       const { goal } = await createGoal(data);
@@ -405,7 +408,7 @@ export function App() {
 
   const handleUpdateGoal = async (goalId: string, data: UpdateGoalInput) => {
     try {
-      const { goal } = await updateGoal(goalId, data);
+      const { goal, staledPointIds } = await updateGoal(goalId, data);
       if (data.pinned !== undefined || data.archived !== undefined) {
         let ordered: Goal[];
         try {
@@ -425,7 +428,11 @@ export function App() {
       }
       setGoals((prev) => prev.map((g) => (g.id === goalId ? goal : g)));
       await refreshGraph(goalId, { silent: true });
-      pushToast('目标设置已保存');
+      if (staledPointIds && staledPointIds.length > 0) {
+        pushToast(`目标设置已保存，${staledPointIds.length} 个探索点标为需重算`, 'warning');
+      } else {
+        pushToast('目标设置已保存');
+      }
     } catch (err) {
       pushToast(`更新目标失败：${getErrorMessage(err)}`, 'error');
       throw err;
@@ -435,6 +442,7 @@ export function App() {
   const handleDeleteGoal = async (goalId: string) => {
     try {
       await deleteGoal(goalId);
+      viewports.current.delete(goalId);
       setGoals((prev) => {
         const next = prev.filter((g) => g.id !== goalId);
         if (selectedGoalId === goalId) {
@@ -930,7 +938,17 @@ export function App() {
                   {selectedGoal.title}
                 </h1>
                 {selectedGoal.archived && <span className="tf-badge">已归档</span>}
-                {selectedGoal.cwd && (
+                {selectedGoal.remote ? (
+                  <span
+                    className="tf-badge tf-mono tf-goal-cwd"
+                    title={`远端 SSH：${selectedGoal.remote.sshTarget}:${selectedGoal.remote.remoteCwd}\n本地暂存目录：${selectedGoal.cwd}`}
+                    style={{ maxWidth: 280, flexShrink: 1, minWidth: 0 }}
+                  >
+                    <span className="tf-clamp-1">
+                      SSH · {selectedGoal.remote.sshTarget}:{selectedGoal.remote.remoteCwd}
+                    </span>
+                  </span>
+                ) : selectedGoal.cwd ? (
                   <span
                     className="tf-mono tf-clamp-1 tf-goal-cwd"
                     title={selectedGoal.cwd}
@@ -942,7 +960,7 @@ export function App() {
                   >
                     {selectedGoal.cwd}
                   </span>
-                )}
+                ) : null}
                 {livePointCount > 0 && (
                   <span className="tf-badge tf-badge-running tf-tabular">
                     <span className="tf-dot tf-dot-running-live" />
@@ -1125,9 +1143,11 @@ export function App() {
             </div>
           ) : (
             <>
-              {activeView === 'graph' && (
+              {activeView === 'graph' && snapshot?.goal.id === selectedGoal.id && (
                 <GraphCanvas
-                  goalId={selectedGoal.id}
+                  key={snapshot.goal.id}
+                  goalId={snapshot.goal.id}
+                  viewports={viewports}
                   tasks={tasks}
                   points={points}
                   edges={edges}
