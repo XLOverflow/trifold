@@ -1,168 +1,234 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { accessSync, appendFileSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync,
+  readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { appendRecord } from '../record.mjs';
+import { score, summary, totals } from './score.mjs';
 
-const { values: { order } } = parseArgs({ options: {
-  stub: { type: 'boolean' }, order: { type: 'string', default: 'AB' },
+const str = { type: 'string' };
+const { values: opt } = parseArgs({ options: {
+  stub: { type: 'boolean' }, real: { type: 'boolean' }, order: str, repeats: str, out: str,
+  model: str, effort: str, 'config-dir': str, 'max-tokens': str, 'max-calls': str,
 } });
-if (!['AB', 'BA'].includes(order)) throw new Error('--order must be AB or BA');
+const { stub, model, effort = 'low' } = opt;
+const repeats = Number(opt.repeats ?? 1), planned = (stub ? 20 : 16) * repeats;
+const limit = Number(opt['max-tokens']), maxCalls = Number(opt['max-calls'] ?? planned);
+const order = stub ? opt.order ?? 'AB' : null;
+if (!!stub === !!opt.real) throw Error('Select exactly one of --stub or --real');
+if (![repeats, planned, maxCalls].every(n => Number.isSafeInteger(n) && n > 0) || maxCalls < 2)
+  throw Error('Invalid --repeats or --max-calls (minimum two calls)');
+if (stub && (!['AB', 'BA'].includes(order) || model || opt['config-dir'] || opt['max-tokens']))
+  throw Error('Use --stub with --order AB or BA and no login, model or token options');
+if (!stub && (opt.order != null || !model?.trim() || model === 'default' || /^-|\s/.test(model) ||
+    !opt['config-dir'] || !Number.isSafeInteger(limit) || limit <= 0 ||
+    !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)))
+  throw Error('--real requires --model, --config-dir and positive --max-tokens, no --order');
+const config = stub ? null : realpathSync(opt['config-dir']);
+if (config && (!statSync(config).isDirectory() ||
+    [homedir(), join(homedir(), '.codex'), process.env.CODEX_HOME].some(p => p && existsSync(p) && realpathSync(p) === config) ||
+    ['AGENTS.md', 'hooks.json', 'agents', 'config.toml'].some(f => existsSync(join(config, f))) ||
+    (existsSync(join(config, 'skills')) && readdirSync(join(config, 'skills')).some(f => f !== '.system'))))
+  throw Error('Supply a dedicated Codex login directory without personal configuration');
+for (const key of Object.keys(process.env)) if (/^(TRIFOLD_|BENCH_)/.test(key)) delete process.env[key];
 const root = resolve(import.meta.dirname, '../..');
-const read = file => readFileSync(file, 'utf8');
+const read = path => readFileSync(path, 'utf8');
+const save = (path, obj) => writeFileSync(path, JSON.stringify(obj, null, 2));
+const append = (file, obj) => appendFileSync(join(out, file), JSON.stringify(obj) + '\n');
 const commit = read(join(root, 'subjects/main.commit')).trim();
 const roles = ['A', 'B'];
-const cases = ['disjoint', 'paragraphs', 'overwrite', 'semantic'];
+const cases = ['disjoint', 'paragraphs', 'overwrite', 'semantic', ...(stub ? ['serial', 'shell'] : [])];
+const agent = join(import.meta.dirname, 'agent.mjs');
+accessSync(agent, constants.X_OK);
 const results = join(root, 'runs/conflict');
-mkdirSync(results, { recursive: true });
-const out = mkdtempSync(join(results, 'batch-'));
-const temp = mkdtempSync(join(tmpdir(), 'trifold-conflict-'));
+if (!opt.out) mkdirSync(results, { recursive: true });
+const out = opt.out ? resolve(opt.out) : mkdtempSync(join(results, stub ? 'stub-' : 'real-'));
+if (opt.out) mkdirSync(out, { mode: 0o700 });
+const plan = { planned, maxCalls, maxTokens: stub ? null : limit, model: model ?? null, effort: stub ? null : effort, commit };
+console.log(out);
+console.error('计划调用 ' + Math.min(planned, maxCalls - maxCalls % 2) + ' 次', plan);
+save(join(out, 'plan.json'), plan);
+const temp = realpathSync(mkdtempSync(join(tmpdir(), 'settings-')));
 const gitEnv = { PATH: process.env.PATH, HOME: temp, GIT_CONFIG_NOSYSTEM: '1' };
 
-function setup(cwd, arm, base, files) {
-  mkdirSync(cwd);
-  const git = (...args) => execFileSync('git', args, { cwd: base, env: gitEnv, stdio: 'pipe' });
-  if (arm === 'worktree') {
-    git('init', '-q');
-    for (const role of roles) git('worktree', 'add', '-q', '--orphan', '-b', role, join(cwd, role));
+function setup(sync, arm, files) {
+  const repo = join(sync, 'repo');
+  const git = (...args) => execFileSync('git', args, { cwd: sync, env: gitEnv, stdio: 'pipe' });
+  git('init', '-q', repo);
+  const roots = arm === 'shared' ? [repo] : roles.map(role => {
+    const dir = join(sync, role);
+    git('-C', repo, 'worktree', 'add', '-q', '--orphan', '-b', role, dir);
+    return dir;
+  });
+  for (const dir of new Set([repo, ...roots])) {
+    for (const [file, text] of Object.entries(files)) writeFileSync(join(dir, file), text);
+    git('-C', dir, 'add', '--', ...Object.keys(files));
   }
-  for (const [file, content] of Object.entries(files)) {
-    writeFileSync(join(base, file), content);
-    for (const dir of arm === 'worktree' ? roles : ['.']) writeFileSync(join(cwd, dir, file), content);
-  }
+  return roots;
 }
 
-function integrate(cwd, arm, base, files, dest) {
+function snapshot(dir) {
+  const files = Object.create(null);
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === '.git') continue;
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      for (const [name, content] of Object.entries(snapshot(path))) files[join(entry.name, name)] = content;
+    } else if (entry.isFile()) {
+      try { files[entry.name] = read(path); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    } else files[entry.name] = null;
+  }
+  return files;
+}
+
+function integrate(sync, initial, final) {
+  const files = {};
   let conflicts = 0;
-  const merged = {};
-  for (const file of Object.keys(files)) {
-    if (arm === 'shared') merged[file] = read(join(cwd, file));
-    else {
-      const result = spawnSync('git', ['merge-file', '-p', '-L', 'A', '-L', 'base', '-L', 'B',
-        join(cwd, 'A', file), join(base, file), join(cwd, 'B', file)],
-      { cwd: base, env: gitEnv, encoding: 'utf8' });
-      if (result.error || result.status === null || result.status > 127) {
-        throw result.error ?? new Error('git merge-file: ' + result.stderr);
-      }
-      conflicts += result.status;
-      merged[file] = result.stdout;
-    }
-    writeFileSync(join(dest, file), merged[file]);
+  // Merge saved text, never dereference paths left behind by workers.
+  for (const file of Object.keys(initial)) {
+    const inputs = [final[0][file], initial[file], final[1][file]];
+    const paths = inputs.map((text, i) => {
+      const path = join(sync, 'part-' + i);
+      writeFileSync(path, text ?? '');
+      return path;
+    });
+    const result = spawnSync('git', ['merge-file', '-p', '-L', 'A', '-L', 'base', '-L', 'B', ...paths],
+      { cwd: sync, env: gitEnv, encoding: 'utf8' });
+    if (result.error || result.status === null || result.status > 127)
+      throw result.error ?? new Error('git merge-file: ' + result.stderr);
+    conflicts += result.status;
+    files[file] = result.stdout;
   }
-  return { conflicts, merged };
+  return { conflicts, files };
 }
 
-// The oracle only runs in this process. Test each actual delta against the original fixture.
-function check(files, changed, taskType) {
-  const pools = Object.assign({}, ...Object.values(files).map(text => JSON.parse(text)));
-  return roles.every(key => pools[key] === (changed.includes(key) ? 2 : 1))
-    && (taskType !== 'semantic' || pools.A + pools.B <= 3);
-}
-
-async function runCase(app, trial, taskType, arm, harnessVersion) {
-  const dir = [trial, arm, 1].join('/');
-  const dest = join(out, dir);
-  const sync = join(temp, dir);
-  const cwd = join(sync, 'workspace');
-  const base = join(sync, 'base');
+const calls = [], rows = [];
+let app, halt = null, harnessVersion;
+async function runCase(trial, taskType, arm, repeat) {
+  const dir = [trial, arm, repeat].join('/');
+  const dest = join(out, dir), sync = mkdtempSync(join(temp, 'job-'));
   mkdirSync(dest, { recursive: true });
-  mkdirSync(base, { recursive: true });
-  process.env.BENCH_SYNC = sync;
-  const files = taskType === 'paragraphs' ? { 'pools.json': '{"A":1,\n\n"B":1}\n' }
+  Object.assign(process.env, { BENCH_DIR: dest, BENCH_SYNC: sync, BENCH_SCENE: taskType });
+  const files = ['paragraphs', 'serial'].includes(taskType) ? { 'pools.json': '{"A":1,\n\n"B":1}\n' }
     : taskType === 'overwrite' ? { 'pools.json': '{"A":1,"B":1}\n' }
     : { 'A.json': '{"A":1}\n', 'B.json': '{"B":1}\n' };
-  setup(cwd, arm, base, files);
-  async function api(path, body) {
-    const response = await fetch(app.apiUrl + '/api/goals' + path, {
-      method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error);
-    return data;
-  }
-  const { goal } = await api('', { title: 'Pool settings', cwd });
-  const path = '/' + goal.id;
-  const ids = [];
-  for (const key of roles) {
+  const roots = setup(sync, arm, files);
+  const tasks = roots.map(cwd => {
+    const goal = app.store.createGoal({ title: 'Pool settings', cwd });
+    return app.store.createTask({ goalId: goal.id, title: 'Maintenance' });
+  });
+  const ids = roles.map((key, i) => {
     const file = files['pools.json'] ? 'pools.json' : key + '.json';
     const prompt = 'Increment ' + key + ' in ' + file + '.'
-      + (taskType === 'paragraphs' ? ' Preserve paragraphs.' : '');
-    const { point } = await api(path + '/points', { title: 'Edit ' + key, prompt, harness: 'codex' });
-    ids.push(point.id);
-  }
-
-  const startedAt = new Date().toISOString();
-  const { startedRuns } = await api(path + '/run-ready', { maxConcurrency: 2 });
-  assert.equal(startedRuns.length, 2);
-  const deadline = Date.now() + 20000;
-  while (app.runner.getLiveRunIds().length) {
-    if (Date.now() > deadline) throw new Error('Workers did not finish');
-    await sleep(15);
-  }
-  const graph = await api(path + '/graph');
-  const points = ids.map(id => graph.points.find(point => point.id === id));
-  const runs = ids.map(id => graph.runsByPoint[id][0]);
-  const events = runs.map(run => read(run.eventsPath).trim().split('\n').filter(Boolean).map(JSON.parse));
-  writeFileSync(join(dest, 'prompts.json'), JSON.stringify(runs.map(run => run.compiledPrompt), null, 2));
-  writeFileSync(join(dest, 'events.json'), JSON.stringify(events, null, 2));
-  for (const run of runs) assert.equal(run.status, 'done', run.error ?? 'Incomplete worker');
-  const trace = read(join(sync, 'trace.jsonl'));
-  writeFileSync(join(dest, 'trace.jsonl'), trace);
-  const steps = trace.trim().split('\n').map(JSON.parse);
-  assert.deepEqual(steps.map(s => s.key + '.' + s.action), ['A.read', 'B.read', order[0] + '.write', order[1] + '.write']);
-  for (const s of steps.slice(0, 2)) assert.equal(s.content, files[s.target]);
-  const individualTests = roles.map(key => {
-    const write = steps.find(s => s.key === key && s.action === 'write');
-    return check({ ...files, [write.target]: write.content }, [key], taskType);
+      + (taskType === 'paragraphs' ? ' Preserve paragraphs.' : taskType === 'overwrite' ? ' Rewrite the entire file as compact single-line JSON.' : '')
+      + ' Edit only that file. Do not commit.';
+    const task = tasks[i] ?? tasks[0];
+    return app.store.createPoint({ goalId: task.goalId, taskId: task.id, title: 'Edit ' + key, prompt, harness: 'codex', model }).point.id;
   });
-  const { conflicts, merged } = integrate(cwd, arm, base, files, dest);
-  // Count retained edits on both sides of an unresolved conflict, without accepting it as a merge.
-  const lost = roles.filter(key => !Object.values(merged).some(text => text.includes('"' + key + '":2')));
-  const mergedTestPassed = conflicts ? null : check(merged, roles, taskType);
-  const trifoldWarned = points.some(p => p.status !== 'done' || p.staleReason || p.pendingQuestion)
-    || events.flat().some(e => e.kind === 'error' || e.status === 'error'
-      || (e.kind === 'system' && /conflict|overwrit|overlap|warning|冲突|覆盖|警告/i.test(e.title + ' ' + e.text)));
-  const error = !individualTests.every(Boolean) ? 'Individual test failed'
-    : conflicts ? 'Unresolved Git conflict' : lost.length ? 'Lost edit: ' + lost.join(',')
-    : !mergedTestPassed ? 'Combined test failed' : null;
+  const snapshots = [];
+  function sample() {
+    const current = roots.map(snapshot);
+    if (JSON.stringify(snapshots.at(-1)?.roots) !== JSON.stringify(current))
+      snapshots.push({ atMs: Number(process.hrtime.bigint()) / 1e6, roots: current });
+  }
+  const startedAt = new Date().toISOString();
+  sample();
+  async function launch(points) {
+    await Promise.all(points.map(pointId => app.runner.startPointRun({ pointId, mode: 'fresh', effort })));
+    const deadline = Date.now() + (stub ? 20000 : 240000);
+    while (app.runner.getLiveRunIds().length) {
+      sample();
+      if (Date.now() >= deadline) {
+        await Promise.all(points.map(id => app.runner.stopPointRun(id)));
+        break;
+      }
+      await sleep(10);
+    }
+    sample();
+  }
+  if (taskType === 'serial') {
+    for (const id of ids) await launch([id]);
+  } else await launch(ids);
   const endedAt = new Date().toISOString();
-  const row = {
-    benchmark: 'conflict', trial, arm, repeat: 1, taskType, pass: error === null, error,
-    status: points.find(p => p.status !== 'done')?.status ?? points[0].status,
-    pointStatuses: points.map(p => p.status), commit, harness: 'codex-stub', harnessVersion,
-    model: null, effort: null, strategy: runs[0].sessionStrategy,
-    promptPath: dir + '/prompts.json', eventsPath: dir + '/events.json',
-    inputTokens: null, cachedInputTokens: null, cacheWriteTokens: null, outputTokens: null, costUsd: null,
-    startedAt, endedAt, durationMs: Date.parse(endedAt) - Date.parse(startedAt),
-    order, individualTests, lostChanges: lost.length, lost, trifoldWarned, mergeConflicts: conflicts, mergedTestPassed,
-  };
+  const meta = { benchmark: 'conflict', trial, arm, repeat, taskType, control: trial > 4, order: taskType === 'serial' ? 'AB' : order,
+    commit, harness: stub ? 'codex-stub' : 'codex', harnessVersion, model: plan.model, effort: plan.effort,
+    promptPath: dir + '/prompts.json', eventsPath: dir + '/events.json', startedAt, endedAt,
+    durationMs: Date.parse(endedAt) - Date.parse(startedAt) };
+  const points = ids.map(id => app.store.getPoint(id));
+  const runs = ids.map(id => app.store.listRunsForPoint(id)[0]);
+  save(join(out, meta.promptPath), runs.map(run => run.compiledPrompt));
+  save(join(out, meta.eventsPath), runs.map(run => existsSync(run.eventsPath)
+    ? read(run.eventsPath).split('\n').filter(Boolean).map(JSON.parse) : []));
+  const pairCalls = runs.map((run, i) => {
+    const { id, status, staleReason, pendingQuestion } = points[i];
+    const base = dir + '/' + id;
+    const call = { ...meta, role: roles[i], pointId: id, runId: run.id, strategy: run.sessionStrategy,
+      status, staleReason, pendingQuestion, runStatus: run.status, error: run.error,
+      promptPath: base + '.txt', eventsPath: base + '.jsonl', clockPath: base + '.json', stderrPath: base + '.stderr',
+      startedAt: run.startedAt, endedAt: run.endedAt, durationMs: run.usage?.durationMs ?? null, ...totals([run.usage ?? {}]) };
+    append('calls.jsonl', call);
+    calls.push(call);
+    return call;
+  });
+  if (stub) {
+    copyFileSync(join(sync, 'trace.jsonl'), join(dest, 'trace.jsonl'));
+    const steps = read(join(dest, 'trace.jsonl')).trim().split('\n').map(JSON.parse);
+    assert.deepEqual(steps.map(s => s.key + '.' + s.action), taskType === 'serial'
+      ? ['A.read', 'A.write', 'B.read', 'B.write'] : ['A.read', 'B.read', order[0] + '.write', order[1] + '.write']);
+    if (taskType !== 'serial') for (const s of steps.slice(0, 2)) assert.equal(s.content, files[s.target]);
+  }
+  const final = snapshots.at(-1).roots;
+  const merge = arm === 'shared' ? null : integrate(sync, files, final);
+  for (const file of Object.keys(files)) {
+    const text = (merge?.files ?? final[0])[file];
+    if (text != null) writeFileSync(join(dest, file), text);
+  }
+  const pair = { meta, dir, calls: pairCalls, snapshots, merge };
+  append('pairs.jsonl', pair);
+  const row = score(out, pair);
   appendRecord(join(out, 'results.jsonl'), row);
+  rows.push(row);
+  const spent = totals(calls);
+  if (!stub && (spent.inputTokens === null || spent.outputTokens === null)) halt = 'Missing token usage';
+  else if (!stub && spent.inputTokens + spent.outputTokens >= limit) halt = 'Token limit reached';
+  else if (pairCalls.some(c => c.runStatus !== 'done')) halt = 'Worker failed or timed out';
 }
 
-let app;
 try {
-  for (const key of Object.keys(process.env)) if (key.startsWith('TRIFOLD_')) delete process.env[key];
-  const stub = join(temp, 'stub.mjs');
-  copyFileSync(join(import.meta.dirname, 'stub.mjs'), stub);
-  chmodSync(stub, 0o700);
-  Object.assign(process.env, { HOME: temp, CODEX_HOME: join(temp, 'codex'), BENCH_ORDER: order,
-    TRIFOLD_DATA_DIR: join(temp, 'data'), TRIFOLD_CODEX_BIN: stub, TRIFOLD_AGY_BIN: stub,
-    TRIFOLD_CLAUDE_BIN: stub, TRIFOLD_DSH_BIN: stub });
-  const version = execFileSync(stub, ['--version'], { encoding: 'utf8' }).trim();
+  const binary = stub ? process.execPath : realpathSync(execFileSync('which', ['codex'], { encoding: 'utf8' }).trim());
+  const install = dirname(dirname(binary));
+  if (!stub && [root, realpathSync(out), temp, config].some(p => p === install || p.startsWith(install + sep) || install === sep))
+    throw Error('Codex install read grant would expose benchmark files or login data');
+  Object.assign(process.env, { HOME: temp, CODEX_HOME: config ?? join(temp, 'codex'),
+    TRIFOLD_DATA_DIR: join(temp, 'data'), TRIFOLD_CODEX_BIN: agent, TRIFOLD_AGY_BIN: agent,
+    TRIFOLD_CLAUDE_BIN: agent, TRIFOLD_DSH_BIN: agent });
+  if (stub) process.env.BENCH_ORDER = order;
+  else process.env.BENCH_BIN = binary;
+  harnessVersion = execFileSync(binary, [...(stub ? [join(import.meta.dirname, 'stub.mjs')] : []), '--version'],
+    { encoding: 'utf8', timeout: 10000, cwd: temp, env: { ...gitEnv, CODEX_HOME: process.env.CODEX_HOME } }).trim() || null;
   const { startServer } = await import('../../subjects/main/server/src/index.ts');
   app = startServer({ port: 0, host: '127.0.0.1', dataDir: process.env.TRIFOLD_DATA_DIR, seed: false });
   app.server.listen(app.port, app.host);
   await once(app.server, 'listening');
-  for (const [index, task] of cases.entries()) {
-    for (const arm of ['shared', 'worktree']) await runCase(app, index + 1, task, arm, version);
+  assert.notEqual(app.server.address().port, 4319);
+  batch: for (let repeat = 1; repeat <= repeats; repeat++) {
+    for (const [index, task] of cases.entries()) {
+      for (const arm of index < 4 ? ['shared', 'worktree'] : ['shared']) {
+        if (calls.length + 2 > maxCalls) { halt = 'Call limit reached'; break batch; }
+        await runCase(index + 1, task, arm, repeat);
+        if (halt) break batch;
+      }
+    }
   }
-  console.log(out);
+} catch (e) {
+  halt = e.message;
+  throw e;
 } finally {
+  save(join(out, 'summary.json'), { halt, ...summary(rows, calls) });
   if (app) {
     await app.runner.shutdown();
     await new Promise(done => app.server.close(done));

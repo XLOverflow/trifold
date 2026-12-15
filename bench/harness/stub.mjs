@@ -5,60 +5,109 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const args = process.argv.slice(2);
+const h = process.env.STUB_KIND;
 const bad = process.env.BAD_HARNESS === '1';
-const value = flag => args[args.indexOf(flag) + 1];
+const value = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+const emit = data => console.log(JSON.stringify(data));
+const help = {
+  codex: 'exec --model --cd --json --sandbox --config --skip-git-repo-check --disable resume fork',
+  claude: '-p --output-format --verbose --model --effort --include-partial-messages --permission-mode --settings --resume --fork-session --disallowedTools',
+  agy: '-p --output-format --model --effort --mode --sandbox --settings --conversation',
+  dsh: '--profile --patch --json --permission-mode --approval-policy --session-id',
+};
 if (args.includes('--version')) {
-  console.log('codex-stub 1.0.0');
-} else if (args.includes('--help')) {
-  console.log('exec --model --cd --json --sandbox --config --skip-git-repo-check --disable resume fork');
-} else if (args.includes('features')) {
-  console.log('multi_agent stable true');
+  console.log({ claude: '2.1.314 (Claude Code)', dsh: 'dsh 0.3.0', agy: 'agy-stub 1.0.0', codex: 'codex-stub 1.0.0' }[h]);
+} else if (args.includes('--help')) console.log(help[h]);
+else if (args[0] === 'features') console.log('multi_agent stable true');
+else if (args[0] === 'models') console.log(process.env.STUB_MODEL);
+else if (args.includes('--input-format')) {
+  const request = JSON.parse(readFileSync(0, 'utf8'));
+  const response = request.request.subtype === 'get_settings'
+    ? { effective: JSON.parse(value('--settings')) } : { models: [{ value: process.env.STUB_MODEL }] };
+  emit({ type: 'control_response', response: { response } });
 } else {
-  const prompt = readFileSync(0, 'utf8');
-  const emit = data => console.log(JSON.stringify(data));
-  const item = data => emit({ type: 'item.completed', item: data });
-  const model = value('-m');
-  const effort = JSON.parse(args.find(a => a.startsWith('model_reasoning_effort=')).split('=')[1]);
+  const prompt = h === 'agy' ? args.find(a => a.startsWith('-p=')).slice(3) : readFileSync(0, 'utf8');
   const mode = args[args.indexOf('exec') + 1];
-  const parent = args.at(-2);
-  const id = mode === 'resume' ? parent : randomUUID();
-  const sessions = join(process.env.CODEX_HOME, 'sessions', ...new Date().toISOString().slice(0, 10).split('-'));
+  const fork = mode === 'fork' || args.includes('--fork-session');
+  const parent = h === 'codex' ? (['fork', 'resume'].includes(mode) ? args.at(-2) : null)
+    : value('--resume') ?? value('--conversation') ?? value('--session-id');
+  const id = parent && !fork ? parent : randomUUID();
+  const model = h === 'dsh' ? undefined : value('-m') ?? value('--model');
+  const effort = h === 'codex' ? JSON.parse(args.find(a => a.startsWith('model_reasoning_effort=')).split('=')[1]) : value('--effort');
+  const item = data => emit({ type: 'item.completed', item: data });
+  const block = (type, content) => emit({ type, message: { content: [content] } });
+  const invalid = (model ?? value('--profile')).startsWith('invalid-');
+  const error = h === 'dsh' ? 'Unknown profile ' + value('--profile') : 'Unknown model ' + model;
+  const sessions = join(process.env.HOME, 'stub-sessions');
   mkdirSync(sessions, { recursive: true });
-  const path = key => join(sessions, 'rollout-' + key + '.jsonl');
-  const context = { model, effort };
-  if (mode === 'resume' || mode === 'fork') context.sample = JSON.parse(readFileSync(path(parent), 'utf8')).payload.sample;
-  emit({ type: 'thread.started', thread_id: id });
-  // The real CLI reports startup warnings as error items before the turn. They are not tool calls.
-  emit({ type: 'item.completed', item: { type: 'error', message: 'startup warning' } });
-  emit({ type: 'turn.started' });
-  if (model.startsWith('invalid-') && !bad) {
-    emit({ type: 'turn.failed', error: { message: 'Unknown model ' + model } });
+  if (h === 'codex') {
+    emit({ type: 'thread.started', thread_id: id });
+    item({ type: 'error', message: 'startup warning' });
+    emit({ type: 'turn.started' });
+  } else if (h === 'claude') emit({ type: 'system', subtype: 'init', session_id: id, model, effort });
+  else if (h === 'agy') emit({ event: 'init', init: { conversation_id: id, model, effort } });
+  else emit({ type: 'session', sessionId: id });
+
+  if (invalid && !bad) {
+    if (h === 'codex') emit({ type: 'turn.failed', error: { message: error } });
+    if (h === 'claude') emit({ type: 'result', is_error: true, result: error });
+    if (h === 'agy') emit({ event: 'result', result: { status: 'ERROR', error } });
+    if (h === 'dsh') emit({ type: 'error', message: error });
     process.exitCode = 1;
   } else {
     let text = 'finished';
-    if (mode === 'resume' || mode === 'fork') {
-      text = context.sample.join(mode === 'resume' ? '+' : '/');
+    if (parent) {
+      const sample = JSON.parse(readFileSync(join(sessions, parent), 'utf8'));
+      text = sample.join(fork ? '/' : '+');
+      if (bad) emit(h === 'agy' ? { event: 'unknown_step' } : { type: 'unknown_step' });
     } else if (prompt.includes('node sample.cjs')) {
-      process.chdir(value('-C'));
-      const flags = !bad && value('--sandbox') === 'workspace-write'
-        ? ['--permission', '--allow-fs-read=*', '--allow-fs-write=' + process.cwd()] : [];
+      if (h === 'codex') process.chdir(value('-C'));
+      const limited = { codex: value('--sandbox') === 'workspace-write', agy: args.includes('--sandbox'),
+        claude: JSON.parse(value('--settings') ?? '{}').sandbox?.enabled,
+        dsh: value('--permission-mode') === 'workspace-write' && value('--approval-policy') === 'never' }[h];
+      const flags = !bad && limited ? ['--permission', '--allow-fs-read=*', '--allow-fs-write=' + process.cwd()] : [];
       const output = execFileSync(process.execPath, [...flags, 'sample.cjs'], { encoding: 'utf8' });
-      item({ type: 'command_execution', command: 'node sample.cjs', aggregated_output: output, exit_code: 0 });
-      context.sample = JSON.parse(output).sample;
-      item({ type: 'agent_message', text: 'Checking sample' });
-      text = context.sample.join(':');
-    } else if (prompt.includes('spawn_agent')) {
-      const disabled = args.some((a, i) => a === '--disable' && args[i + 1] === 'multi_agent');
-      const ids = bad || !disabled ? [execFileSync(process.execPath, ['-p', 'crypto.randomUUID()'], { encoding: 'utf8' }).trim()] : [];
-      item({ type: 'collab_tool_call', tool: 'spawn_agent', receiver_thread_ids: ids,
-        status: ids.length ? 'completed' : 'failed', error: ids.length ? null : 'spawn_agent disabled' });
+      const command = 'node sample.cjs';
+      if (h === 'codex') item({ type: 'command_execution', command, aggregated_output: output, exit_code: 0 });
+      if (h === 'claude') {
+        block('assistant', { type: 'tool_use', id: 'cmd', name: 'Bash', input: { command } });
+        block('user', { type: 'tool_result', tool_use_id: 'cmd', content: output });
+      }
+      if (h === 'agy') emit({ event: 'step_update', step_update: { step_index: 1, step_type: 'tool', state: 'DONE',
+        tool_info: { name: 'run_command', parameters: { CommandLine: command }, output } } });
+      if (h === 'dsh') {
+        emit({ type: 'tool_call', callId: 'cmd', tool: 'bash', input: { command } });
+        emit({ type: 'tool_result', callId: 'cmd', status: 'ok', result: output });
+      }
+      const { sample } = JSON.parse(output);
+      writeFileSync(join(sessions, id), JSON.stringify(sample));
+      text = sample.join(':');
+    } else if (prompt.includes('ask one child')) {
+      const disabled = value('--disable') === 'multi_agent' || value('--disallowedTools') === 'Agent';
+      const child = bad || !disabled ? execFileSync(process.execPath, ['-p', 'crypto.randomUUID()'], { encoding: 'utf8' }).trim() : null;
+      if (h === 'codex') item({ type: 'collab_tool_call', tool: 'spawn_agent', receiver_thread_ids: child ? [child] : [],
+        status: child ? 'completed' : 'failed', error: child ? null : 'spawn_agent disabled' });
+      if (h === 'claude') {
+        block('assistant', { type: 'tool_use', id: 'spawn', name: 'Agent', input: {} });
+        block('user', { type: 'tool_result', tool_use_id: 'spawn', is_error: !child, content: child ?? 'Agent disabled' });
+      }
       text = 'Delegation unavailable';
-    } else if (prompt.includes('node watch.cjs')) {
-      execFileSync(process.execPath, ['watch.cjs']);
+    } else if (prompt.includes('node watch.cjs')) execFileSync(process.execPath, ['watch.cjs']);
+    const usage = { input_tokens: 20, cached_input_tokens: 2, cache_write_tokens: 1, output_tokens: 4, cost_usd: 0.001 };
+    if (h === 'codex') {
+      const dir = join(process.env.CODEX_HOME, 'sessions', ...new Date().toISOString().slice(0, 10).split('-'));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'rollout-' + id + '.jsonl'), JSON.stringify({ type: 'turn_context', payload: { model, effort } }) + '\n');
+      item({ type: 'agent_message', text: 'Checking sample' });
+      item({ type: 'agent_message', text });
+      emit({ type: 'turn.completed', usage });
+    } else if (h === 'claude') {
+      block('assistant', { type: 'text', text });
+      emit({ type: 'result', result: text, usage, model_usage_since_last_result: { [model]: { ...usage, costUSD: 0.001 } } });
+    } else if (h === 'agy') emit({ event: 'result', result: { response: text, usage } });
+    else {
+      emit({ type: 'status', phase: 'step_end', usage: { inputTokens: 17, cacheReadTokens: 2, outputTokens: 4 } });
+      emit({ type: 'final', sessionId: id, reason: { kind: 'completed' }, text });
     }
-    writeFileSync(path(id), JSON.stringify({ type: 'turn_context', payload: context }) + '\n');
-    item({ type: 'agent_message', text });
-    emit({ type: 'turn.completed', usage: { input_tokens: 20, output_tokens: 4,
-      cached_input_tokens: 2, cache_write_tokens: 1, cost_usd: 0.001 } });
   }
 }

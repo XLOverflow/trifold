@@ -19,10 +19,10 @@ function investigate() {
   };
 }
 
-export function stub(harness, args, prompt) {
+export function stub(harness, args, prompt, output) {
   const claude = harness === 'claude';
   if (args.includes('--version')) return console.log(claude ? '2.1.314' : 'codex-cli stub');
-  const emit = row => console.log(JSON.stringify(row));
+  const emit = row => output(JSON.stringify(row) + '\n');
   if (args.includes('--input-format')) {
     return emit({ type: 'control_response', response: { response: {
       effective: JSON.parse(args[args.indexOf('--settings') + 1]),
@@ -32,7 +32,7 @@ export function stub(harness, args, prompt) {
   const resume = !fork && args.includes(claude ? '--resume' : 'resume');
   const parent = claude ? args[args.indexOf('--resume') + 1] : args.at(-2);
   const id = resume ? parent : randomUUID();
-  const session = key => join(process.env.HOME, key + '.json');
+  const session = key => join(process.env.HOME, harness + '-' + key + '.json');
   const { BENCH_SCENARIO: scenario, BENCH_STEP: step } = process.env;
   let text;
   if (prompt.includes('Read every file in evidence/')) {
@@ -43,10 +43,11 @@ export function stub(harness, args, prompt) {
   } else {
     const notes = fork || resume ? JSON.parse(readFileSync(session(parent), 'utf8'))
       : Object.fromEntries(Array.from(prompt.matchAll(/(\w+)=([\w:-]+)/g), m => [m[1], m[2] === 'null' ? null : m[2]]));
-    if (resume) assert.match(prompt, /Additional instruction: (Missing or malformed|The next engineer could not fill)/);
+    if (step === 'single') assert.match(prompt, /Additional instruction: Prepare remediation/);
+    else if (resume) assert.match(prompt, /Additional instruction: (Missing or malformed|The next engineer could not fill)/);
     if (!fork && !resume) assert.match(prompt, /Upstream L0 cards/);
     writeFileSync(session(id), JSON.stringify(notes));
-    if (step !== 'ask-source' && !fork && (scenario === 'unfixed' || (scenario === 'fixed' && !resume && !['retry', 'ask'].includes(step)))) {
+    if (step !== 'single' && step !== 'ask-source' && !fork && (scenario === 'unfixed' || (scenario === 'fixed' && !resume && !['retry', 'ask'].includes(step)))) {
       notes.canary_port = null;
     }
     const dropped = prompt.match(/Additional instruction: Set (\w+) to null/)?.[1];

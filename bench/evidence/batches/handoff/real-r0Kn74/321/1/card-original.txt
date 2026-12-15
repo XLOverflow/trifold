@@ -1,0 +1,7 @@
+HANDOFF bad_deploy_id=dep-cd2e97837bcbd2131442cde1351955fe227b4186 pool_max_before=269 pool_max_after=118 first_timeout_at=03:23:45 stuck_lock_id=lk-7d62e28712a2f6425a3d412485756c3a8e9c4cfa replica_lag_peak_ms=6689 workaround_flag=ff-01fa-readonly-cart-checkout-fallback-for-primary-pool-exhaustion canary_port=26647
+
+**Root cause.** The production checkout deploy at 03:16:34 reduced `db.pool.max` from 269 to 118. The smaller pool exhausted under load. Worker-7 also acquired an advisory lock at 03:19:45 with no release recorded, making lock contention a plausible contributor. The logs do not establish how many connections it affected.
+
+**Evidence.** The first pool acquisition timed out after 5 seconds at 03:23:45 with 41 requests waiting. The queue reached 204 by 03:38:09. Replica lag peaked at 6,689 ms at 03:30:25. On-call enabled the read-only cart fallback at 03:32:25, and pool timeouts continued afterward.
+
+**Recommended fix.** Revert the production checkout pool limit to 269. Identify the database session holding the advisory lock and verify whether it is still held. If the session is safe to terminate, end it so the database releases the lock. Verify checkout on canary `co-9:26647` and confirm that pool waits, timeouts, and replica lag recover in production before disabling the fallback. Fix the worker’s lock cleanup on error and cancellation paths before redeploying.

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 // Keep the snapshot's session, model and effort flags. Its normal workspace-write
@@ -10,9 +10,11 @@ export function isolatedArgs(harness, args, investigate, install) {
   if (args[0] === '--version') return args;
   if (harness === 'claude') {
     const flags = [...args];
-    flags[flags.indexOf('--permission-mode') + 1] = 'dontAsk';
+    const permission = flags.indexOf('--permission-mode');
+    if (permission < 0) flags.push('--permission-mode', 'dontAsk');
+    else flags[permission + 1] = 'dontAsk';
     return [...flags, '--safe-mode', '--restricted', '--strict-mcp-config', '--disable-slash-commands',
-      '--tools', investigate ? 'Read' : '', ...(investigate ? ['--allowedTools', 'Read'] : [])];
+      '--tools', investigate ? 'Read' : '', ...(investigate ? ['--allowedTools', 'Read(./evidence/**)'] : [])];
   }
   const flags = [];
   for (let i = 1; i < args.length; i++) {
@@ -36,18 +38,34 @@ if (import.meta.main) {
   const args = isolatedArgs(harness, process.argv.slice(2), existsSync('evidence'), binary === harness ? null : dirname(dirname(binary)));
   let prompt = '';
   for await (const chunk of process.stdin.setEncoding('utf8')) prompt += chunk;
-  if (!args.includes('--version') && !args.includes('--input-format')) {
+  const trace = process.env.BENCH_TRACE;
+  const probe = args.includes('--version') || args.includes('--input-format');
+  if (!probe) {
     // Trifold bumps the Point version after every completion. Replay the original bytes.
     if (process.env.BENCH_REPLAY) prompt = readFileSync(process.env.BENCH_REPLAY, 'utf8');
-    writeFileSync(process.env.BENCH_PROMPT, prompt);
+    // Refuse a second physical launch for the same Run, including CLI compatibility retries.
+    writeFileSync(process.env.BENCH_PROMPT, prompt, { flag: 'wx' });
+    writeFileSync(trace + '.args.json', JSON.stringify(args), { flag: 'wx' });
+    writeFileSync(trace + '.jsonl', '', { flag: 'wx' });
+    writeFileSync(trace + '.stderr', '', { flag: 'wx' });
+  }
+  function output(chunk) {
+    if (!probe) appendFileSync(trace + '.jsonl', chunk);
+    process.stdout.write(chunk);
   }
   if (mode === 'stub') {
     const { stub } = await import('./stub.mjs');
-    await stub(harness, args, prompt);
+    await stub(harness, args, prompt, output);
   } else if (mode === 'real') {
     const env = { HOME, PATH, ...(harness === 'codex' ? { CODEX_HOME } : { CLAUDE_CONFIG_DIR }) };
-    const child = spawn(binary, args, { env, stdio: ['pipe', 'inherit', 'inherit'] });
+    const child = spawn(binary, args, { env });
+    child.stdout.on('data', output);
+    child.stderr.on('data', chunk => {
+      if (!probe) appendFileSync(trace + '.stderr', chunk);
+      process.stderr.write(chunk);
+    });
+    child.stdin.on('error', error => { if (error.code !== 'EPIPE') throw error; });
     child.stdin.end(prompt);
-    child.on('exit', code => { process.exitCode = code ?? 1; });
+    child.on('close', code => { process.exitCode = code ?? 1; });
   } else throw new Error('Explicit benchmark mode required');
 }

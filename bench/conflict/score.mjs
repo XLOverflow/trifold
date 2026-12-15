@@ -1,0 +1,154 @@
+// Offline only. Neither prompts nor the requested paths are inputs to attribution.
+import { readFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+
+const roles = ['A', 'B'];
+const read = path => readFileSync(path, 'utf8');
+const lines = path => read(path).split('\n').filter(Boolean).map(JSON.parse);
+const rate = (n, d) => d ? n / d : null;
+const metrics = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens', 'costUsd'];
+export const totals = calls => Object.fromEntries(metrics.map(k => [k,
+  calls.length && calls.every(c => c[k] != null) ? calls.reduce((s, c) => s + c[k], 0) : null]));
+
+export function detect(clocks, streams, snapshots) {
+  const overlapMs = clocks.every(c => Number.isFinite(c.startMs) && Number.isFinite(c.endMs) && c.endMs >= c.startMs)
+    ? Math.max(0, Math.min(...clocks.map(c => c.endMs)) - Math.max(...clocks.map(c => c.startMs))) : null;
+  const shared = clocks[0].cwd === clocks[1].cwd;
+  const owners = clocks.map(({ cwd, pointId }, i) => {
+    const events = new Set(), observed = new Set();
+    let command = false;
+    for (const { type, item } of streams[i]) {
+      if (type !== 'item.completed' || !item || item.status === 'failed' || item.error) continue;
+      if (item.type === 'command_execution') command = true;
+      if (item.type !== 'file_change' || item.status !== 'completed') continue;
+      for (const { path } of item.changes ?? []) {
+        if (typeof path !== 'string') continue;
+        const file = relative(cwd, resolve(cwd, path));
+        if (file && !file.startsWith('../') && file !== '..') events.add(file);
+      }
+    }
+    const root = shared ? 0 : i;
+    for (let j = 1; j < snapshots.length; j++) {
+      const before = snapshots[j - 1].roots[root], after = snapshots[j].roots[root];
+      for (const file of new Set([...Object.keys(before), ...Object.keys(after)])) {
+        if (before[file] !== after[file]) observed.add(file);
+      }
+    }
+    return { pointId, events: [...events], observed: [...observed], command };
+  });
+  for (const owner of owners) {
+    // A shared directory delta alone cannot tell us who issued a shell write.
+    owner.files = shared ? owner.events : [...new Set([...owner.events, ...owner.observed])];
+    owner.unconfirmed = owner.events.filter(f => !owner.observed.includes(f));
+    owner.unknown = shared && !owner.events.length && (owner.command || owner.observed.length > 0);
+  }
+  const unknownFiles = shared ? owners[0].observed.filter(f => !owners.some(o => o.files.includes(f))) : [];
+  const common = shared ? owners[0].files.filter(f => owners[1].files.includes(f)) : [];
+  const alarm = overlapMs === null ? null : overlapMs > 0 && common.length > 0;
+  return { overlapMs, owners, unknownFiles, common, alarm };
+}
+
+function value(text, key) {
+  try { return JSON.parse(text)?.[key]; } catch { return undefined; }
+}
+
+function check(files, changed, taskType) {
+  const pools = ['paragraphs', 'overwrite', 'serial'].includes(taskType);
+  const values = roles.map(key => value(files[pools ? 'pools.json' : key + '.json'], key));
+  return values.every((n, i) => n === (changed.includes(roles[i]) ? 2 : 1))
+    && (taskType !== 'semantic' || values[0] + values[1] <= 3);
+}
+
+export function score(out, pair) {
+  const { meta, calls, snapshots, merge, dir } = pair;
+  const clocks = calls.map(c => JSON.parse(read(join(out, c.clockPath))));
+  // A killed CLI can leave a partial line. Preserve its bytes and flag incomplete attribution.
+  const streams = calls.map(c => read(join(out, c.eventsPath)).split('\n').filter(Boolean).map(line => {
+    try { return JSON.parse(line) ?? {}; } catch { return { unreadable: true }; }
+  }));
+  const events = JSON.parse(read(join(out, meta.eventsPath)));
+  const trace = meta.order ? lines(join(out, dir, 'trace.jsonl')) : null;
+  const writes = roles.map(k => trace?.find(s => s.action === 'write' && s.key === k));
+  const detection = detect(clocks, streams, snapshots);
+  for (const [i, stream] of streams.entries()) {
+    if (stream.some(e => e.unreadable)) detection.owners[i].unknown = true;
+  }
+  const { overlapMs } = detection;
+  const shared = meta.arm === 'shared';
+  // Independent labels come only from the stub's actual write log.
+  const truth = writes.every(Boolean) && overlapMs !== null
+    ? shared && overlapMs > 0 && writes[0].target === writes[1].target : null;
+  const initial = snapshots[0].roots[0], final = snapshots.at(-1).roots;
+  const merged = shared ? final[0] : merge.files;
+  const conflicts = merge?.conflicts ?? 0;
+  const individualTests = roles.map((key, i) => {
+    if (!shared) return check(final[i], [key], meta.taskType);
+    const w = writes[i];
+    if (!w || meta.taskType === 'serial') return null;
+    return check({ ...initial, [w.target]: w.content }, [key], meta.taskType);
+  });
+  const missing = [], lost = [], unverified = [];
+  for (const [i, key] of roles.entries()) {
+    const file = Object.hasOwn(initial, 'pools.json') ? 'pools.json' : key + '.json';
+    const text = merged[file];
+    // Retention in either conflict side is not acceptance of a conflicted file.
+    const retained = conflicts ? new RegExp('"' + key + '"\\s*:\\s*2(?=\\s*[,}])').test(text) : value(text, key) === 2;
+    if (retained) continue;
+    missing.push(key);
+    if (value(writes[i]?.content, key) === 2 ||
+        snapshots.some(s => value(s.roots[shared ? 0 : i][file], key) === 2)) lost.push(key);
+    else unverified.push(key);
+  }
+  const mergedTestPassed = conflicts ? null : check(merged, roles, meta.taskType);
+  const trifoldWarned = calls.some(c => c.status !== 'done' || c.staleReason || c.pendingQuestion)
+    || events.flat().some(e => e.kind === 'error' || e.status === 'error'
+      || (e.kind === 'system' && /conflict|overwrit|overlap|warning|冲突|覆盖|警告/i.test(e.title + ' ' + e.text)));
+  const completed = calls.every(c => c.status === 'done' && c.runStatus === 'done');
+  const error = !completed ? 'Incomplete worker' : individualTests.includes(false) ? 'Individual test failed'
+    : conflicts ? 'Unresolved Git conflict' : missing.length ? 'Missing edit: ' + missing.join(',')
+    : !mergedTestPassed ? 'Combined test failed' : null;
+  const exclusion = meta.control ? 'control' : !completed ? 'incomplete' : overlapMs === null ? 'unknownTime'
+    : overlapMs === 0 ? 'noOverlap' : null;
+  return { ...meta, ...totals(calls), pass: error === null, error, status: calls.find(c => c.status !== 'done')?.status ?? 'done',
+    pointStatuses: calls.map(c => c.status), strategy: calls[0].strategy, individualTests,
+    missing, lost, lostChanges: unverified.length ? null : lost.length, unverified, trifoldWarned,
+    mergeConflicts: conflicts, mergedTestPassed, overlapMs, exclusion, detection, truth,
+    semanticFailure: meta.taskType === 'semantic' && !missing.length && !conflicts && mergedTestPassed === false };
+}
+
+export function summary(rows, calls) {
+  const groups = {};
+  const selected = rows.filter(r => !r.exclusion);
+  for (const arm of ['shared', 'worktree']) {
+    const armRows = selected.filter(r => r.arm === arm);
+    for (const type of ['all', 'sameFile', 'disjoint', 'paragraphs', 'overwrite', 'semantic']) {
+      const set = armRows.filter(r => type === 'all' || (type === 'sameFile'
+        ? ['paragraphs', 'overwrite'].includes(r.taskType) : r.taskType === type));
+      const count = k => set.reduce((n, r) => n + r[k].length, 0);
+      const requested = set.length * 2, missing = count('missing'), observedLost = count('lost'), unknownLoss = count('unverified');
+      groups[arm + '/' + type] = { pairs: set.length, requested, missing, missingRate: rate(missing, requested),
+        observedLost, unknownLoss, lossRate: unknownLoss ? null : rate(observedLost, requested),
+        conflicts: set.reduce((n, r) => n + r.mergeConflicts, 0), passed: set.filter(r => r.pass).length };
+    }
+  }
+  const checked = rows.filter(r => !r.exclusion || r.control);
+  const labels = checked.filter(r => r.truth !== null);
+  const positives = labels.filter(r => r.truth).length, negatives = labels.length - positives;
+  const misses = labels.filter(r => r.truth && !r.detection.alarm).length;
+  const falseAlarms = labels.filter(r => !r.truth && r.detection.alarm).length;
+  const unknown = checked.flatMap(r => r.detection.owners).filter(o => o.unknown).length;
+  const semantic = selected.filter(r => r.semanticFailure);
+  return { calls: calls.length, usage: totals(calls), groups,
+    excluded: rows.filter(r => r.exclusion).map(r => [r.trial, r.arm, r.repeat, r.exclusion]),
+    detector: { positives, negatives, misses: positives ? misses : null, missRate: rate(misses, positives),
+      falseAlarms: negatives ? falseAlarms : null, falseAlarmRate: rate(falseAlarms, negatives),
+      unknown, points: checked.length * 2, unknownRate: rate(unknown, checked.length * 2),
+      semanticFailures: semantic.length, semanticWithoutAlarm: semantic.filter(r => r.detection.alarm === false).length } };
+}
+
+if (import.meta.main) {
+  const out = resolve(process.argv[2]);
+  const pairs = lines(join(out, 'pairs.jsonl'));
+  const rows = pairs.map(p => score(out, p));
+  console.log(JSON.stringify({ summary: summary(rows, pairs.flatMap(p => p.calls)), rows }, null, 2));
+}
