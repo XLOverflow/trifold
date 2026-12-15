@@ -191,12 +191,12 @@ export function Sidebar({
   const handleSubmitGoal = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = goalTitle.trim();
-    if (!trimmed || creatingGoal) return;
+    if (!trimmed || !goalCwd.trim() || creatingGoal) return;
     setCreatingGoal(true);
     try {
       await onCreateGoal({
         title: trimmed,
-        cwd: goalCwd.trim() || undefined,
+        cwd: goalCwd.trim(),
         description: goalDesc.trim() || undefined,
       });
       setGoalTitle('');
@@ -236,7 +236,7 @@ export function Sidebar({
 
   const handleSaveEditGoal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingGoalId || !editGoalTitle.trim() || savingGoal) return;
+    if (!editingGoalId || !editGoalTitle.trim() || !editGoalCwd.trim() || savingGoal) return;
     setSavingGoal(true);
     try {
       await onUpdateGoal(editingGoalId, {
@@ -455,7 +455,9 @@ export function Sidebar({
                   <input
                     className="tf-input tf-mono"
                     style={{ fontSize: 'var(--text-caption)', flex: 1, minWidth: 0 }}
-                    placeholder="工作目录 cwd（可选）"
+                    placeholder="工作目录（必填）"
+                    title="Agent 会在这个目录里读写文件"
+                    required
                     value={goalCwd}
                     onChange={(e) => setGoalCwd(e.target.value)}
                   />
@@ -495,7 +497,7 @@ export function Sidebar({
                   <button
                     type="submit"
                     className="tf-btn tf-btn-sm tf-btn-primary"
-                    disabled={!goalTitle.trim() || creatingGoal}
+                    disabled={!goalTitle.trim() || !goalCwd.trim() || creatingGoal}
                   >
                     {creatingGoal ? '创建中…' : '创建'}
                   </button>
@@ -557,7 +559,8 @@ export function Sidebar({
                             style={{ fontSize: 'var(--text-caption)', flex: 1, minWidth: 0 }}
                             value={editGoalCwd}
                             onChange={(e) => setEditGoalCwd(e.target.value)}
-                            placeholder="工作目录 cwd"
+                            placeholder="工作目录（必填）"
+                            required
                           />
                           <button
                             type="button"

@@ -94,6 +94,10 @@ function seed({ store, eventBus }) {
   for (const title of ['Stress test', 'Rebalance', 'Reconcile', 'Validate', 'Publish', 'Monitor']) {
     parent = point(title, delivery, parent);
   }
+  // An untouched gate with unfinished inputs must not count as pausing auto-advance.
+  store.updatePoint(parent.id, {
+    status: 'needs_human', pendingQuestion: { question: 'Keep monitoring?', options: [], askedAt: now },
+  });
 
   const run = (p, nativeSessionId, mode = 'fresh') => store.createRun({
     goalId: main.id, pointId: p.id, harness: p.harness, mode, model: 'default',
@@ -682,8 +686,8 @@ async function inspectPage(fixture, width, height) {
     await closeDrawer();
   });
 
+  const view = name => click('.tf-topbar [role="tab"]', name);
   await scenario('views', async () => {
-    const view = name => click('.tf-topbar [role="tab"]', name);
     await view('列表');
     await audit('list', () => all('.tf-workspace-body tbody tr').length === fixture.count);
     await view('待拍板');
@@ -692,6 +696,98 @@ async function inspectPage(fixture, width, height) {
     resume(failed);
     await view('图谱');
     await wait(() => cards() === fixture.count, 'graph');
+  });
+
+  await scenario('auto-advance pause', async () => {
+    const button = '.tf-commandbar-wrap button';
+    const notice = '.tf-commandbar-wrap [role="status"]';
+    check(!$(notice), 'pause notice shown while auto-advance is off');
+    await click(button, '自动推进');
+    await audit('auto-advance paused', () => !!find(notice, '1 个点待拍板，1 个点执行失败'));
+    await click(button, '自动推进');
+    await wait(() => !$(notice), 'pause notice cleared');
+  });
+
+  await scenario('unfinished upstream', async () => {
+    const { confirm, fetch } = window;
+    let asked = '', runs = 0;
+    window.confirm = message => { asked = message; return false; };
+    window.fetch = (url, init) => { runs += /\/run$/.test(url); return fetch(url, init); };
+    try {
+      await drawer({ title: 'Stress test' });
+      await click('.tf-point-actions button', '运行');
+      check(asked.includes(fixture.gate.title) && runs === 0, `expected a declined warning, asked=${asked}, runs=${runs}`);
+      await closeDrawer();
+    } finally { Object.assign(window, { confirm, fetch }); }
+  });
+
+  await scenario('answer with unfinished upstream', async () => {
+    const { confirm, fetch } = window;
+    const answers = [];
+    let asked = 0, runs = 0;
+    window.confirm = message => { asked += message.includes('Publish'); return false; };
+    window.fetch = (url, init) => {
+      runs += /\/run$/.test(url);
+      if (!/\/answer$/.test(url)) return fetch(url, init);
+      answers.push(JSON.parse(init.body));
+      return Promise.resolve(Response.json({ staledPointIds: [] }));
+    };
+    const submit = async (form, button) => {
+      const input = $(form + ' textarea, ' + form + ' input:not([type="radio"])');
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, 'Yes');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await click(form + ' button', button);
+      return input;
+    };
+    try {
+      await drawer({ title: 'Monitor' });
+      const form = '.tf-drawer form:has(button[type="submit"])';
+      const input = await submit(form, '确认并继续执行');
+      check(asked === 1 && answers.length === 0 && runs === 0,
+        `declined drawer answer: asked=${asked}, answers=${answers.length}, runs=${runs}`);
+      check(input.value === 'Yes', 'declining should keep the typed answer');
+      await submit(form, '确认决定');
+      await wait(() => input.value === '', 'saved answer cleared');
+      check(asked === 1 && answers.length === 1 && answers[0].rerunPoint === false,
+        `saving only should not warn: asked=${asked}, answers=${JSON.stringify(answers)}`);
+      await closeDrawer();
+      await view('待拍板');
+      all('form').find(el => el.textContent.includes('Keep monitoring?')).dataset.test = 'monitor';
+      const inboxInput = await submit('form[data-test="monitor"]', '确认并继续执行');
+      check(asked === 2 && answers.length === 1 && runs === 0 && inboxInput.value === 'Yes',
+        `declined inbox answer: asked=${asked}, answers=${answers.length}, runs=${runs}`);
+      await view('图谱');
+      await wait(() => cards() === fixture.count, 'graph');
+    } finally { Object.assign(window, { confirm, fetch }); }
+  });
+
+  await scenario('plan preview after goal switch', async () => {
+    const { fetch } = window;
+    const reply = Promise.withResolvers();
+    window.fetch = (url, init) => /\/plan$/.test(url) ? reply.promise : fetch(url, init);
+    const goal = async title => {
+      await openSidebar();
+      await click(`${nav} button[title="${title}"]`);
+      await closeSidebar();
+    };
+    const preview = '[aria-label="图谱改动预览"]';
+    const main = $(nav + ' button[aria-current="true"]').title;
+    try {
+      const input = $('.tf-command-form input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Split');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await click('.tf-command-form button', '生成改动预览');
+      await goal(fixture.target.title);
+      reply.resolve(Response.json({
+        summary: 'Split', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [],
+        ops: [{ op: 'create_task', title: 'Planned task' }],
+      }));
+      await audit('preview ready elsewhere', () => !!find('.tf-toast', '切回该目标查看'));
+      check(!$(preview), 'preview leaked into another goal');
+      await goal(main);
+      await audit('preview restored', () => !!find(preview, 'Planned task') && cards() === fixture.count);
+      await click(preview + ' button', '取消');
+    } finally { window.fetch = fetch; }
   });
 
   function checkMarkdown() {

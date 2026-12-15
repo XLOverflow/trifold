@@ -96,7 +96,7 @@ interface PointDrawerProps {
   onAnswerPoint: (
     pointId: string,
     body: { answer: string; rerunPoint?: boolean },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onRunPoint: (
     pointId: string,
     body?: {
@@ -411,11 +411,11 @@ export function PointDrawer({
     if (!text || answeringMode !== null) return;
     setAnsweringMode(rerunPoint ? 'rerun' : 'save');
     try {
-      await onAnswerPoint(point.id, {
+      const submitted = await onAnswerPoint(point.id, {
         answer: text,
         rerunPoint,
       });
-      setAnswerDraft('');
+      if (submitted) setAnswerDraft('');
     } finally {
       setAnsweringMode(null);
     }
