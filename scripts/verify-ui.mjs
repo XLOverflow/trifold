@@ -490,6 +490,24 @@ async function inspectPage(fixture, width, height) {
     await click(action('删除任务 Renamed lane'));
     await click(delConfirm);
     await audit('task deleted', () => !$(action('删除任务 Renamed lane')) && cards() === fixture.count);
+    await click(action('新建目标'));
+    const newGoalForm = '.tf-sidebar section[aria-label="目标列表"] form';
+    await audit('new goal ssh tab', () => !!$(newGoalForm + ' [role="tablist"][aria-label="工作区类型"]'));
+    await click(newGoalForm + ' [role="tab"]', '远端 SSH');
+    await audit('new goal ssh inputs', () => !!$(newGoalForm + ' select[aria-label="SSH 目标"]') &&
+      !!$(newGoalForm + ' input[aria-label="远端目录"]'));
+    setVal($(newGoalForm + ' input[placeholder="目标标题（必填）"]'), 'Remote SSH Box');
+    choose(newGoalForm + ' select[aria-label="SSH 目标"]', 'devbox');
+    setVal($(newGoalForm + ' input[aria-label="远端目录"]'), '/srv/repo');
+    await click(newGoalForm + ' button', '测试连接');
+    await audit('ssh connection tested', () => !!find(newGoalForm, '已连通'));
+    await click(newGoalForm + ' button[type="submit"]', '创建');
+    await audit('remote ssh goal created', () => !$(newGoalForm) &&
+      !!$(nav + ' [aria-label="远端 SSH 目标"]') &&
+      (mobile || !!find('.tf-topbar', 'SSH · devbox:/srv/repo')));
+    await click(action('删除目标'));
+    await click('.tf-sidebar section[aria-label="目标列表"] button.tf-btn-danger', '删除');
+    await audit('remote ssh goal deleted', () => !$(nav + ' [aria-label="远端 SSH 目标"]') && cards() === fixture.count);
     await click('.tf-sidebar button', '导入本地会话');
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');
@@ -927,6 +945,11 @@ async function inspectPage(fixture, width, height) {
 async function verifyViewport({ send, navigate }, home, width, height, report) {
   const dataDir = join(home, 'data-' + width);
   process.env.TRIFOLD_DATA_DIR = dataDir;
+  const fakeSsh = join(home, 'fake-ssh');
+  writeFileSync(fakeSsh, '#!/bin/sh\necho "/srv/repo"\n', { mode: 0o755 });
+  process.env.TRIFOLD_SSH_BIN = fakeSsh;
+  mkdirSync(join(home, '.ssh'), { recursive: true });
+  writeFileSync(join(home, '.ssh', 'config'), 'Host devbox\n  HostName 10.0.0.8\n  User dev\n');
   const app = startServer({ host, port: 0, dataDir, seed: false });
   const { server, store, runner } = app;
   // Health discovery must not execute the operator's installed CLIs or read their settings.
