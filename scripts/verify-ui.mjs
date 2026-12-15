@@ -106,6 +106,18 @@ function seed({ store, eventBus }) {
   });
   assert.deepEqual(store.reconcileOrphanedRuns(), [orphan.id]);
 
+  const review = run(rich, null);
+  const { point: spawned } = store.createPoint({
+    goalId: main.id, taskId: research.id, title: 'Verify revised limits', prompt: 'Check the revised limits.',
+    spawnedByRunId: review.id, dependsOn: [rich.id], lockedByHuman: true,
+  });
+  eventBus.appendSessionEvent(review.eventsPath, {
+    timestamp: now, kind: 'graph_op', status: 'ok', title: 'Agent 派生新节点 (spawn-point)',
+    text: spawned.title, targetPointId: spawned.id,
+  });
+  store.updateRun(review.id, { status: 'done', endedAt: now });
+  store.updatePointRuntime(rich.id, { lastRunId: review.id });
+
   const prior = run(session, 'fixture-simulation');
   eventBus.appendSessionEvent(prior.eventsPath, {
     timestamp: now, kind: 'message', title: 'Simulation checkpoint', text: 'Saved progress before interruption',
@@ -126,7 +138,7 @@ function seed({ store, eventBus }) {
     status: 'done', lastRunId: trace.id, nativeSessionId: trace.nativeSessionId, conclusion: conclusion('Trials complete'),
   });
   return {
-    target, destination, rich, interrupted, stale, gate, session, priorRunId: prior.id,
+    target, destination, rich, spawned, interrupted, stale, gate, session, priorRunId: prior.id,
     size, count: store.listPoints(main.id).length,
   };
 }
@@ -385,17 +397,55 @@ async function inspectPage(fixture, width, height) {
     await audit('archive expanded', () => all(action('取消归档')).length === 2);
     await click(target + ' + button[aria-label="取消归档"]');
     await audit('unarchived', () => !!find('.tf-sidebar button', '已归档 (1)') && !!$(target));
-    await click('.tf-sidebar button', '默认思考强度');
-    await audit('settings', () => !!$('[aria-label="默认思考强度"]'));
-    await click('.tf-sidebar button', '默认思考强度');
+    check(!find('.tf-sidebar button', '默认思考强度'), 'sidebar top should not show an inline effort accordion');
+    const settingsBtn = $('.tf-sidebar button[aria-label="打开设置"]');
+    const importBtn = find('.tf-sidebar button', '导入本地会话');
+    check(visible(settingsBtn) && visible(importBtn), 'bottom-left settings and import buttons should be visible');
+    const sRect = settingsBtn.getBoundingClientRect();
+    const iRect = importBtn.getBoundingClientRect();
+    check(Math.abs(sRect.top - iRect.top) <= 1 && sRect.right <= iRect.left,
+      `settings button should sit to the left of import button: settings=${JSON.stringify(sRect)}, import=${JSON.stringify(iRect)}`);
     await closeSidebar();
   });
 
   await scenario('modals', async () => {
     await click('.tf-commandbar-wrap button', '新建点');
-    await audit('create point', () => !!$(modal + '[aria-label="新建探索点"] .tf-modal'));
-    await click('[aria-label="关闭窗口"]');
+    const cp = modal + '[aria-label="新建探索点"]';
+    await audit('create point', () => !!$(cp + ' .tf-modal') && !!$(cp + ' #cp-task option[value="__new__"]'));
+    choose(cp + ' #cp-task', '__new__');
+    await audit('create point new task', () => visible($(cp + ' input[aria-label="新任务名称"]')));
+    const setVal = (el, value) => {
+      const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    setVal($(cp + ' input[aria-label="新任务名称"]'), 'Temp lane');
+    setVal($(cp + ' #cp-title'), 'Temporary check');
+    setVal($(cp + ' #cp-prompt'), 'Verify temporary task lifecycle.');
+    await click(cp + ' button[type="submit"]', '创建探索点');
+    await audit('created point in new task', () => !$(cp) && cards() === fixture.count + 1 &&
+      $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check');
+    await closeDrawer();
     await openSidebar();
+    await click(action('编辑任务 Temp lane'));
+    await audit('edit task inline', () => !!$('.tf-sidebar input[placeholder="任务名称"]'));
+    setVal($('.tf-sidebar input[placeholder="任务名称"]'), 'Renamed lane');
+    setVal($('.tf-sidebar input[placeholder="任务描述（可选）"]'), 'Updated scope');
+    await click('.tf-sidebar form button[type="submit"]', '保存');
+    await audit('task renamed', () => !!$(action('编辑任务 Renamed lane')) && !!$(action('删除任务 Renamed lane')));
+    await click(action('删除任务 Renamed lane'));
+    const delConfirm = '.tf-sidebar section[aria-label="任务列表"] button.tf-btn-danger';
+    const delCancel = action('取消删除任务');
+    await audit('task delete confirm', () => visible($(delConfirm)) && visible($(delCancel)));
+    const dRect = $(delConfirm).getBoundingClientRect();
+    const cRect = $(delCancel).getBoundingClientRect();
+    check(getComputedStyle($(delConfirm)).whiteSpace === 'nowrap' && Math.abs(dRect.top - cRect.top) <= 1 &&
+      dRect.right <= cRect.left, `task delete confirmation wrapped: del=${JSON.stringify(dRect)}, cancel=${JSON.stringify(cRect)}`);
+    await click(delCancel);
+    await audit('task delete cancelled', () => !$(delConfirm) && !!$(action('删除任务 Renamed lane')));
+    await click(action('删除任务 Renamed lane'));
+    await click(delConfirm);
+    await audit('task deleted', () => !$(action('删除任务 Renamed lane')) && cards() === fixture.count);
     await click('.tf-sidebar button', '导入本地会话');
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');
@@ -409,10 +459,102 @@ async function inspectPage(fixture, width, height) {
     await click('[aria-label="关闭窗口"]');
   });
 
+  const drawerShows = point => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：' + point.title;
   async function drawer(point, name = point.title) {
     await click('.tf-node-card', point.title);
-    await audit(name, () => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：' + point.title);
+    await audit(name, () => drawerShows(point));
   }
+  await scenario('settings & auto-spawn quota', async () => {
+    check(!$('.tf-commandbar-wrap select[aria-label="自演化派生上限"]'),
+      'command bar should not clutter the toolbar with a 21-item auto-spawn dropdown');
+    check(!find('.tf-commandbar-wrap button', '直接应用') && !!find('.tf-commandbar-wrap button', '生成改动预览'),
+      'command bar should keep only 生成改动预览 and omit 直接应用');
+    const dialog = modal + '[aria-label="设置"]';
+    const section = dialog + ' section[aria-label="本地执行器"]';
+    const refresh = section + ' button[aria-label="重新检测执行器"]';
+    const checkDiagnostics = () => {
+      const bounds = $(dialog + ' .tf-modal').getBoundingClientRect();
+      const body = $(section).parentElement;
+      check(body.scrollWidth <= body.clientWidth + 1 && body.scrollHeight <= body.clientHeight + 1,
+        `settings body scroll=${body.scrollWidth}x${body.scrollHeight}, client=${body.clientWidth}x${body.clientHeight}`);
+      for (const el of [$(section), $(refresh)]) {
+        const rect = el.getBoundingClientRect();
+        check(visible(el) && rect.left >= bounds.left && rect.right <= bounds.right &&
+          rect.top >= bounds.top && rect.bottom <= bounds.bottom && el.scrollWidth <= el.clientWidth + 1,
+          `${describe(el)} rect=${JSON.stringify(rect)}, modal=${JSON.stringify(bounds)}, width=${el.scrollWidth}/${el.clientWidth}`);
+      }
+    };
+    await openSidebar();
+    const summaryBar = nav + ' button.tf-harness-summary[aria-haspopup="dialog"]';
+    check(visible($(summaryBar)) && !!find(summaryBar, 'Codex') && !!find(summaryBar, '1/2'),
+      `expected single-row harness summary showing Codex and 1/2, got ${$(summaryBar)?.textContent}`);
+    await click(summaryBar);
+    await audit('local harness diagnostics', () => visible($(refresh)) && !!find(section, '本地执行器'));
+    checkDiagnostics();
+    check(!!find(section, 'Codex') && !!find(section, '1.0') && !!find(section, '就绪') &&
+      !!find(section, '离线') && !!find(section, 'TRIFOLD_AGY_BIN'), 'missing ready version or offline install hint');
+    const path = $(section + ' [title$="/codex"]');
+    check(visible(path) && path.scrollWidth > path.clientWidth && getComputedStyle(path).textOverflow === 'ellipsis',
+      'long Codex binary path should be truncated with a full title');
+    await click(refresh);
+    await audit('harnesses refreshed', () => !!$(refresh + ':enabled') && !!find(section, '2.0') &&
+      !find(section, '离线') && !!find('.tf-toast', 'AGY 就绪'));
+    checkDiagnostics();
+    await click(dialog + ' [aria-label="关闭窗口"]');
+    await openSidebar();
+    check(!!find(summaryBar, 'Codex · AGY') && !!find(summaryBar, '2/2'),
+      `expected refreshed harness summary showing Codex · AGY and 2/2, got ${$(summaryBar)?.textContent}`);
+    await click('.tf-sidebar button[aria-label="打开设置"]');
+    const inputSelector = dialog + ' input[aria-label="Agent 自动派生上限"]';
+    await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' [aria-label="默认思考强度"]') &&
+      $(inputSelector)?.value === '4' && !!find(dialog, '已派生 1 / 4'));
+    const input = $(inputSelector);
+    input.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true }));
+    await audit('wheel quota', () => $(inputSelector)?.value === '5' && !!find(dialog, '已派生 1 / 5'));
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '19');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await audit('typed quota', () => !input.disabled && $(inputSelector)?.value === '19' && !!find(dialog, '已派生 1 / 19'));
+    await click(dialog + ' button[aria-label="增加自动派生上限"]');
+    await audit('stepped quota', () => !input.disabled && $(inputSelector)?.value === '20' &&
+      !!find(dialog, '已派生 1 / 20') && $(dialog + ' button[aria-label="增加自动派生上限"]')?.disabled);
+    await click(dialog + ' [aria-label="关闭窗口"]');
+    await audit('settings closed', () => !$(dialog));
+  });
+
+  await scenario('spawn lineage', async () => {
+    const card = find('.tf-node-card', fixture.spawned.title);
+    const badge = card.querySelector('.tf-badge-spawned');
+    const bounds = card.getBoundingClientRect();
+    const rect = badge?.getBoundingClientRect();
+    check(visible(badge) && badge.textContent === '自动派生' && all('.tf-badge-spawned').length === 1 &&
+      getComputedStyle(badge).whiteSpace === 'nowrap' && rect.left >= bounds.left && rect.right <= bounds.right &&
+      rect.top >= bounds.top && rect.bottom <= bounds.bottom &&
+      card.scrollWidth <= card.clientWidth + 1 && card.scrollHeight <= card.clientHeight + 1,
+      `.tf-badge-spawned rect=${JSON.stringify(rect)}, card=${JSON.stringify(bounds)}`);
+    const transformBefore = $('.tf-canvas-viewport > div')?.style.transform;
+    await drawer(fixture.spawned);
+    const afterOpen = card.getBoundingClientRect();
+    const transformAfterOpen = $('.tf-canvas-viewport > div')?.style.transform;
+    check(transformBefore === transformAfterOpen &&
+      Math.abs(afterOpen.left - bounds.left) <= 0.5 && Math.abs(afterOpen.top - bounds.top) <= 0.5,
+      `clicking a card jumped the canvas: before=${transformBefore} (${bounds.left},${bounds.top}), after=${transformAfterOpen} (${afterOpen.left},${afterOpen.top})`);
+    await click('.tf-spawn-lineage button', fixture.rich.title);
+    await audit('lineage parent', () => drawerShows(fixture.rich) && !!find('.tf-drawer [aria-selected="true"]', '详情'));
+    await click('.tf-drawer [role="tab"]', 'Session');
+    await click('.tf-event-row', 'Agent 派生新节点');
+    await audit('spawn event', () => !!find('.tf-event-actions button', fixture.spawned.title));
+    await click('.tf-event-actions button', fixture.spawned.title);
+    await audit('spawn event target', () => drawerShows(fixture.spawned) && !!$('.tf-spawn-lineage button'));
+    await closeDrawer();
+    await audit('drawer closed without jump', () => !$('.tf-drawer'));
+    const afterClose = card.getBoundingClientRect();
+    const transformAfterClose = $('.tf-canvas-viewport > div')?.style.transform;
+    check(transformBefore === transformAfterClose &&
+      Math.abs(afterClose.left - bounds.left) <= 0.5 && Math.abs(afterClose.top - bounds.top) <= 0.5,
+      `closing drawer jumped the canvas: before=${transformBefore} (${bounds.left},${bounds.top}), after=${transformAfterClose} (${afterClose.left},${afterClose.top})`);
+  });
+
   const resume = scope => {
     const button = find(scope + ' button', '从断点续跑');
     check(!!find(scope, '上次执行被意外中断') && visible(button) && !button.disabled,
@@ -576,6 +718,10 @@ async function inspectPage(fixture, width, height) {
     checkToolbar();
     await click('.tf-point-panel button', '确认移动');
     await audit('moved', () => !$('.tf-drawer') && cards() === fixture.count - 1);
+    await drawer(fixture.spawned, 'parent moved away');
+    check(!!find('.tf-spawn-lineage', '由 Agent 运行自动派生') && !$('.tf-spawn-lineage button'),
+      '.tf-spawn-lineage: missing fallback or broken link to parent in another Goal');
+    await closeDrawer();
   });
   await scenario('organize native sessions', async () => {
     await openSidebar();
@@ -637,9 +783,14 @@ async function verifyViewport({ send, navigate }, home, width, height, report) {
   const app = startServer({ host, port: 0, dataDir, seed: false });
   const { server, store, runner } = app;
   // Health discovery must not execute the operator's installed CLIs or read their settings.
-  runner.detectHarnesses = async () => ['codex', 'agy'].map(kind => ({
-    kind, available: true, binaryPath: null, version: null, defaultModel: '', models: [],
-  }));
+  runner.detectHarnesses = async (_settings, opts) => ['codex', 'agy'].map(kind => {
+    const available = kind === 'codex' || opts?.forceRefresh === true;
+    return {
+      kind, available, defaultModel: '', models: available ? ['default'] : [],
+      binaryPath: available ? join(home, 'local-harness-installation'.repeat(4), 'bin', kind) : null,
+      version: available ? (kind === 'codex' ? '1.0' : '2.0') : null,
+    };
+  });
   try {
     const fixture = seed(app);
     server.listen(0, host);
@@ -654,6 +805,10 @@ async function verifyViewport({ send, navigate }, home, width, height, report) {
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
     const { states, problems } = result.value;
     for (const problem of problems) report(problem);
+    const updated = store.getGoal(fixture.spawned.goalId);
+    if (updated?.maxAutoSpawns !== 20 || updated.autoAdvance) {
+      report('Auto-spawn quota was not persisted independently of autoAdvance');
+    }
     const moved = store.getPoint(fixture.rich.id);
     if (moved?.goalId !== fixture.target.id || moved.taskId !== fixture.destination.id) {
       report('Cross-goal move was not persisted in the selected task');
@@ -694,9 +849,34 @@ async function main() {
     writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
     process.env.TRIFOLD_CODEX_BIN = process.env.TRIFOLD_AGY_BIN = stub;
     browser = spawn(chrome, [
-      '--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0',
-      '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
-      '--disable-extensions', '--user-data-dir=' + profile, 'about:blank',
+      '--headless=new',
+      '--disable-gpu',
+      '--no-sandbox',
+      '--remote-debugging-port=0',
+      '--remote-debugging-address=127.0.0.1',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--use-mock-keychain',
+      '--password-store=basic',
+      '--disable-background-networking',
+      '--disable-component-update',
+      '--disable-default-apps',
+      '--disable-domain-reliability',
+      '--disable-extensions',
+      '--disable-sync',
+      '--disable-breakpad',
+      '--disable-crash-reporter',
+      '--disable-notifications',
+      '--disable-client-side-phishing-detection',
+      '--disable-features=MediaRouter,DialMediaRouteProvider,CastMediaRouteProvider,GlobalMediaControls,LocalNetworkAccessCheck,OptimizationHints,Translate,AutofillServerCommunication,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,WebRtcHideLocalIpsWithMdns',
+      '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost',
+      '--no-pings',
+      '--deny-permission-prompts',
+      '--metrics-recording-only',
+      '--mute-audio',
+      '--no-service-autorun',
+      '--user-data-dir=' + profile,
+      'about:blank',
     ], { stdio: ['ignore', 'ignore', 'pipe'], env: { HOME: home, TMPDIR: home, PATH: process.env.PATH } });
     browser.stderr.setEncoding('utf8').on('data', chunk => {
       stderr = (stderr + chunk).slice(-64 * 1024);

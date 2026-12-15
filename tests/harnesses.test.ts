@@ -14,18 +14,21 @@ import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { zstdCompressSync } from 'node:zlib';
 import type {
-  CommitOrganizedGoalsResult, HarnessKind, NativeSessionSummary, OrganizeSessionItem, OrganizeSessionsPlan,
+  CommitOrganizedGoalsResult, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizeSessionItem, OrganizeSessionsPlan,
+  SessionEvent, SessionView,
 } from '../shared/types.ts';
 import { createRequestHandler } from '../server/src/api/router.ts';
 import { planPointContext } from '../server/src/core/context-compiler.ts';
 import { getReadyPoints } from '../server/src/core/graph.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
-import { extractNativeSessionDigest } from '../server/src/harnesses/native-sessions.ts';
+import { extractNativeSessionDigest, findCodexSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
-import { detectHarnesses, parseAgyModelsOutput, pickDefaultModelForEffort } from '../server/src/harnesses/detect.ts';
 import {
-  extractJsonFromText, parseAgyNativeTranscript, parseAgyStreamLine,
+  detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin,
+} from '../server/src/harnesses/detect.ts';
+import {
+  extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine,
   parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from '../server/src/harnesses/parsers.ts';
 
@@ -142,6 +145,103 @@ test('native imports normalize messages, thinking and tools with contiguous indi
   assert.deepEqual(agy.map(e => e.index), [0, 1, 2, 3, 4]);
 });
 
+test('AGY native tool titles summarize args and arguments without changing tool names', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-agy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'transcript.jsonl');
+  writeFileSync(file, JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [
+    { name: 'read', args: { path: 'README.md' } },
+    { name: 'exec', arguments: JSON.stringify({ command: 'git status' }) },
+  ] }));
+  assert.deepEqual(parseAgyNativeTranscript(file).map(e => [e.toolName, e.title]), [
+    ['read', 'read: README.md'], ['exec', 'exec: git status'],
+  ]);
+});
+
+test('Codex desktop rollouts coalesce per-step usage, format exec tool titles, and populate imported Run.usage', async t => {
+  const { goalId, taskId, store, runner } = fixture(t);
+  isolateHome(t, store.dataDir);
+  const dir = join(store.dataDir, '.codex/sessions/2026/01/02');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'rollout-2026-01-02T00-00-00-desktop-sess.jsonl');
+  const write = (path: string, rows: unknown[]) =>
+    writeFileSync(path, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+
+  write(file, [
+    { timestamp: now, type: 'session_meta', payload: { id: 'desktop-sess', cwd: store.dataDir } },
+    { timestamp: now, type: 'event_msg', payload: { type: 'user_message', message: 'Audit repository' } },
+    {
+      timestamp: now, type: 'response_item',
+      payload: { type: 'custom_tool_call', name: 'exec', input: 'text(await tools.exec_command({cmd:`git status --short`, max_output_tokens: 500}))' },
+    },
+    {
+      timestamp: now, type: 'token_usage_record',
+      payload: { usage: { input_tokens: 1000, cached_input_tokens: 900, cache_write_input_tokens: 0, output_tokens: 50 } },
+    },
+    {
+      timestamp: now, type: 'event_msg',
+      payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 900, cache_write_input_tokens: 0, output_tokens: 50 } } },
+    },
+    {
+      timestamp: now, type: 'response_item',
+      payload: {
+        type: 'custom_tool_call', name: 'exec',
+        input: "store('root', '/workspace')\nstore('sh', `async (cmd) => await tools.exec_command({cmd:'D='+load('root')+'; '+cmd})`)",
+      },
+    },
+    {
+      timestamp: now, type: 'response_item',
+      payload: { type: 'function_call', name: 'spawn_agent', arguments: JSON.stringify({ task_name: 'audit', message: 'Check tests' }) },
+    },
+    {
+      timestamp: now, type: 'token_usage_record',
+      payload: { usage: { input_tokens: 2000, cached_input_tokens: 1950, cache_write_input_tokens: 0, output_tokens: 80 } },
+    },
+    {
+      timestamp: now, type: 'event_msg',
+      payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 3000, cached_input_tokens: 2850, cache_write_input_tokens: 0, output_tokens: 130 } } },
+    },
+    { timestamp: now, type: 'event_msg', payload: { type: 'agent_message', message: 'Audit complete' } },
+  ]);
+
+  const events = parseCodexNativeRollout(file);
+  assert.deepEqual(
+    events.filter(e => e.kind === 'tool_call').map(e => ({ toolName: e.toolName, title: e.title })),
+    [
+      { toolName: 'exec', title: 'exec: git status --short' },
+      { toolName: 'exec', title: "exec: store('root', '/workspace')" },
+      { toolName: 'spawn_agent', title: 'spawn_agent: audit' },
+    ],
+  );
+  const usageEvents = events.filter(e => e.kind === 'usage');
+  assert.equal(usageEvents.length, 1);
+  assert.equal(usageEvents[0].title, 'Turn completed');
+  assert.deepEqual(extractUsageFromEvents(events), {
+    inputTokens: 3000, cachedInputTokens: 2850, cacheWriteTokens: 0, outputTokens: 130,
+  });
+
+  // Fallback: when token_count is absent, sum per-step token_usage_record.payload.usage cleanly.
+  const stepOnly = join(dir, 'rollout-2026-01-02T00-00-01-step-only.jsonl');
+  write(stepOnly, [
+    { timestamp: now, type: 'token_usage_record', payload: { usage: { input_tokens: 400, cached_input_tokens: 300, output_tokens: 20 } } },
+    { timestamp: now, type: 'token_usage_record', payload: { usage: { input_tokens: 600, cached_input_tokens: 550, output_tokens: 30 } } },
+  ]);
+  assert.deepEqual(extractUsageFromEvents(parseCodexNativeRollout(stepOnly)), {
+    inputTokens: 1000, cachedInputTokens: 850, outputTokens: 50,
+  });
+
+  // End-to-end import populates Run.usage and stores a single coalesced usage event.
+  const imported = await runner.importNativeSession({
+    goalId, taskId, harness: 'codex', sessionId: 'desktop-sess', path: file, title: 'Desktop audit',
+  });
+  assert.deepEqual(imported.run.usage, {
+    inputTokens: 3000, cachedInputTokens: 2850, cacheWriteTokens: 0, outputTokens: 130,
+  });
+  const stored = readFileSync(imported.run.eventsPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as SessionEvent);
+  assert.equal(stored.filter(e => e.kind === 'usage').length, 1);
+  assert.equal(stored.filter(e => e.title === 'Token usage').length, 0);
+});
+
 test('detection discovers harnesses dynamically without hardcoded private models', async () => {
   const statuses = await detectHarnesses();
   assert.deepEqual(statuses.map(h => h.kind), ['codex', 'agy']);
@@ -152,16 +252,71 @@ test('detection discovers harnesses dynamically without hardcoded private models
   }
 });
 
+test('Codex reads single-quoted TOML defaults and double-quoted profile models', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-toml-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'config.toml'), `model = 'primary' # default
+[profiles.alt]
+model = "secondary"
+[profiles.empty]
+model = "" # use "default"`);
+  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'] });
+});
+
+test('common bin directories resolve both harnesses outside PATH', t => {
+  const home = mkdtempSync(join(tmpdir(), 'trifold-bin-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  isolateHome(t, home);
+  setEnv(t, 'PATH', '');
+  setEnv(t, 'TRIFOLD_CODEX_BIN', '');
+  setEnv(t, 'TRIFOLD_AGY_BIN', '');
+  const codex = join(home, '.volta/bin/codex'), agy = join(home, '.local/share/pnpm/agy');
+  for (const bin of [codex, agy]) {
+    mkdirSync(dirname(bin), { recursive: true });
+    writeFileSync(bin, '', { mode: 0o755 });
+  }
+  assert.equal(resolveCodexBin(), codex);
+  assert.equal(resolveAgyBin(), agy);
+});
+
+test('discoverCodexModels merges config.toml default with listed models_cache.json entries in priority order', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-codex-models-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'config.toml'), [
+    'model = "model-primary"',
+    '[profiles.alt]',
+    'model = "model-profile"',
+  ].join('\n'));
+  writeFileSync(join(dir, 'models_cache.json'), JSON.stringify({
+    models: [
+      { slug: 'model-hidden', visibility: 'hide', supported_in_api: true, priority: 1 },
+      { slug: 'model-third', visibility: 'list', supported_in_api: true, priority: 30 },
+      { slug: 'model-primary', visibility: 'list', supported_in_api: true, priority: 10 },
+      { slug: 'model-second', visibility: 'list', supported_in_api: true, priority: 20 },
+      { slug: 'model-no-api', visibility: 'list', supported_in_api: false, priority: 5 },
+    ],
+  }));
+  const discovered = discoverCodexModels(dir);
+  assert.equal(discovered.defaultModel, 'model-primary');
+  assert.deepEqual(discovered.models, ['model-primary', 'model-profile', 'model-second', 'model-third']);
+});
+
+function setEnv(t: TestContext, key: string, value: string) {
+  const previous = process.env[key];
+  process.env[key] = value;
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+}
+
 function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://localhost:4319') {
   const dir = mkdtempSync(join(tmpdir(), 'trifold-run-'));
   const store = new TrifoldStore(dir);
   const bus = new TrifoldEventBus();
-  const oldBin = process.env[key];
   const bin = join(dir, 'stub');
-  process.env[key] = bin;
+  setEnv(t, key, bin);
   t.after(() => {
-    if (oldBin === undefined) delete process.env[key];
-    else process.env[key] = oldBin;
     store.close();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -169,7 +324,7 @@ function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://loc
   const taskId = store.createTask({ goalId, title: 'Task' }).id;
   const create = (title: string, ...dependsOn: string[]) =>
     store.createPoint({ goalId, taskId, title, prompt: title, dependsOn }).point.id;
-  const runner = new HarnessRunner({ store, eventBus: bus, apiUrl, cliPath: 'trifold' });
+  const runner = new HarnessRunner({ store, eventBus: bus, apiUrl, cliPath: join(import.meta.dirname, '../bin/trifold.mjs') });
   const completed = new Promise<void>(resolve => {
     const publish = bus.publish.bind(bus);
     bus.publish = event => {
@@ -181,12 +336,8 @@ function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://loc
 }
 
 function isolateHome(t: TestContext, home: string) {
-  const previous = process.env.HOME;
-  process.env.HOME = home;
-  t.after(() => {
-    if (previous === undefined) delete process.env.HOME;
-    else process.env.HOME = previous;
-  });
+  setEnv(t, 'HOME', home);
+  setEnv(t, 'CODEX_HOME', '');
 }
 
 test('install-skill copies the bundled Skill into a custom directory or the isolated default home', async t => {
@@ -344,6 +495,53 @@ async function httpFixture(t: TestContext) {
   return { ...setup, apiUrl };
 }
 
+test('health caches version and model probes across refreshes and bypasses cache only on refresh=true', async t => {
+  const { apiUrl, bin, store } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  setEnv(t, 'TRIFOLD_AGY_BIN', bin);
+  const models = bin + '.models';
+  const calls = bin + '.calls';
+  writeFileSync(bin, `#!/bin/sh
+echo "$1" >> "$0.calls"
+if [ "$1" = "--version" ]; then echo "test version"; else cat "$0.models"; fi
+`, { mode: 0o755 });
+  const read = async (query = '') => {
+    const response = await fetch(apiUrl + '/api/health' + query);
+    assert.equal(response.status, 200);
+    const { harnesses } = await response.json() as { harnesses: HarnessStatus[] };
+    return harnesses.find(h => h.kind === 'agy')!;
+  };
+  const callCount = () => readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).length;
+
+  writeFileSync(models, 'alpha-low\nalpha-high');
+  const first = await read();
+  assert.deepEqual(first.models, ['alpha-low', 'alpha-high']);
+  assert.equal(first.defaultModel, 'alpha-high');
+  const initialCalls = callCount();
+
+  // Subsequent health checks and effort setting changes reuse the cached probe without spawning CLI processes.
+  writeFileSync(models, 'beta-low\nbeta-high');
+  assert.deepEqual((await read('?refresh=false')).models, ['alpha-low', 'alpha-high']);
+  const patchRes = await fetch(apiUrl + '/api/settings', {
+    method: 'PATCH', body: JSON.stringify({ defaultEffort: 'low' }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patched = await patchRes.json() as { harnesses: HarnessStatus[] };
+  assert.equal(patched.harnesses.find(h => h.kind === 'agy')?.defaultModel, 'alpha-low');
+  assert.equal(callCount(), initialCalls);
+
+  // Explicit refresh=true bypasses cache and updates models.
+  const refreshed = await read('?refresh=true');
+  assert.deepEqual(refreshed.models, ['beta-low', 'beta-high']);
+  assert.equal(refreshed.defaultModel, 'beta-low');
+  assert.ok(callCount() > initialCalls);
+  const afterRefreshCalls = callCount();
+
+  writeFileSync(models, 'gamma-high');
+  assert.deepEqual((await read()).models, ['beta-low', 'beta-high']);
+  assert.equal(callCount(), afterRefreshCalls);
+});
+
 function stubSuccessfulWorker(bin: string) {
   writeFileSync(bin, `#!/usr/bin/env node
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
@@ -375,6 +573,132 @@ test('PATCH autoAdvance starts A and each completion launches exactly the next r
   assert.equal(store.getPoint(stale)?.status, 'stale');
 });
 
+test('bounded review: autoAdvance executes CLI-spawned Fix and DeltaReview, then pauses at the human gate',
+  { timeout: 10000 }, async t => {
+    const { store, runner, bus, bin, goalId, taskId, apiUrl, create } = await httpFixture(t);
+    const p1 = create('P1'), review = create('Review', p1), gate = create('HumanGate', review);
+    const release = create('Release', review);
+    store.updatePoint(gate, { status: 'needs_human' });
+    writeFileSync(bin, `#!/usr/bin/env node
+const { execFileSync } = require('node:child_process');
+const { TRIFOLD_CLI, TRIFOLD_POINT_ID: id } = process.env;
+if (id === '${review}') {
+  const cli = (...args) => JSON.parse(execFileSync(process.execPath, [TRIFOLD_CLI, ...args], { encoding: 'utf8' }));
+  const spawn = (title, deps, ...extra) => cli('spawn-point', '--task', '${taskId}', '--title', title,
+    '--prompt', title, '--depends-on', deps, ...extra).point.id;
+  const fix = spawn('Fix', id);
+  const delta = spawn('DeltaReview', id + ',' + fix, '--insert-before', '${gate}');
+  cli('link', delta, '${release}');
+}
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+`, { mode: 0o755 });
+
+    const starts: string[] = [];
+    const published: SessionEvent[] = [];
+    const finished = new Promise<void>((resolve, reject) => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => {
+        publish(event);
+        if (event.type === 'run.event' && event.pointId === review) published.push(event.payload as SessionEvent);
+        if (event.type === 'run.started') starts.push(event.pointId!);
+        if (event.type !== 'run.completed') return;
+        const point = store.getPoint(event.pointId!)!;
+        if (point.status !== 'done') reject(new Error(`${point.title}: ${store.getRun(event.runId!)?.error ?? point.status}`));
+        if (point.title === 'DeltaReview') resolve();
+      };
+    });
+    const response = await fetch(apiUrl + '/api/goals/' + goalId, {
+      method: 'PATCH', body: JSON.stringify({ autoAdvance: true, maxAutoSpawns: 2 }),
+    });
+    assert.equal(response.status, 200);
+    await finished;
+    const [run] = store.listRunsForPoint(review);
+    const children = store.listPoints(goalId).filter(p => p.spawnedByRunId === run.id);
+    assert.deepEqual(children.map(p => p.title), ['Fix', 'DeltaReview']);
+    const [fix, delta] = children;
+    assert.deepEqual(starts, [p1, review, fix.id, delta.id]);
+    const edges = store.listEdges(goalId);
+    const inputs = (id: string) => edges.filter(e => e.toPointId === id).map(e => e.fromPointId);
+    assert.deepEqual(inputs(fix.id), [review]);
+    assert.deepEqual(inputs(delta.id), [review, fix.id]);
+    assert.deepEqual(inputs(gate), [review, delta.id]);
+    assert.equal(store.getPoint(gate)?.status, 'needs_human');
+    assert.deepEqual(store.listRunsForPoint(gate), []);
+    // Release is ready independently of the gate, so an empty queue cannot explain the pause.
+    assert.deepEqual(getReadyPoints(store.listPoints(goalId), edges).map(p => p.id), [release]);
+    assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'needs_human' });
+    assert.equal(store.getGoal(goalId)?.autoAdvance, true);
+
+    const session = await fetch(`${apiUrl}/api/points/${review}/session?level=index`);
+    assert.equal(session.status, 200);
+    const { events } = await session.json() as SessionView;
+    const ops = events.filter(e => e.kind === 'graph_op');
+    assert.deepEqual(ops.map(e => [e.title, e.targetPointId]), [
+      ['Agent 派生新节点 (spawn-point)', fix.id],
+      ['Agent 派生新节点 (spawn-point)', delta.id],
+      ['Agent 添加依赖边 (link)', release],
+    ]);
+    assert.deepEqual(published.filter(e => e.kind === 'graph_op'), ops);
+  });
+
+async function graphWorkerFixture(t: TestContext) {
+  const setup = await httpFixture(t);
+  const { store, goalId, apiUrl, create } = setup;
+  const callerPointId = create('Worker');
+  const run = store.createRun({
+    goalId, pointId: callerPointId, model: 'default', harness: 'codex', mode: 'fresh',
+    eventsPath: join(store.runsDir, 'worker.jsonl'), compiledPrompt: 'Review',
+  });
+  store.updatePointRuntime(callerPointId, { status: 'running', activeRunId: run.id });
+  const post = (route: 'points' | 'edges', body: object, headers?: Record<string, string>) =>
+    fetch(`${apiUrl}/api/goals/${goalId}/${route}`, { method: 'POST', body: JSON.stringify(body), headers });
+  return { ...setup, run, callerPointId, post };
+}
+
+test('auto-spawn circuit breaker rejects a third child without changing the graph or timeline', async t => {
+  const { store, goalId, run, callerPointId, post, bus } = await graphWorkerFixture(t);
+  const worker = { runId: run.id, callerPointId };
+  store.updateGoal(goalId, { maxAutoSpawns: 0 });
+  assert.equal((await post('points', { ...worker, title: 'Disabled' })).status, 409);
+  const manual = await post('points', { title: 'Manual', spawnedByRunId: run.id });
+  assert.equal(manual.status, 201);
+  assert.equal(store.countAutoSpawnedPoints(goalId), 0);
+  store.updateGoal(goalId, { maxAutoSpawns: 2 });
+  assert.equal((await post('points', { ...worker, title: 'Fix' })).status, 201);
+  assert.equal((await post('points', { title: 'Delta' }, { 'X-Trifold-Run-Id': run.id })).status, 201);
+  assert.equal(store.countAutoSpawnedPoints(goalId), 2);
+  const before = store.getGoalGraphSnapshot(goalId, []);
+  const events = bus.readSessionEvents(run.eventsPath);
+  const rejected = await post('points', { ...worker, title: 'Extra', dependsOn: [callerPointId] });
+  assert.equal(rejected.status, 409);
+  assert.deepEqual(await rejected.json(), { error: 'Auto-spawn limit reached (2/2); call ask-human for human decision' });
+  assert.deepEqual(store.getGoalGraphSnapshot(goalId, []), before);
+  assert.deepEqual(bus.readSessionEvents(run.eventsPath), events);
+});
+
+test('spawn-point and link reject invalid, mismatched, stopped and superseded workers atomically', async t => {
+  const { store, goalId, run, callerPointId, post, bus, create } = await graphWorkerFixture(t);
+  const target = create('Target');
+  const rejectBoth = async (identity: object, status: number, headers?: Record<string, string>) => {
+    const before = store.getGoalGraphSnapshot(goalId, []);
+    const spawn = await post('points', { title: 'Unauthorized', ...identity }, headers);
+    const link = await post('edges', { fromPointId: callerPointId, toPointId: target, ...identity }, headers);
+    assert.equal(spawn.status, status);
+    assert.equal(link.status, status);
+    assert.deepEqual(store.getGoalGraphSnapshot(goalId, []), before);
+    assert.deepEqual(bus.readSessionEvents(run.eventsPath), []);
+  };
+  for (const runId of [null, 1, ' ']) await rejectBoth({ runId }, 400);
+  await rejectBoth({ callerPointId }, 400);
+  await rejectBoth({ runId: run.id, callerPointId: target }, 409);
+  await rejectBoth({ runId: 'missing' }, 409);
+  store.updatePointRuntime(callerPointId, { activeRunId: 'newer' });
+  await rejectBoth({ runId: run.id, callerPointId }, 409);
+  store.updatePointRuntime(callerPointId, { activeRunId: run.id });
+  store.updateRun(run.id, { status: 'stopped' });
+  await rejectBoth({ callerPointId }, 409, { 'X-Trifold-Run-Id': run.id });
+});
+
 test('autoAdvance fills unrelated slots after early commit but waits for exit before append', { timeout: 10000 }, async t => {
   const { store, bus, bin, goalId, create, runner } = await httpFixture(t);
   isolateHome(t, store.dataDir);
@@ -386,7 +710,7 @@ const id = process.env.TRIFOLD_POINT_ID;
 if (id === '${a}') {
   console.log(JSON.stringify({type:'thread.started',thread_id:'parent-session'}));
   fetch(process.env.TRIFOLD_API_URL + '/api/points/' + id + '/agent/commit', {
-    method:'POST', body:JSON.stringify({summary:'early'}),
+    method:'POST', body:JSON.stringify({summary:'early', runId: process.env.TRIFOLD_RUN_ID}),
   }).then(async res => {
     if (!res.ok || (await res.json()).point.status !== 'done') process.exit(1);
     setTimeout(() => process.exit(0), 100);
@@ -465,7 +789,7 @@ send({type:'thread.started',thread_id:'test-session'});
 async function finish() {
   if (${source === 'agent_commit'}) {
     const url = process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit';
-    const res = await fetch(url, {method:'POST',body:JSON.stringify({summary:'audit'})});
+    const res = await fetch(url, {method:'POST',body:JSON.stringify({summary:'audit', runId: process.env.TRIFOLD_RUN_ID})});
     if (!res.ok || (await res.json()).point.status !== 'stale') process.exit(1);
   }
   send({type:'item.completed',item:{type:'agent_message',text:'stream'}});
@@ -556,26 +880,42 @@ finish();
   }
 }
 
-test('delayed commits and ask-human from stopped, ended, or superseded runs return 409 without triggering autoAdvance', { timeout: 10000 }, async t => {
+test('delayed commits and ask-human without runId or from stopped, ended, or superseded runs are rejected without overwriting state', { timeout: 10000 }, async t => {
   const { goalId, store, bin, runner, create, apiUrl } = await httpFixture(t);
   store.updateGoal(goalId, { autoAdvance: true });
   const a = create('Producer'), b = create('Consumer', a);
   writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
 
-  // 1. Stopped run sends a delayed commit (both with and without runId) -> must return 409 and never start B.
+  // 1. Stopped run: missing runId -> 400, stopped runId -> 409; never starts B.
   const { run: r1 } = await runner.startPointRun({ pointId: a });
   await runner.stopPointRun(a);
   assert.equal(store.getPoint(a)?.activeRunId, null);
-  for (const payload of [{ summary: 'STALE_FROM_R1' }, { summary: 'STALE_FROM_R1', runId: r1.id }]) {
-    const res = await fetch(`${apiUrl}/api/points/${a}/agent/commit`, { method: 'POST', body: JSON.stringify(payload) });
-    assert.equal(res.status, 409);
-  }
+  assert.equal(
+    (await fetch(`${apiUrl}/api/points/${a}/agent/commit`, { method: 'POST', body: JSON.stringify({ summary: 'LEGACY_NO_RUN_ID' }) })).status,
+    400,
+  );
+  assert.equal(
+    (await fetch(`${apiUrl}/api/points/${a}/agent/ask-human`, { method: 'POST', body: JSON.stringify({ question: 'Legacy question?' }) })).status,
+    400,
+  );
+  assert.equal(
+    (await fetch(`${apiUrl}/api/points/${a}/agent/commit`, { method: 'POST', body: JSON.stringify({ summary: 'STALE_FROM_R1', runId: r1.id }) })).status,
+    409,
+  );
   assert.equal(store.getPoint(a)?.status, 'pending');
   assert.equal(store.getPoint(a)?.conclusion, null);
   assert.deepEqual(store.listRunsForPoint(b), []);
 
-  // 2. New run r2 is active; delayed commit and ask-human carrying old runId r1 (and CLI TRIFOLD_RUN_ID) -> 409.
+  // 2. New run r2 is active: legacy requests omitting runId return 400 and CANNOT overwrite r2; old runId r1 returns 409.
   const { run: r2 } = await runner.startPointRun({ pointId: a });
+  const legacyCommitDuringR2 = await fetch(`${apiUrl}/api/points/${a}/agent/commit`, {
+    method: 'POST', body: JSON.stringify({ summary: 'LEGACY_OVERWRITE_R2' }),
+  });
+  assert.equal(legacyCommitDuringR2.status, 400);
+  const legacyAskDuringR2 = await fetch(`${apiUrl}/api/points/${a}/agent/ask-human`, {
+    method: 'POST', body: JSON.stringify({ question: 'Legacy ask during r2?' }),
+  });
+  assert.equal(legacyAskDuringR2.status, 400);
   const staleCommit = await fetch(`${apiUrl}/api/points/${a}/agent/commit`, {
     method: 'POST', body: JSON.stringify({ summary: 'STALE_FROM_R1', runId: r1.id }),
   });
@@ -585,8 +925,17 @@ test('delayed commits and ask-human from stopped, ended, or superseded runs retu
   });
   assert.equal(staleAsk.status, 409);
 
-  // CLI automatically forwards TRIFOLD_RUN_ID so an old worker process calling `trifold commit` is rejected.
+  // CLI requires TRIFOLD_RUN_ID and forwards it so an old or legacy worker process is rejected.
   const execFileAsync = promisify(execFile);
+  await assert.rejects(
+    execFileAsync(process.execPath, [
+      join(process.cwd(), 'bin/trifold.mjs'), 'commit', '--summary', 'NO_RUN_ID_CLI',
+    ], {
+      env: { ...process.env, TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: a, TRIFOLD_RUN_ID: '' },
+      encoding: 'utf8',
+    }),
+    (err: { stderr?: string }) => /TRIFOLD_RUN_ID is required/.test(err.stderr ?? ''),
+  );
   await assert.rejects(
     execFileAsync(process.execPath, [
       join(process.cwd(), 'bin/trifold.mjs'), 'commit', '--summary', 'OLD_CLI_COMMIT',
@@ -598,19 +947,63 @@ test('delayed commits and ask-human from stopped, ended, or superseded runs retu
   );
   assert.equal(store.getPoint(a)?.status, 'running');
   assert.equal(store.getPoint(a)?.activeRunId, r2.id);
+  assert.equal(store.getPoint(a)?.conclusion, null);
   assert.deepEqual(store.listRunsForPoint(b), []);
 
-  // 3. Valid commit from r2 succeeds once, and a duplicate second commit from r2 returns 409.
+  // 3. Valid commit from r2 (via X-Trifold-Run-Id header) succeeds once, duplicate returns 409, and post-done legacy ask-human returns 400.
   const validCommit = await fetch(`${apiUrl}/api/points/${a}/agent/commit`, {
-    method: 'POST', body: JSON.stringify({ summary: 'FRESH_FROM_R2', runId: r2.id }),
+    method: 'POST',
+    headers: { 'X-Trifold-Run-Id': r2.id },
+    body: JSON.stringify({ summary: 'FRESH_FROM_R2' }),
   });
   assert.equal(validCommit.status, 200);
   const dupCommit = await fetch(`${apiUrl}/api/points/${a}/agent/commit`, {
     method: 'POST', body: JSON.stringify({ summary: 'DUPLICATE_R2', runId: r2.id }),
   });
   assert.equal(dupCommit.status, 409);
+  const lateLegacyAsk = await fetch(`${apiUrl}/api/points/${a}/agent/ask-human`, {
+    method: 'POST', body: JSON.stringify({ question: 'Late overwrite?' }),
+  });
+  assert.equal(lateLegacyAsk.status, 400);
   await runner.stopPointRun(a);
+  // The accepted commit makes B eligible as soon as A exits. Drain it before closing the store.
+  await runner.stopPointRun(b);
+  assert.equal(store.getPoint(a)?.status, 'done');
   assert.equal(store.getPoint(a)?.conclusion?.summary, 'FRESH_FROM_R2');
+});
+
+test('autoAdvance does not run downstream C early when a new prerequisite is added to completed B', { timeout: 10000 }, async t => {
+  const { goalId, store, bin, runner, create, apiUrl, bus } = await httpFixture(t);
+  store.updateGoal(goalId, { autoAdvance: true });
+  const a = create('A'), b = create('B', a), c = create('C', b), x = create('NewPrereq');
+  store.updatePoint(a, { status: 'done' });
+  store.updatePoint(b, { status: 'done' });
+  stubSuccessfulWorker(bin);
+
+  // Add X -> B while B is already done and C is pending.
+  const edgeRes = await fetch(`${apiUrl}/api/goals/${goalId}/edges`, {
+    method: 'POST', body: JSON.stringify({ fromPointId: x, toPointId: b }),
+  });
+  assert.equal(edgeRes.status, 201);
+  assert.equal(store.getPoint(b)?.status, 'stale');
+
+  const xFinished = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.completed' && event.pointId === x) resolve();
+    };
+  });
+  const wave = await runner.maybeAutoAdvance(goalId);
+  assert.deepEqual(wave.startedRuns.map(r => r.pointId), [x]);
+  await xFinished;
+  await new Promise(r => setTimeout(r, 40));
+
+  // Even after X completes, B is stale so C must remain pending and unexecuted until B recomputes.
+  assert.equal(store.getPoint(x)?.status, 'done');
+  assert.equal(store.getPoint(b)?.status, 'stale');
+  assert.equal(store.getPoint(c)?.status, 'pending');
+  assert.deepEqual(store.listRunsForPoint(c), []);
 });
 
 test('late session binding after a stale agent_commit keeps sessionVersion at run.pointVersion', async t => {
@@ -628,7 +1021,7 @@ const send = v => console.log(JSON.stringify(v));
 async function run() {
   await new Promise(r => setTimeout(r, 40));
   const url = process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit';
-  await fetch(url, { method: 'POST', body: JSON.stringify({ summary: 'stale commit' }) });
+  await fetch(url, { method: 'POST', body: JSON.stringify({ summary: 'stale commit', runId: process.env.TRIFOLD_RUN_ID }) });
   send({ type: 'thread.started', thread_id: 'late-thread' });
   send({ type: 'item.completed', item: { type: 'agent_message', text: 'done' } });
 }
@@ -699,6 +1092,49 @@ send({event:'result',result:{status:'SUCCESS',response:'OK',usage:{cached_input_
   const { run } = await runner.startPointRun({ pointId: point.id });
   await completed;
   assert.deepEqual(store.getRun(run.id)?.usage, { cachedInputTokens: 8, ttftMs: 10, durationMs: 30 });
+});
+
+test('missing and non-directory working directories report the configured path before launch', async t => {
+  const { goalId, store, runner, bin } = fixture(t);
+  stubSuccessfulWorker(bin);
+  for (const cwd of [join(store.dataDir, 'missing'), bin]) {
+    store.updateGoal(goalId, { cwd });
+    await assert.rejects(runner.planGraph({ goalId, instruction: 'plan' }), {
+      message: 'Working directory does not exist: ' + cwd,
+    });
+  }
+});
+
+test('workers can invoke sibling tools outside the server PATH', async t => {
+  const { bin, runner, completed, create, store } = fixture(t);
+  writeFileSync(bin, '#!/bin/sh\nexec trifold-test-sibling\n', { mode: 0o755 });
+  stubSuccessfulWorker(join(dirname(bin), 'trifold-test-sibling'));
+  const pointId = create('Check PATH');
+  await runner.startPointRun({ pointId });
+  await completed;
+  assert.equal(store.getPoint(pointId)?.conclusion?.summary, 'OK');
+});
+
+test('Codex fork retries a rejected --json once with the same parent and prompt', async t => {
+  const { store, bin, runner, completed, create } = fixture(t);
+  isolateHome(t, store.dataDir);
+  const parent = create('Parent'), pointId = create('Child', parent);
+  store.updatePointRuntime(parent, { status: 'done', nativeSessionId: 'parent-id' });
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.argv[3] !== 'fork' || process.argv.at(-2) !== 'parent-id') process.exit(1);
+fs.appendFileSync('attempts', JSON.stringify(fs.readFileSync(0, 'utf8')) + '\\n');
+if (process.argv.includes('--json')) {
+  console.error("error: unexpected argument '--json' found");
+  process.exit(2);
+}
+console.log('fork answer');
+`, { mode: 0o755 });
+  const { run } = await runner.startPointRun({ pointId, inheritStrategy: 'fork' });
+  await completed;
+  assert.equal(store.getPoint(pointId)?.conclusion?.summary, 'fork answer');
+  const attempts = readFileSync(join(store.dataDir, 'attempts'), 'utf8').trim().split('\n');
+  assert.deepEqual(attempts, Array(2).fill(JSON.stringify(run.compiledPrompt)));
 });
 
 test('Codex retries only a rejected --json resume and reads the prompt on stdin', async t => {
@@ -780,6 +1216,27 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   await assert.rejects(runner.planGraph({ goalId, instruction: 'legacy edge' }), /Invalid graph patch/);
   await assert.rejects(runner.planGraph({ goalId, instruction: 'legacy edit' }), /Invalid graph patch/);
   await assert.rejects(runner.planGraph({ goalId, instruction: 'invalid patch' }), /Invalid graph patch/);
+});
+
+test('trimmed CODEX_HOME controls model discovery, native lookup, listing and SQLite metadata', async t => {
+  const { store, runner } = fixture(t);
+  isolateHome(t, store.dataDir);
+  const home = join(store.dataDir, 'alternate');
+  process.env.CODEX_HOME = ' ' + home + ' ';
+  const file = join(home, 'sessions/2026/01/01/rollout-2026-01-01T00-00-00-custom.jsonl');
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'Hello' } }));
+  writeFileSync(join(home, 'config.toml'), 'model = "custom"');
+  const db = new DatabaseSync(join(home, 'state_1.sqlite'));
+  try {
+    db.exec(`CREATE TABLE threads (id, cwd, title, first_user_message, source, created_at, updated_at);
+      INSERT INTO threads (id, updated_at) VALUES ('custom', 1);`);
+  } finally { db.close(); }
+  assert.equal(findCodexSessionFile('custom'), file);
+  const [session] = await runner.listNativeSessions({ harness: 'codex' });
+  assert.equal(session.path, file);
+  assert.equal(session.updatedAt, new Date(1000).toISOString());
+  assert.equal(discoverCodexModels().defaultModel, 'custom');
 });
 
 test('native discovery and import expose a card and full events without accepting unrelated files', async t => {

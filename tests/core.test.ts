@@ -13,9 +13,9 @@ import type { NativeSessionSummary, Point, PointConclusion, Run, SessionEvent } 
 import { createRequestHandler, PickerUnavailableError, type PickDirectoryResult } from '../server/src/api/router.ts';
 import { ensureStarterGoal } from '../server/src/api/seed.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
-import { TrifoldStore } from '../server/src/core/store.ts';
+import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
-  applyGraphPatch, forkPoint, getDownstreamPointIds, getReadyPoints,
+  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, isActiveHumanGate,
   propagateGoalStale, propagateStale, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
@@ -181,6 +181,56 @@ test('edges are unique and acyclic; invalid dependencies roll back', t => {
   assert.equal(store.listPoints(goalId).length, 3);
   const other = store.createGoal({ title: 'Other' });
   assert.throws(() => store.createEdge({ ...reverse, goalId: other.id }));
+});
+
+test('insertBefore adds both directions without replacing existing edges and rolls back the entire spawn', t => {
+  const { store, goalId, task, point, run } = fixture(t);
+  const review = point('Review'), gate = point('Gate', review), other = point('Other');
+  const parent = run(review);
+  const input = {
+    goalId, taskId: task.id, title: 'Fix', prompt: 'Repair', spawnedByRunId: parent.id, dependsOn: [review.id],
+  };
+  const { point: fix, edges } = store.createPoint({ ...input, insertBefore: [gate.id, other.id] });
+  assert.equal(store.getPoint(fix.id)?.spawnedByRunId, parent.id);
+  assert.equal(store.countAutoSpawnedPoints(goalId), 1);
+  assert.deepEqual(edges.map(e => [e.fromPointId, e.toPointId]), [
+    [review.id, fix.id], [fix.id, gate.id], [fix.id, other.id],
+  ]);
+  assert.deepEqual(store.listEdges(goalId).map(e => [e.fromPointId, e.toPointId]), [
+    [review.id, gate.id], [review.id, fix.id], [fix.id, gate.id], [fix.id, other.id],
+  ]);
+
+  const foreign = store.createGoal({ title: 'Different goal' });
+  const foreignTask = store.createTask({ goalId: foreign.id, title: 'Test' });
+  const target = store.createPoint({ goalId: foreign.id, taskId: foreignTask.id, title: 'Target', prompt: 'Test' });
+  const before = store.getGoalGraphSnapshot(goalId, []);
+  for (const [id, error] of [
+    [review.id, EdgeConflictError], [other.id, EdgeConflictError],
+    ['missing', InvalidEdgeEndpointError], [target.point.id, InvalidEdgeEndpointError],
+  ] as const) {
+    // Fail after a valid incoming edge and first outgoing edge have been inserted.
+    assert.throws(() => store.createPoint({ ...input, dependsOn: [fix.id], insertBefore: [other.id, id] }), error);
+    assert.deepEqual(store.getGoalGraphSnapshot(goalId, []), before);
+  }
+});
+
+test('only untouched future human gates wait for all direct prerequisites before pausing', t => {
+  const { store, goalId, point } = fixture(t);
+  const a = point('A'), b = point('B');
+  const gate = store.updatePoint(point('Approve', a, b).id, { status: 'needs_human' })!;
+  const edges = store.listEdges(goalId);
+  const points = new Map(store.listPoints(goalId).map(p => [p.id, p]));
+  const active = (p: Point) => isActiveHumanGate(p, points, edges);
+  assert.equal(active(a), false);
+  assert.equal(isActiveHumanGate(gate, points, []), true);
+  assert.equal(active(gate), false);
+  points.set(a.id, { ...a, status: 'done' });
+  assert.equal(active(gate), false);
+  for (const change of [{ version: 2 }, { lastRunId: 'previous' }, { activeRunId: 'asking' }, { conclusion }]) {
+    assert.equal(active({ ...gate, ...change }), true);
+  }
+  points.set(b.id, { ...b, status: 'done' });
+  assert.equal(active(gate), true);
 });
 
 test('staleness crosses pending nodes; goal changes cover all branches', t => {
@@ -755,6 +805,8 @@ test('V0.1 migration folds briefs once, deduplicates edges and preserves runs an
   const snapshot = store.getGoalGraphSnapshot('g', [])!;
   store.close();
   assert.equal(snapshot.goal.autoAdvance, false);
+  assert.equal(snapshot.goal.maxAutoSpawns, 4);
+  assert.ok(snapshot.points.every(p => p.spawnedByRunId === null));
   assert.equal(snapshot.goal.pinned, false);
   assert.equal(snapshot.goal.archived, false);
   assert.equal(snapshot.goal.description, 'Plan\n\n核心原则：\n- No network');
@@ -894,6 +946,42 @@ test('system pick-directory validates initialPath, returns chosen or cancelled r
   mode = 'unavailable';
   const unavailable = await request('POST', 'system/pick-directory', {}, 501);
   assert.match(unavailable.error, /unavailable/i);
+});
+
+test('maxAutoSpawns defaults to 4, persists 0..20 and rejects invalid POST and PATCH without partial writes', async t => {
+  const { goal, store, request } = apiFixture(t);
+  assert.equal(goal.maxAutoSpawns, 4);
+  const path = 'goals/' + goal.id;
+  for (const maxAutoSpawns of [-1, 21, 1.5, Number.MAX_SAFE_INTEGER + 1, '4', true, null, [], {}]) {
+    const invalid = { title: 'Invalid', maxAutoSpawns };
+    await request('POST', 'goals', invalid, 400);
+    await request('PATCH', path, invalid, 400);
+    assert.deepEqual(store.listGoals(), [goal]);
+  }
+  const created = await request('POST', 'goals', { title: 'Manual only', maxAutoSpawns: 0 }, 201);
+  assert.equal(created.goal.maxAutoSpawns, 0);
+  for (const maxAutoSpawns of [0, 7, 20]) {
+    const result = await request('PATCH', path, { maxAutoSpawns });
+    assert.equal(result.goal.maxAutoSpawns, maxAutoSpawns);
+    assert.equal((await request('GET', path + '/graph')).goal.maxAutoSpawns, maxAutoSpawns);
+  }
+  const reopened = new TrifoldStore(store.dataDir);
+  try {
+    assert.equal(reopened.getGoal(goal.id)?.maxAutoSpawns, 20);
+    assert.equal(reopened.getGoal(created.goal.id)?.maxAutoSpawns, 0);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('point creation rejects malformed insertBefore lists before creating a default task', async t => {
+  const { store, goalId, task, request } = apiFixture(t);
+  store.deleteTask(task.id);
+  for (const insertBefore of [null, 'id', {}, [''], ['  '], [42]]) {
+    await request('POST', `goals/${goalId}/points`, { title: 'Invalid', insertBefore }, 400);
+  }
+  assert.deepEqual(store.listTasks(goalId), []);
+  assert.deepEqual(store.listPoints(goalId), []);
 });
 
 test('Goal flags default off and PATCH accepts only booleans without partial writes', async t => {
@@ -1276,7 +1364,16 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   assert.deepEqual(edit.staledPointIds, [b.id]);
   const unlock = await request('PATCH', path, { prompt: 'Revised', lockedByHuman: false });
   assert.equal(unlock.point.lockedByHuman, false);
-  await request('POST', path + '/agent/ask-human', { question: 'Which zone?' });
+  await request('POST', path + '/agent/ask-human', { question: 'No runId?' }, 400);
+  await request('POST', path + '/agent/commit', { summary: 'No runId?' }, 400);
+  const askRun = store.createRun({
+    goalId, pointId: a.id, harness: 'codex', model: 'm', mode: 'fresh',
+    eventsPath: join(store.runsDir, 'ask.jsonl'), compiledPrompt: 'p',
+  });
+  store.updatePointRuntime(a.id, { status: 'running', activeRunId: askRun.id });
+  await request('POST', path + '/agent/ask-human', { question: 'Which zone?', runId: askRun.id });
+  store.updateRun(askRun.id, { status: 'done' });
+  store.updatePointRuntime(a.id, { activeRunId: null, lastRunId: askRun.id });
   const { point: answered } = await request('POST', path + '/answer', { answer: 'UTC' });
   assert.equal(answered.lockedByHuman, true);
   assert.match(answered.prompt, /^Revised[\s\S]*Which zone\?[\s\S]*UTC/);
@@ -1399,4 +1496,135 @@ test('settings default to high effort, persist updates, and validate API inputs'
 
   await request('PATCH', 'settings', { defaultEffort: 'invalid' }, 400);
   await request('PATCH', 'settings', { defaultModels: { unknown: 'x' } }, 400);
+});
+
+test('adding a prerequisite to a completed Point invalidates it and blocks downstream readiness across all mutation paths', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const goalPath = 'goals/' + goalId;
+  const ready = (includeStale = false) =>
+    getReadyPoints(store.listPoints(goalId), store.listEdges(goalId), includeStale).map(p => p.id);
+
+  // 1. POST /edges adding pending X -> done B stales B and done D, and blocks pending C.
+  const b = point('Build'), c = point('Consume', b), d = point('Archive', b), x = point('ExtraCheck');
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  store.updatePoint(d.id, { status: 'done', conclusion });
+  assert.ok(ready().includes(c.id));
+
+  const linked = await request('POST', goalPath + '/edges', { fromPointId: x.id, toPointId: b.id }, 201);
+  assert.deepEqual(new Set(linked.staledPointIds), new Set([b.id, d.id]));
+  assert.equal(store.getPoint(b.id)?.status, 'stale');
+  assert.match(store.getPoint(b.id)?.staleReason ?? '', /ExtraCheck/);
+  assert.equal(store.getPoint(d.id)?.status, 'stale');
+  assert.equal(store.getPoint(c.id)?.status, 'pending');
+  assert.deepEqual(ready(false), [x.id]);
+  assert.deepEqual(ready(true), [x.id]);
+
+  // 2. Even adding an already-done prerequisite Y -> done B2 marks B2 stale and blocks C2 until B2 recomputes.
+  const b2 = point('Build2'), c2 = point('Consume2', b2), y = point('DonePrereq');
+  store.updatePoint(b2.id, { status: 'done', conclusion });
+  store.updatePoint(y.id, { status: 'done', conclusion });
+  const patchRes = applyGraphPatch(store, goalId, [{ op: 'add_edge', fromPointId: y.id, toPointId: b2.id }]);
+  assert.deepEqual(patchRes.staledPointIds, [b2.id]);
+  assert.equal(store.getPoint(b2.id)?.status, 'stale');
+  assert.ok(!ready(false).includes(c2.id));
+  assert.ok(!ready(true).includes(c2.id));
+  assert.ok(ready(true).includes(b2.id));
+
+  // 3. POST /points with insertBefore on a done Point stales it, blocks its downstream, and rolls back cleanly on error.
+  const b3 = point('Build3'), c3 = point('Consume3', b3);
+  store.updatePoint(b3.id, { status: 'done', conclusion });
+  await request('POST', goalPath + '/points', {
+    taskId: task.id, title: 'BrokenInsert', prompt: 'Fail rollback', insertBefore: [b3.id, 'missing'],
+  }, 400);
+  assert.equal(store.getPoint(b3.id)?.status, 'done');
+
+  const inserted = await request('POST', goalPath + '/points', {
+    taskId: task.id, title: 'PreCheck', prompt: 'Run before Build3', insertBefore: [b3.id],
+  }, 201);
+  assert.equal(store.getPoint(b3.id)?.status, 'stale');
+  assert.ok(!ready(false).includes(c3.id));
+  assert.ok(!ready(true).includes(c3.id));
+  assert.ok(ready(false).includes(inserted.point.id));
+
+  // 4. Untouched future needs_human gate stays needs_human when a new prerequisite is added before it.
+  const gate = store.updatePoint(point('FutureGate').id, { status: 'needs_human' })!;
+  const beforeGate = point('BeforeGate');
+  await request('POST', goalPath + '/edges', { fromPointId: beforeGate.id, toPointId: gate.id }, 201);
+  assert.equal(store.getPoint(gate.id)?.status, 'needs_human');
+});
+
+test('long upstream conclusions never truncate the latest human decision in compiled context or previews', async t => {
+  const { store, goal, task, point, request } = apiFixture(t);
+  const longPrefix = 'Background audit analysis. '.repeat(260); // ~7,000 chars
+  assert.ok(longPrefix.length > 6000);
+
+  // 1. Answered gate on a Point with a long pre-existing conclusion & native session (card_and_read).
+  const answered = point('GateWithLongReport');
+  store.updatePointRuntime(answered.id, {
+    status: 'needs_human', nativeSessionId: 'codex-upstream-1', sessionVersion: 1,
+    pendingQuestion: { question: 'How many records?', options: ['10', '5'], askedAt: '2026-01-01T00:00:00Z' },
+    conclusion: { ...conclusion, summary: longPrefix, source: 'agent_commit' },
+  });
+  const longDecision = 'FINAL_DECISION_START ' + 'Constraint detail. '.repeat(120) + 'LIMIT-FIVE-TAIL-TOKEN';
+  assert.ok(longDecision.length > 2000);
+  await request('POST', `points/${answered.id}/answer`, { answer: longDecision, rerunPoint: false });
+
+  // 2. Manually edited long conclusion (human_edit without highlights).
+  const manual = point('ManualLongEdit');
+  store.updatePointRuntime(manual.id, {
+    status: 'done', nativeSessionId: 'codex-upstream-2', sessionVersion: 1,
+    conclusion: { ...conclusion, summary: longPrefix + '\n\nMANUAL-EDIT-TAIL-RULE', highlights: [], source: 'human_edit' },
+  });
+
+  // 3. Pure inline human Point (no session at all) with a long conclusion.
+  const inline = point('InlineSpec');
+  store.updatePoint(inline.id, {
+    status: 'done',
+    conclusion: { ...conclusion, summary: 'Spec start. '.repeat(100) + 'INLINE_SPEC_TAIL_RULE', source: 'human_edit' },
+  });
+
+  // 4. Ordinary agent conclusion (non-human_edit, card_and_read) stays compact at <= 400 chars.
+  const agent = point('AgentLongReport');
+  store.updatePointRuntime(agent.id, {
+    status: 'done', nativeSessionId: 'codex-upstream-3', sessionVersion: 1,
+    conclusion: { ...conclusion, summary: longPrefix + 'AGENT_TAIL_NOT_IN_L0', source: 'agent_commit' },
+  });
+
+  const consumer = point('Consumer', answered, manual, inline, agent);
+  const plan = planPointContext({
+    goal, task, point: consumer,
+    allPoints: store.listPoints(goal.id), edges: store.listEdges(goal.id),
+    previousRuns: [], apiUrl: 'http://127.0.0.1:4319', cliPath: '/bin/trifold.mjs', mode: 'fresh',
+  });
+
+  assert.ok(plan.compiledPrompt.includes('FINAL_DECISION_START'));
+  assert.ok(plan.compiledPrompt.includes('LIMIT-FIVE-TAIL-TOKEN'));
+  assert.ok(plan.compiledPrompt.includes('MANUAL-EDIT-TAIL-RULE'));
+  assert.ok(plan.compiledPrompt.includes('INLINE_SPEC_TAIL_RULE'));
+  assert.ok(!plan.compiledPrompt.includes('AGENT_TAIL_NOT_IN_L0'));
+
+  const answeredPreview = plan.upstreams.find(u => u.pointId === answered.id)?.summaryPreview ?? '';
+  const manualPreview = plan.upstreams.find(u => u.pointId === manual.id)?.summaryPreview ?? '';
+  assert.ok(answeredPreview.includes('LIMIT-FIVE-TAIL-TOKEN'));
+  assert.ok(manualPreview.includes('MANUAL-EDIT-TAIL-RULE'));
+});
+
+test('PATCH task validates title and trims fields; DELETE task stops points in that task before cascading', async t => {
+  const { store, goalId, task, point, request, runner } = apiFixture(t);
+  const a = point('InTask');
+  store.updatePoint(a.id, { status: 'done', conclusion });
+
+  await request('PATCH', `tasks/${task.id}`, { title: '   ' }, 400);
+  await request('PATCH', `tasks/${task.id}`, { description: 123 }, 400);
+  const updated = await request('PATCH', `tasks/${task.id}`, { title: '  Refined Task  ', description: '  New scope  ' });
+  assert.equal(updated.task.title, 'Refined Task');
+  assert.equal(updated.task.description, 'New scope');
+  assert.deepEqual(updated.staledPointIds, [a.id]);
+
+  const stopMock = t.mock.method(runner, 'stopPointRun', async () => null);
+  await request('DELETE', `tasks/${task.id}`);
+  assert.deepEqual(stopMock.mock.calls.map(c => c.arguments[0]), [a.id]);
+  assert.equal(store.getTask(task.id), null);
+  assert.equal(store.getPoint(a.id), null);
+  assert.deepEqual(store.listTasks(goalId), []);
 });

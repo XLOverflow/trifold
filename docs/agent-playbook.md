@@ -48,19 +48,26 @@ The server parses each distinct transcript locally before the SQLite transaction
 | Method & Path | Body / Params | Response & Side Effects |
 | --- | --- | --- |
 | `GET /api/goals` | — | `200 { goals: Goal[] }` includes archived Goals. Order: `archived ASC, pinned DESC, updatedAt DESC, rowid DESC`. |
-| `POST /api/goals` | `{ title, description?, cwd? }` | `201 { goal }`. Creates one default Task. `cwd` defaults to server `process.cwd()`. New Goals start with `autoAdvance`, `pinned` and `archived` all `false`. Migration defaults missing flags to `false`. |
-| `PATCH /api/goals/:goalId` | `{ title?, description?, cwd?, autoAdvance?: boolean, pinned?: boolean, archived?: boolean }` | `200 { goal, staledPointIds }`. Non-boolean flags or conflicting requests return 400 (see below). Sending `autoAdvance: true` triggers a readiness check (§1.3). Changing `description` or `cwd` invalidates completed work goal-wide (subject to the gate rules below) and bumps active running Points so in-flight runs finish `stale` instead of advancing downstream. |
+| `POST /api/goals` | `{ title, description?, cwd?, maxAutoSpawns?: number }` | `201 { goal }`. Creates one default Task. `cwd` defaults to server `process.cwd()`. New Goals start with `autoAdvance`, `pinned` and `archived` all `false`. Migration defaults missing flags to `false`. |
+| `PATCH /api/goals/:goalId` | `{ title?, description?, cwd?, autoAdvance?: boolean, maxAutoSpawns?: number, pinned?: boolean, archived?: boolean }` | `200 { goal, staledPointIds }`. Invalid flags, quotas or conflicting requests return 400 (see below). Sending `autoAdvance: true` triggers a readiness check (§1.3). Changing `description` or `cwd` invalidates completed work goal-wide (subject to the gate rules below) and bumps active running Points so in-flight runs finish `stale` instead of advancing downstream. |
 | `DELETE /api/goals/:goalId` | — | `200 { ok: true }`. Cascades tasks, points, edges, runs, cross-reads. |
 | `GET /api/goals/:goalId/graph` | — | `200 GoalGraphSnapshot` (`goal`, `tasks`, `points`, `edges`, `runsByPoint`, `crossReads`, `liveRunIds`). |
 | `POST /api/goals/:goalId/tasks` | `{ title, description? }` | `201 { task }`. |
 | `PATCH /api/tasks/:taskId` | `{ title?, description? }` | `200 { task, staledPointIds }`. Changing `description` invalidates completed Points in the Task and their descendants, and bumps running Points in the Task so in-flight runs finish `stale`. |
 | `DELETE /api/tasks/:taskId` | — | `200 { ok: true }`. Cascades points in task. |
-| `POST /api/goals/:goalId/points` | `{ title, prompt?, taskId?, harness?, model?, lockedByHuman?, dependsOn? }` | `201 { point, edges }`. `prompt` defaults to `title`; `harness` defaults to `'codex'`; `lockedByHuman` defaults to `false` (must be boolean if sent); `dependsOn` creates edges atomically (409 on cycle/duplicate). |
+| `POST /api/goals/:goalId/points` | `{ title, prompt?, taskId?, harness?, model?, lockedByHuman?, dependsOn?, insertBefore?, callerPointId?, runId? }` | `201 { point, edges }`. `prompt` defaults to `title`; `harness` defaults to `'codex'`; `lockedByHuman` defaults to `false` (must be boolean if sent). Adds incoming and outgoing edges atomically. |
 | `PATCH /api/points/:pointId` | `UpdatePointInput` (`title?`, `prompt?`, `lockedByHuman?`, `harness?`, `model?`, `status?`, `conclusion?`, `pendingQuestion?`, `staleReason?`, `taskId?`) | `200 { point, staledPointIds }`. Changing `prompt` auto-sets `lockedByHuman: true` (unless explicitly passed), marks `done` self `stale` (if conclusion/status not also changed), bumps `version`, and propagates `stale` downstream. Changing `conclusion` also bumps `version` and propagates `stale`. |
 | `POST /api/points/:pointId/move` | `{ targetGoalId?: string, targetTaskId?: string }` | `200 { point, sourceGoalId, targetGoalId, removedEdgeCount, staledPointIds }`. Supply at least one destination ID. See move rules below. |
 | `DELETE /api/points/:pointId` | — | Stops any active run first, then deletes point (`200 { ok: true }`). |
-| `POST /api/goals/:goalId/edges` | `{ fromPointId, toPointId }` | `201 { edge }` ("`toPoint` builds on `fromPoint`"). Returns `409` on cycle, self-edge, or duplicate pair. |
+| `POST /api/goals/:goalId/edges` | `{ fromPointId, toPointId, callerPointId?, runId? }` | `201 { edge }` ("`toPoint` builds on `fromPoint`"). Returns `409` on cycle, self-edge, or duplicate pair. |
 | `DELETE /api/edges/:edgeId` | — | `200 { ok: true }`. |
+
+**Bounded worker changes (V0.8).** `Goal.maxAutoSpawns` defaults to 4 for new and migrated Goals. POST and PATCH accept only integers from 0 through 20; invalid values return `400` without partial writes. Changing the limit alone neither enables dispatch nor removes Points. The bottom-left Settings modal shows current usage / limit with a numeric stepper and wheel control.
+
+- **Add only.** `dependsOn` and `insertBefore` are arrays of nonblank Point IDs in this Goal. Each dependency points to the new Point; the new Point points to each insertion target. Existing edges remain. A malformed list, missing endpoint or foreign endpoint returns `400`; a cycle or duplicate returns `409`. Either failure rolls back the Point and all its edges.
+- **Identify the worker.** Supply a nonblank `runId` in the body or `X-Trifold-Run-Id` header (invalid value or `callerPointId` without `runId`: `400`). For both mutations the server checks, in the write transaction, that the Run belongs to this Goal, is `running`, matches the caller's `activeRunId` and agrees with `callerPointId` if supplied. Missing, stopped, ended, superseded or mismatched Runs return `409`. Stop rather than retrying as a manual caller.
+- **Count current children, not attempts.** Worker spawns set `Point.spawnedByRunId` from the verified Run. Count all Points in this Goal with non-null lineage, including completed ones. At or above the limit, spawning returns `409 Auto-spawn limit reached`: call `ask-human` and stop. Zero blocks all new worker spawns. Links do not consume quota. Without a Run ID the endpoints handle manual edits, which do not consume quota or assign lineage.
+- **Audit.** Successful worker spawns and links append a `graph_op` to the caller's timeline and publish `run.event`. Its `targetPointId` identifies the child or link destination. Resolve the parent by finding the spawning Run in `runsByPoint`; it may no longer be in this snapshot after a move or deletion. Legacy Points have null lineage.
 
 **Pinning and archiving (V0.6).** Setting `Goal.archived` to `true` clears `Goal.pinned` and `Goal.autoAdvance` without stopping live workers. Setting `pinned: true` restores an archived Goal. Sending both `pinned: true` and `archived: true` returns 400. The server also rejects `autoAdvance: true` if the Goal is already archived or the request archives it. Restore first with `{"archived":false}` or `{"pinned":true}`, then explicitly enable auto-advance in a separate PATCH if authorized.
 
@@ -94,10 +101,10 @@ Allowed `GraphPatchOp` union (`server/src/core/graph.ts`):
 | `POST /api/points/:pointId/stop` | — | `200 { ok: true, point }`. Sends `SIGTERM` to detached process group (`-pid`), escalates to `SIGKILL` after 3s. Marks run `stopped`; reverts `running` point to prior `stale` or `pending`. |
 | `POST /api/points/:pointId/answer` | `{ answer, rerunPoint?: boolean }` | `200 { point, staledPointIds, run? }`. Appends decision to `prompt` and `conclusion` (`source: "human_edit"`), sets `lockedByHuman: true`, clears `pendingQuestion`/`staleReason`, bumps `version`, propagates `stale` downstream. If `rerunPoint: true`, immediately starts run (`resume` if `nativeSessionId` exists else `fresh`, delivered via updated `prompt` or `[SYNC DELTA]`); else sets status `done`. |
 | `GET /api/points/:pointId/session` | `?level=card\|index\|slice&from=0&limit=60&query=...&runId=...&callerPointId=...&maxChars=N&previewChars=N&eventIndex=I&includeRaw=true` | `200 SessionView`. `limit` clamped `1..200`; invalid budgets or indices return 400. See §2.3. When `callerPointId` is provided and differs from `pointId`, persists a `CrossReadRecord`, appends a `cross_read` event to caller's active run, and emits `session.cross_read` SSE. |
-| `POST /api/points/:pointId/agent/commit` | `{ summary, artifacts?, highlights?, runId? }` | `200 { point, staledPointIds }`. Requires a currently `running` Point with an active Run (and matching `runId` / `X-Trifold-Run-Id` when supplied; `trifold commit` sends `TRIFOLD_RUN_ID` automatically). Returns `409` for stopped, ended, already-committed, or superseded runs. Saves `conclusion` (`source: "agent_commit"`), clears the pending question, bumps the version, and propagates invalidation; returns `done` or `stale` as below. |
-| `POST /api/points/:pointId/agent/ask-human` | `{ question, options?, runId? }` | `200 { point }`. Marks `needs_human`, sets `pendingQuestion`, appends `graph_op` event. Returns `409` when `runId` / `X-Trifold-Run-Id` is supplied and no longer matches the active running Run (`trifold ask-human` sends `TRIFOLD_RUN_ID` automatically). |
+| `POST /api/points/:pointId/agent/commit` | `{ summary, artifacts?, highlights?, runId }` | `200 { point, staledPointIds }`. Requires `runId` (body or `X-Trifold-Run-Id`; `400` if omitted; `trifold commit` sends `TRIFOLD_RUN_ID` automatically) matching the currently `running` Point and active Run. Returns `409` for stopped, ended, already-committed, or superseded runs. Saves `conclusion` (`source: "agent_commit"`), clears the pending question, bumps the version, and propagates invalidation; returns `done` or `stale` as below. |
+| `POST /api/points/:pointId/agent/ask-human` | `{ question, options?, runId }` | `200 { point }`. Requires `runId` (body or `X-Trifold-Run-Id`; `400` if omitted; `trifold ask-human` sends `TRIFOLD_RUN_ID` automatically) matching the currently `running` Point and active Run. Marks `needs_human`, sets `pendingQuestion`, and appends a `graph_op` event; returns `409` for stopped, ended, or superseded runs. |
 
-**Completion and staleness (V0.4).** A run snapshots its point version and the ID → version map of its direct inputs at prompt compilation. Migration leaves unknown historical snapshots at `pointVersion: 0`, `upstreamVersions: {}` and untracked session versions at `null`. On stream extraction or explicit commit, the server checks the point version, dependency set, upstream versions and upstream `done` status in the same write transaction as the conclusion and downstream invalidation. Editing the Goal description/`cwd`, the Point's Task description, or the Point's own prompt while a run is active bumps the Point's version so the in-flight run finishes `stale` rather than `done`. If A changes while B runs in A → B → C, B keeps its result for audit but becomes `stale` with a reason. C stays blocked even with `includeStale: true`, and `autoAdvance` will not dispatch C. A successful process exit or HTTP 200 does **not** imply that B is ready for consumption. Inspect `point.status` and `staleReason`, resolve inputs and rerun B.
+**Completion and staleness (V0.4).** A run snapshots its point version and the ID → version map of its direct inputs at prompt compilation. Migration leaves unknown historical snapshots at `pointVersion: 0`, `upstreamVersions: {}` and untracked session versions at `null`. On stream extraction or explicit commit, the server checks the point version, dependency set, upstream versions and upstream `done` status in the same write transaction as the conclusion and downstream invalidation. Editing the Goal description/`cwd`, the Point's Task description, or the Point's own prompt while a run is active bumps the Point's version so the in-flight run finishes `stale` rather than `done`. Adding a new prerequisite edge into a completed Point (via `POST /edges`, `insertBefore`, or `add_edge`) immediately marks that Point and any completed descendants `stale`, blocking downstream readiness and `autoAdvance` until the new prerequisite and recomputed Point complete. If A changes while B runs in A → B → C, B keeps its result for audit but becomes `stale` with a reason. C stays blocked even with `includeStale: true`, and `autoAdvance` will not dispatch C. A successful process exit or HTTP 200 does **not** imply that B is ready for consumption. Inspect `point.status` and `staleReason`, resolve inputs and rerun B.
 
 Invalidation traverses pending nodes. It marks completed descendants stale but preserves a `needs_human` gate if any direct input is unfinished or if it is an untouched v1 gate (no active/last run and no conclusion). Check readiness before soliciting a decision.
 
@@ -148,11 +155,12 @@ Harness invocation flags (`server/src/harnesses/runner.ts`):
 
 ### 1.3 Operator Execution Pattern (Parallel Waves & Gates)
 
-**Automatic dispatch (V0.5).** After checking the graph and obtaining authorization for worker costs, use the web toggle or `PATCH /api/goals/:id` with `{"autoAdvance":true}`. The setting persists. Dispatch itself uses no model tokens; workers can be billable. The PATCH response confirms the setting, not that any run started.
+**Automatic dispatch (V0.8).** After checking the graph and obtaining authorization for worker costs, use the web toggle or `PATCH /api/goals/:id` with `{"autoAdvance":true}`. The setting persists. Dispatch itself uses no model tokens; workers can be billable. The PATCH response confirms the setting, not that any run started.
 
 - Sending `true`, a successful agent commit, a non-rerun human answer, or a worker exit leaving the Point `done` triggers a check. An early commit can start independent work, but downstream Points wait for their direct upstream processes to exit before inheriting a session. No polling or planner is involved. After graph edits alone, send `true` again to request a check.
 - Each check fills free slots up to **three live runs per Goal** with `pending` Points whose direct inputs are all `done`. It never automatically retries `stale` or `failed` Points.
-- Any `needs_human` or `failed` Point pauses **all** automatic starts in the Goal, even on independent branches. The flag stays on. Resolve all gates or rerun failed Points explicitly. An untouched future gate already marked `needs_human` also pauses dispatch: use manual waves for such graphs.
+- Any `failed` Point or active human gate pauses **all** automatic starts in the Goal, even on independent branches. The flag stays on. Resolve active gates or rerun failed Points explicitly.
+- [`isActiveHumanGate`](../server/src/core/graph.ts) checks only `needs_human` Points. An untouched gate (v1, no conclusion, active Run or last Run) activates when **all direct inputs** are `done`, immediately if there are none. Until then it permits upstream work. A touched gate, including a live worker's question, pauses immediately even with unfinished inputs.
 - Send `{"autoAdvance":false}` to disable further automatic starts. Neither disabling nor pausing stops active workers. Manual `run-ready` uses dependency readiness, not the automatic Goal-wide pause.
 
 **Operating sequence:**
@@ -167,6 +175,18 @@ Harness invocation flags (`server/src/harnesses/runner.ts`):
 6. **Recover failures / stale nodes**:
    - Inspect failure logs via `GET /api/points/:id/session?level=slice&from=0&limit=60` and `runsByPoint[pointId]`.
    - Re-run single point via `POST /api/points/:id/run` (`mode: "fresh"` or `"resume"`, optional `extraInstruction`), or batch re-run stale wave via `POST /api/goals/:id/run-ready` with `{ "includeStale": true }`.
+
+#### Self-evolving review
+
+Start with `P1 → Review → HumanGate`. Set the untouched gate to `needs_human` and check that at least two spawn slots remain. With authorized auto-advance, P1 and Review run before the gate. If Review finds no confirmed P0/P1 blocker, finish without spawning anything.
+
+For an authorized fix, **before finishing Review**:
+
+1. Spawn Fix with `--depends-on "$TRIFOLD_POINT_ID"`. Give it a narrow file scope and verification criteria. Save the returned `point.id` as `fixId`.
+2. Spawn DeltaReview with `--depends-on "$TRIFOLD_POINT_ID,$fixId" --insert-before "$gateId"`. Limit it to the fix and its direct effects. The original Review → HumanGate edge stays in place.
+3. Check the graph, then finish Review. Fix and DeltaReview run in order. Once both gate inputs are done, new starts pause for the human. Do not start another review loop (see [review limits](#35-review-limits)).
+
+Each spawn is atomic, not the pair. If the second hits the limit, use `ask-human` and report the existing Fix ID. Inspect the graph before resuming; do not spawn Fix twice.
 
 ### 1.4 KV-cache comparison
 
@@ -203,8 +223,8 @@ Only fresh prompts and imported prefixes get tool hints. If the Skill is detecte
 Every Point subprocess started by `HarnessRunner` receives:
 - `TRIFOLD_API_URL`: Control-plane HTTP base URL (e.g. `http://127.0.0.1:4319`)
 - `TRIFOLD_GOAL_ID`: Current Goal ID (`g_...`)
-- `TRIFOLD_POINT_ID`: Current Point ID (`p_...`) — automatically attached as `callerPointId` on `read-session` and target of `commit` / `ask-human`
-- `TRIFOLD_RUN_ID`: Current Run ID (`r_...`)
+- `TRIFOLD_POINT_ID`: Current Point ID (`p_...`) — automatically attached as `callerPointId` on `read-session`, `spawn-point` and `link`; target of `commit` / `ask-human`
+- `TRIFOLD_RUN_ID`: Current Run ID (`r_...`), forwarded as `runId` on `spawn-point`, `link`, `commit` and `ask-human`. CLI and MCP use the injected identities, not caller-supplied tool arguments.
 - `TRIFOLD_CLI`: Absolute path to `bin/trifold.mjs`
 
 ### 2.2 `$TRIFOLD_CLI` Command Contract
@@ -220,8 +240,8 @@ node "$TRIFOLD_CLI" read-session <pointId> [--level card|index|slice] [--from 0]
 node "$TRIFOLD_CLI" read-session <pointId> --event-index I [--max-chars N] [--include-raw]
 
 # 3. Dynamically spawn a child/follow-up Point in a Task
-#    --depends-on is COMMA-separated (id1,id2)
-node "$TRIFOLD_CLI" spawn-point --task <taskId> --title '...' --prompt '...' [--harness codex|agy] [--depends-on id1,id2]
+#    Add incoming and outgoing edges without removing existing dependencies.
+node "$TRIFOLD_CLI" spawn-point --task <taskId> --title '...' --prompt '...' [--harness codex|agy] [--depends-on id1,id2] [--insert-before id3,id4]
 
 # 4. Add a directed dependency edge (toPoint builds on fromPoint; fails 409 on cycle/duplicate)
 node "$TRIFOLD_CLI" link <fromPointId> <toPointId>
@@ -240,7 +260,7 @@ node "$TRIFOLD_CLI" serve
 ```
 
 Delimiter gotcha in CLI flags (`bin/trifold.mjs`):
-- Comma `,`: `--depends-on`, `--artifacts`
+- Comma `,`: `--depends-on`, `--insert-before`, `--artifacts`
 - Pipe `|`: `--options`, `--highlights`
 
 ### 2.3 Progressive L0 / L1 / L2 Session Zoom
@@ -271,10 +291,10 @@ MCP shares the exact `tools` registry and `callTool` dispatcher in `bin/trifold.
 | --- | --- | --- | --- |
 | `trifold_graph` | — | `goalId: string` | `TRIFOLD_API_URL` (opt), `TRIFOLD_GOAL_ID` (opt) |
 | `trifold_read_session` | `pointId: string` | `level: "card"\|"index"\|"slice"`, `from: int >= 0`, `limit: int 1..200`, `query: string`, `maxChars: int >= 1`, `eventIndex: int >= 0`, `includeRaw: boolean` | `TRIFOLD_POINT_ID` (opt, records cross-read if set) |
-| `trifold_spawn_point` | `taskId`, `title`, `prompt` | `goalId`, `harness: "codex"\|"agy"`, `dependsOn: string[]` | `TRIFOLD_GOAL_ID` (opt; auto-resolved via `taskId`) |
+| `trifold_spawn_point` | `taskId`, `title`, `prompt` | `goalId`, `harness: "codex"\|"agy"`, `dependsOn: string[]`, `insertBefore: string[]` | `TRIFOLD_GOAL_ID` (opt; auto-resolved via `taskId`) |
 | `trifold_link_points` | `fromPointId`, `toPointId` | `goalId` | `TRIFOLD_GOAL_ID` (opt; auto-resolved via `fromPointId`) |
-| `trifold_ask_human` | `question: string` | `options: string[]` | `TRIFOLD_POINT_ID` (**required**) |
-| `trifold_commit` | `summary: string` | `artifacts: string[]`, `highlights: string[]` | `TRIFOLD_POINT_ID` (**required**) |
+| `trifold_ask_human` | `question: string` | `options: string[]` | `TRIFOLD_POINT_ID`, `TRIFOLD_RUN_ID` (**required**) |
+| `trifold_commit` | `summary: string` | `artifacts: string[]`, `highlights: string[]` | `TRIFOLD_POINT_ID`, `TRIFOLD_RUN_ID` (**required**) |
 
 ### 2.5 Worker Completion & Lock Rules
 
@@ -335,7 +355,7 @@ Note: Frontend-only edits (`web/**`) require `npm run build:web` to update `dist
 
 Run `npm run build:web && npm run verify:ui` for **every change under `web/**`**. CI runs this gate after the production build. Install Chrome or Chromium on the host. Set `CHROME_PATH` to its executable if it is not in the standard macOS location or on `PATH`.
 
-The check serves `dist/web` on ephemeral loopback ports with disposable data and a fresh Chrome profile. It exercises the canvas, sidebar, drawers, session paging, views and dialogs at 1440×900, 1080×760 and 390×844. Synthetic sessions in a temporary home exercise import filtering, directory grouping, preview edits and commit. The gate verifies the active canvas, sidebar and persisted Points. It also checks Markdown and math rendering, button and panel geometry, console errors, uncaught exceptions and network failures. No live server, personal native sessions or paid runs are required.
+The check serves `dist/web` on ephemeral loopback ports with disposable data and a fresh Chrome profile. It exercises the canvas, sidebar, drawers, session paging, views and dialogs at 1440×900, 1080×760 and 390×844. It verifies quota persistence, the spawned Point badge, parent and event navigation, and the fallback when the parent leaves the Goal. Synthetic sessions in a temporary home exercise import filtering, directory grouping, preview edits and commit. The gate also checks Markdown and math rendering, button and panel geometry, console errors, uncaught exceptions and network failures. No live server, personal native sessions or paid runs are required.
 
 On failure, report the viewport, UI state, selector and measured dimensions. If the execution sandbox blocks Chrome, run the same gate on a capable host before sign-off; a syntax check or unit test cannot substitute for browser verification.
 
