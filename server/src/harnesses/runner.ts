@@ -241,6 +241,10 @@ async function execute(
   if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
+  if (harness === 'agy' && !planning && args.permissionMode !== 'full-access' && args.env?.TRIFOLD_SSH_TARGET) {
+    throw new Error("AGY's sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. " +
+      'Use another harness, or choose full access in Settings (permissionMode: full-access).');
+  }
   const bin = harness === 'codex' ? resolveCodexBin() : resolveAgyBin();
   if (!bin) throw new Error(`${harness} executable not found`);
   const env: NodeJS.ProcessEnv = { ...process.env, ...args.env, PATH: harnessPath(bin) };

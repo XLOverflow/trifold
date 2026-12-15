@@ -1992,4 +1992,14 @@ send({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringi
   assert.ok(sshCalls[1].includes('BatchMode=yes'));
   assert.ok(sshCalls[1].includes('--'));
   assert.equal(sshCalls[1][sshCalls[1].indexOf('--') + 1], 'devbox');
+
+  // AGY's sandbox blocks SSH, so a limited worker stops before it spends tokens.
+  const agyPoint = store.createPoint({ goalId: okGoal.id, taskId: okTask.id, title: 'A', prompt: 'Check', harness: 'agy' }).point;
+  const refused = new Promise<void>(resolve => {
+    const orig = bus.publish.bind(bus);
+    bus.publish = ev => { orig(ev); if (ev.type === 'run.completed' && ev.pointId === agyPoint.id) resolve(); };
+  });
+  await runner.startPointRun({ pointId: agyPoint.id });
+  await refused;
+  assert.match(store.listRunsForPoint(agyPoint.id)[0].error!, /sandbox blocks SSH.*permissionMode: full-access/);
 });
