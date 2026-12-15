@@ -40,6 +40,7 @@ import {
   getErrorMessage,
   importNativeSession,
   movePoint,
+  pickDirectory,
   planGoal,
   runPoint,
   runReadyPoints,
@@ -128,7 +129,9 @@ export function App() {
   const [importMode, setImportMode] = useState<ImportMode | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  const [previewPlan, setPreviewPlan] = useState<PlanResult | null>(null);
+  // Planning can outlive a goal switch, so a preview belongs to the goal it was made for.
+  const [preview, setPreview] = useState<{ goalId: string; plan: PlanResult } | null>(null);
+  const previewPlan = preview?.goalId === selectedGoalId ? preview.plan : null;
   const [planning, setPlanning] = useState(false);
   const [applyingPreview, setApplyingPreview] = useState(false);
   const [runningReady, setRunningReady] = useState(false);
@@ -213,7 +216,6 @@ export function App() {
     setSelectedPointId(null);
     setJumpBackStack([]);
     setFocusedTaskId(null);
-    setPreviewPlan(null);
     setSnapshot(null);
     setGraphError(null);
     if (selectedGoalId) void refreshGraph(selectedGoalId);
@@ -289,7 +291,7 @@ export function App() {
         return;
       }
       if (previewPlan) {
-        setPreviewPlan(null);
+        setPreview(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -615,6 +617,16 @@ export function App() {
     },
   ) => {
     if (!selectedGoalId) return;
+    const unfinished = edges
+      .filter((e) => e.toPointId === pointId)
+      .map((e) => pointsById.get(e.fromPointId))
+      .filter((p) => p && p.status !== 'done');
+    if (
+      unfinished.length > 0 &&
+      !window.confirm(
+        `以下上游还没完成：\n${unfinished.map((p) => `· ${p?.title}`).join('\n')}\n\n现在运行会消耗额度，且结果会被标为过期。仍要运行吗？`,
+      )
+    ) return;
     try {
       await runPoint(pointId, body);
       await refreshGraph(selectedGoalId, { silent: true });
@@ -690,14 +702,19 @@ export function App() {
 
   const handlePlan = async (instruction: string, harness: HarnessKind) => {
     if (!selectedGoalId) return;
+    const goalId = selectedGoalId;
+    const goalTitle = goals.find((g) => g.id === goalId)?.title;
     setPlanning(true);
     try {
-      const result = await planGoal(selectedGoalId, {
+      const result = await planGoal(goalId, {
         instruction,
         harness,
         apply: false,
       });
-      setPreviewPlan(result);
+      setPreview({ goalId, plan: result });
+      if (goalId !== currentGoalId.current) {
+        pushToast(`「${goalTitle}」的改动预览已生成，切回该目标查看`);
+      }
     } catch (err) {
       pushToast(`规划失败：${getErrorMessage(err)}`, 'error');
     } finally {
@@ -708,17 +725,20 @@ export function App() {
   // Apply the exact reviewed GraphPatchOp list atomically via the lock-sovereign server owner
   const handleApplyPreview = async (plan: PlanResult) => {
     if (!selectedGoalId || applyingPreview) return;
+    const goalId = selectedGoalId;
     setApplyingPreview(true);
     try {
-      const res = await applyGoalPatch(selectedGoalId, {
+      const res = await applyGoalPatch(goalId, {
         ops: plan.ops,
         reason: plan.summary ? `应用规划预览: ${plan.summary.slice(0, 60)}` : '应用图谱改动预览',
       });
-      setPreviewPlan(null);
-      if (res.snapshot) {
+      setPreview(null);
+      if (goalId !== currentGoalId.current) {
+        // Switching back reloads this goal's graph.
+      } else if (res.snapshot) {
         setSnapshot(res.snapshot);
       } else {
-        await refreshGraph(selectedGoalId, { silent: true });
+        await refreshGraph(goalId, { silent: true });
       }
       pushToast(
         res.staledPointIds.length > 0
@@ -999,13 +1019,15 @@ export function App() {
             readyCount={readyCount}
             staleCount={staleCount}
             pointsById={pointsById}
+            edges={edges}
             previewPlan={previewPlan}
             planning={planning}
             applyingPreview={applyingPreview}
             runningReady={runningReady}
             onPlan={handlePlan}
             onApplyPreview={handleApplyPreview}
-            onDismissPreview={() => setPreviewPlan(null)}
+            onDismissPreview={() => setPreview(null)}
+            onOpenInbox={() => setActiveView('inbox')}
             onOpenCreatePoint={() =>
               setCreatePointModal({ open: true, taskId: focusedTaskId })
             }
@@ -1250,15 +1272,26 @@ function EmptyGoalWorkspace({
   const [cwd, setCwd] = useState('');
   const [description, setDescription] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [pickError, setPickError] = useState<string | null>(null);
+
+  const handlePick = async () => {
+    setPickError(null);
+    try {
+      const { path } = await pickDirectory(cwd.trim() || undefined);
+      if (path) setCwd(path);
+    } catch (err) {
+      setPickError(getErrorMessage(err));
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim() || submitting) return;
+    if (!title.trim() || !cwd.trim() || submitting) return;
     setSubmitting(true);
     try {
       await onCreateGoal({
         title: title.trim(),
-        cwd: cwd.trim() || undefined,
+        cwd: cwd.trim(),
         description: description.trim() || undefined,
       });
     } finally {
@@ -1336,16 +1369,27 @@ function EmptyGoalWorkspace({
               color: 'var(--color-body)',
             }}
           >
-            工作目录 cwd（可选）
+            工作目录（Agent 会在这里读写文件）
           </label>
-          <input
-            id="empty-goal-cwd"
-            className="tf-input tf-mono"
-            style={{ fontSize: 'var(--text-caption)' }}
-            placeholder="/path/to/workspace"
-            value={cwd}
-            onChange={(e) => setCwd(e.target.value)}
-          />
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <input
+              id="empty-goal-cwd"
+              className="tf-input tf-mono"
+              style={{ fontSize: 'var(--text-caption)', flex: 1, minWidth: 0 }}
+              placeholder="/path/to/workspace"
+              value={cwd}
+              onChange={(e) => setCwd(e.target.value)}
+              required
+            />
+            <button type="button" className="tf-btn" onClick={() => void handlePick()}>
+              选择文件夹
+            </button>
+          </div>
+          {pickError && (
+            <div role="alert" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-danger)' }}>
+              {pickError}
+            </div>
+          )}
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
@@ -1373,7 +1417,7 @@ function EmptyGoalWorkspace({
           <button
             type="submit"
             className="tf-btn tf-btn-primary"
-            disabled={!title.trim() || submitting}
+            disabled={!title.trim() || !cwd.trim() || submitting}
           >
             {submitting ? (
               <Loader2 size={14} className="animate-spin" />
