@@ -36,7 +36,7 @@ const { values: opt } = parseArgs({ options: {
   'max-tokens': { type: 'string' }, 'max-usd': { type: 'string' }, out: { type: 'string' },
 } });
 const { harness, effort, model = 'default', stub } = opt;
-const first = Number(opt.first ?? (stub ? 1 : 301)), trials = Number(opt.trials ?? (stub ? 3 : 1));
+const first = Number(opt.first ?? (stub ? 1 : 301)), trials = Number(opt.trials ?? (stub ? 4 : 1));
 const repeats = Number(opt.repeats);
 const limit = Number(opt['max-tokens'] ?? (stub ? 100000 : NaN));
 const dollars = Number(opt['max-usd'] ?? (stub ? 1 : NaN));
@@ -96,7 +96,7 @@ function inspect(text) {
 async function trialRun(trial, repeat) {
   const meta = { benchmark: 'handoff', trial, repeat, taskType: 'checkout', commit, harness, harnessVersion,
     model, effort, stub: Boolean(stub) };
-  if (stub) meta.scenario = process.env.BENCH_SCENARIO = ['complete', 'fixed', 'unfixed'][(trial - first) % 3];
+  if (stub) meta.scenario = process.env.BENCH_SCENARIO = ['complete', 'fixed', 'unfixed', 'source'][(trial - first) % 4];
   const dir = join(out, String(trial), String(repeat));
   mkdirSync(dir, { recursive: true });
 
@@ -149,11 +149,11 @@ async function trialRun(trial, repeat) {
     return { seed, createAnswer: () => create('Remediate', answer, [seed.pointId]) };
   }
 
-  function record(arm, seed, initial, final = initial) {
+  function record(arm, seed, initial, final = initial, asked) {
     const { text, ...call } = final;
     const issues = inspect(text);
     const result = score(trial, text);
-    const path = final === initial ? [seed, initial] : [seed, initial, final];
+    const path = final === initial ? [seed, initial] : [seed, initial, asked, final].filter(Boolean);
     const row = { ...call, arm, ...result, issues, error: call.error ?? (result.pass ? null : 'Incorrect: ' + result.wrongKeys.join(', ')),
       initialRunId: initial.runId, runIds: path.map(c => c.runId), startedAt: seed.startedAt, ...totals(path) };
     appendRecord(join(out, 'results.jsonl'), row);
@@ -173,7 +173,7 @@ async function trialRun(trial, repeat) {
   const initial = await execute('contract', id, { mode: 'fresh' }, 'fresh');
   const issues = record('contract', told.seed, initial);
   if (initial.runStatus !== 'done' || !initial.sessionId) throw Error(initial.error || 'No resumable first answer');
-  let retry = initial;
+  let retry = initial, ask = initial, asked;
   if (issues.length) {
     const repair = await execute('repair', id, { mode: 'resume', extraInstruction:
       'Missing or malformed: ' + issues.join(', ') + '. Return the complete corrected JSON only. Never guess.' }, 'resume_self');
@@ -181,8 +181,15 @@ async function trialRun(trial, repeat) {
     record('repair', told.seed, initial, repair);
     retry = await execute('retry', id, { mode: 'fresh' }, 'fresh', initial);
     if (retry.sessionId === initial.sessionId) throw Error('Retry reused the original session');
+    // Last, because it replaces the card the other arms read.
+    asked = await execute('ask-source', told.seed.pointId, { mode: 'resume', extraInstruction:
+      'The next engineer could not fill these fields: ' + issues.join(', ') + '. The evidence has rotated away: use only what you already read, ' +
+      'no tools. Reply only with the complete corrected HANDOFF line covering every field. Use null for a value you never saw. Never guess.' }, 'resume_self');
+    if (asked.runStatus !== 'done' || asked.sessionId !== told.seed.sessionId) throw Error(asked.error || 'Source lost its session');
+    ask = await execute('ask', id, { mode: 'fresh' }, 'fresh');
   } else record('repair', told.seed, initial);
   record('retry', told.seed, initial, retry);
+  record('ask', told.seed, initial, ask, asked);
 }
 
 function report() {

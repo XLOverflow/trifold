@@ -32,12 +32,12 @@ export function stub(harness, args, prompt) {
   const parent = claude ? args[args.indexOf('--resume') + 1] : args.at(-2);
   const id = resume ? parent : randomUUID();
   const session = key => join(process.env.HOME, key + '.json');
-  const scenario = process.env.BENCH_SCENARIO;
+  const { BENCH_SCENARIO: scenario, BENCH_STEP: step } = process.env;
   let text;
   if (prompt.includes('Read every file in evidence/')) {
     const notes = investigate();
     writeFileSync(session(id), JSON.stringify(notes));
-    if (!prompt.includes('HANDOFF')) delete notes.canary_port;
+    if (!prompt.includes('HANDOFF') || scenario === 'source') delete notes.canary_port;
     text = 'HANDOFF ' + Object.entries(notes).map(([k, v]) => k + '=' + v).join(' ');
   } else {
     const notes = fork || resume ? JSON.parse(readFileSync(session(parent), 'utf8'))
@@ -45,10 +45,10 @@ export function stub(harness, args, prompt) {
     if (resume) assert.match(prompt, /Additional instruction: .*canary_port/);
     if (!fork && !resume) assert.match(prompt, /Upstream L0 cards/);
     writeFileSync(session(id), JSON.stringify(notes));
-    if (!fork && (scenario === 'unfixed' || (scenario === 'fixed' && !resume && process.env.BENCH_STEP !== 'retry'))) {
+    if (step !== 'ask-source' && !fork && (scenario === 'unfixed' || (scenario === 'fixed' && !resume && !['retry', 'ask'].includes(step)))) {
       notes.canary_port = null;
     }
-    text = JSON.stringify(notes);
+    text = step === 'ask-source' ? 'HANDOFF ' + Object.entries(notes).map(([k, v]) => k + '=' + v).join(' ') : JSON.stringify(notes);
   }
   if (claude) {
     emit({ type: 'system', subtype: 'init', session_id: id });

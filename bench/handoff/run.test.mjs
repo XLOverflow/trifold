@@ -62,24 +62,24 @@ function run(t, ...args) {
   return { out, result, calls: rows(join(out, 'calls.jsonl')), summary: JSON.parse(read(join(out, 'summary.json'))) };
 }
 
-for (const harness of ['codex', 'claude']) test(harness + ' pairs five arms on three scenarios through the snapshot', t => {
+for (const harness of ['codex', 'claude']) test(harness + ' pairs six arms on four scenarios through the snapshot', t => {
   const { result, out, calls, summary } = run(t, '--harness', harness, '--effort', 'medium');
   assert.equal(result.status, 0, result.stderr);
   const results = rows(join(out, 'results.jsonl'));
-  assert.equal(results.length, 15);
-  assert.equal(new Set(calls.map(c => c.runId)).size, 19);
-  assert.equal(summary.calls, 19);
-  assert.equal(summary.usage.inputTokens, 190);
-  assert.equal(summary.usage.outputTokens, 38);
+  assert.equal(results.length, 24);
+  assert.equal(new Set(calls.map(c => c.runId)).size, 32);
+  assert.equal(summary.calls, 32);
+  assert.equal(summary.usage.inputTokens, 320);
+  assert.equal(summary.usage.outputTokens, 64);
   assert.equal(summary.usage.costUsd === null, harness === 'codex');
   for (const c of calls) {
     assert.equal(c.effort, 'medium');
     assert.ok(read(join(out, c.eventsPath)).length);
     assert.ok(read(join(out, c.promptPath)).length);
   }
-  for (const trial of [1, 2, 3]) {
+  for (const trial of [1, 2, 3, 4]) {
     const byArm = Object.fromEntries(results.filter(r => r.trial === trial).map(r => [r.arm, r]));
-    const { card, fork, contract, repair, retry } = byArm;
+    const { card, fork, contract, repair, retry, ask } = byArm;
     assert.equal(card.status, 'done');
     assert.equal(card.pass, false);
     assert.equal(fork.pass, true);
@@ -88,10 +88,16 @@ for (const harness of ['codex', 'claude']) test(harness + ' pairs five arms on t
     assert.equal(contract.pass, trial === 1);
     for (const r of [repair, retry]) {
       assert.deepEqual(r.runIds.slice(0, 2), contract.runIds);
-      assert.equal(r.pass, trial !== 3);
+      assert.equal(r.pass, trial < 3);
       assert.equal(r.runIds.length, trial === 1 ? 2 : 3);
     }
+    // Only asking the source can recover a value the card never had (trial 4).
+    assert.equal(ask.pass, trial !== 3);
+    assert.equal(ask.runIds.length, trial === 1 ? 2 : 4);
     if (trial === 1) continue;
+    const asked = calls.find(c => c.trial === trial && c.step === 'ask-source');
+    assert.equal(asked.sessionId, calls.find(c => c.trial === trial && c.step === 'contract-seed').sessionId);
+    assert.ok(!read(join(out, asked.promptPath)).includes(workload(trial).facts.canary_port));
     assert.equal(repair.strategy, 'resume_self');
     assert.equal(repair.sessionId, contract.sessionId);
     assert.notEqual(retry.sessionId, contract.sessionId);
@@ -101,8 +107,8 @@ for (const harness of ['codex', 'claude']) test(harness + ' pairs five arms on t
     assert.ok(!feedback.includes(workload(trial).facts.canary_port));
   }
   const initial = summary.arms.find(a => a.arm === 'contract');
-  assert.equal(initial.passRate, 1 / 3);
-  assert.equal(initial.wrongDoneRate, 2 / 3);
+  assert.equal(initial.passRate, 1 / 4);
+  assert.equal(initial.wrongDoneRate, 3 / 4);
   assert.equal(initial.falseBlockRate, 0);
 });
 
