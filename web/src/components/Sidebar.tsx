@@ -117,6 +117,67 @@ function GoalAction({ icon: Icon, label, onClick, disabled }: {
   );
 }
 
+const reuseConfig = `  ControlMaster auto
+  ControlPath ~/.ssh/tf-%C
+  ControlPersist 5m`;
+
+function SshConnectionTest({ sshTarget, remoteCwd }: GoalRemoteConfig) {
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState<SshTestResult | null>(null);
+  const [copyLabel, setCopyLabel] = useState('复制配置');
+
+  async function testConnection() {
+    setTesting(true);
+    setResult(null);
+    setCopyLabel('复制配置');
+    try {
+      setResult(await testSshConnection({ sshTarget, remoteCwd }));
+    } catch (err) {
+      setResult({ ok: false, sshTarget, remoteCwd, error: getErrorMessage(err), latencyMs: 0 });
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  async function copyConfig() {
+    try {
+      await navigator.clipboard.writeText(reuseConfig);
+      setCopyLabel('已复制');
+    } catch {
+      setCopyLabel('请手动复制');
+    }
+  }
+
+  return (
+    <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)', overflowWrap: 'anywhere' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+        <button type="button" className="tf-btn tf-btn-sm"
+          disabled={!sshTarget || !remoteCwd || testing} onClick={testConnection}>
+          {testing ? '测试中…' : '测试连接'}
+        </button>
+        {result?.ok && (
+          <span className="tf-mono" title={result.resolvedRemoteCwd}>已连通 ({result.latencyMs}ms)</span>
+        )}
+      </div>
+      {result && !result.ok && <div style={{ color: 'var(--color-danger)' }}>{result.error}</div>}
+      {result?.reuse === 'available' && (result.latencyMs >= 1000
+        ? '主连接可用。本次较慢，可再测一次对比。' : '主连接可用')}
+      {result?.reuse === 'configured' && '已配置复用，未确认主连接。请检查 ControlPath 目录和权限。'}
+      {result?.reuse === 'unknown' && '无法检测 SSH 复用配置。'}
+      {result?.reuse === 'disabled' && (
+        <details style={{ marginTop: 4 }}>
+          <summary style={{ cursor: 'pointer' }}>未启用自动复用 · 查看配置</summary>
+          将以下选项放在 ~/.ssh/config 对应 Host 段开头，再测试两次对比耗时。
+          <pre className="tf-mono" style={{ whiteSpace: 'pre-wrap', userSelect: 'text', margin: '4px 0' }}>
+            {reuseConfig}
+          </pre>
+          <button type="button" className="tf-btn tf-btn-sm" onClick={copyConfig}>{copyLabel}</button>
+        </details>
+      )}
+    </div>
+  );
+}
+
 export function Sidebar({
   open,
   onCloseMobile,
@@ -154,8 +215,6 @@ export function Sidebar({
   const [pickingDirTarget, setPickingDirTarget] = useState<'new' | 'edit' | null>(null);
   const [pickDirError, setPickDirError] = useState<string | null>(null);
   const [sshHosts, setSshHosts] = useState<SshHostEntry[]>([]);
-  const [testingSshTarget, setTestingSshTarget] = useState<'new' | 'edit' | null>(null);
-  const [sshTestResult, setSshTestResult] = useState<{ target: 'new' | 'edit'; result: SshTestResult } | null>(null);
 
   const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
   const [editGoalTitle, setEditGoalTitle] = useState('');
@@ -217,32 +276,6 @@ export function Sidebar({
     }
   };
 
-  const handleTestSsh = async (target: 'new' | 'edit') => {
-    if (testingSshTarget) return;
-    const sshTarget = (target === 'new' ? goalSshTarget : editGoalSshTarget).trim();
-    const remoteCwd = (target === 'new' ? goalRemoteCwd : editGoalRemoteCwd).trim();
-    if (!sshTarget || !remoteCwd) return;
-    setTestingSshTarget(target);
-    setSshTestResult(null);
-    try {
-      const result = await testSshConnection({ sshTarget, remoteCwd });
-      setSshTestResult({ target, result });
-    } catch (err) {
-      setSshTestResult({
-        target,
-        result: {
-          ok: false,
-          sshTarget,
-          remoteCwd,
-          error: getErrorMessage(err),
-          latencyMs: 0,
-        },
-      });
-    } finally {
-      setTestingSshTarget(null);
-    }
-  };
-
   const handleSubmitGoal = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = goalTitle.trim();
@@ -267,7 +300,6 @@ export function Sidebar({
       setGoalSshTarget('');
       setGoalCustomSsh(false);
       setGoalRemoteCwd('');
-      setSshTestResult(null);
       setShowNewGoal(false);
     } finally {
       setCreatingGoal(false);
@@ -302,7 +334,6 @@ export function Sidebar({
     setEditGoalSshTarget(g.remote?.sshTarget ?? '');
     setEditGoalCustomSsh(false);
     setEditGoalRemoteCwd(g.remote?.remoteCwd ?? '');
-    setSshTestResult(null);
     if (g.remote) {
       void loadSshHosts().then((hosts) => {
         if (g.remote && hosts.length > 0 && !hosts.some((h) => h.alias === g.remote!.sshTarget)) {
@@ -329,7 +360,6 @@ export function Sidebar({
         remote: isSsh ? { sshTarget, remoteCwd } : null,
       });
       setEditingGoalId(null);
-      setSshTestResult(null);
     } finally {
       setSavingGoal(false);
     }
@@ -551,7 +581,6 @@ export function Sidebar({
                     style={{ height: 24, fontSize: 'var(--text-caption)', justifyContent: 'center' }}
                     onClick={() => {
                       setGoalWorkspaceMode('local');
-                      setSshTestResult(null);
                     }}
                   >
                     本地目录
@@ -611,7 +640,6 @@ export function Sidebar({
                         aria-label="SSH 目标"
                         value={goalSshTarget}
                         onChange={(e) => {
-                          setSshTestResult(null);
                           if (e.target.value === '__custom__') {
                             setGoalCustomSsh(true);
                             setGoalSshTarget('');
@@ -640,10 +668,7 @@ export function Sidebar({
                           placeholder="SSH 目标 (alias 或 user@host)"
                           aria-label="SSH 目标"
                           value={goalSshTarget}
-                          onChange={(e) => {
-                            setGoalSshTarget(e.target.value);
-                            setSshTestResult(null);
-                          }}
+                          onChange={(e) => setGoalSshTarget(e.target.value)}
                           required
                         />
                         {sshHosts.length > 0 && (
@@ -654,7 +679,6 @@ export function Sidebar({
                             onClick={() => {
                               setGoalCustomSsh(false);
                               setGoalSshTarget('');
-                              setSshTestResult(null);
                             }}
                           >
                             列表
@@ -668,36 +692,14 @@ export function Sidebar({
                       placeholder="远端目录 (/path/to/repo)"
                       aria-label="远端目录"
                       value={goalRemoteCwd}
-                      onChange={(e) => {
-                        setGoalRemoteCwd(e.target.value);
-                        setSshTestResult(null);
-                      }}
+                      onChange={(e) => setGoalRemoteCwd(e.target.value)}
                       required
                     />
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                      <button
-                        type="button"
-                        className="tf-btn tf-btn-sm"
-                        disabled={!goalSshTarget.trim() || !goalRemoteCwd.trim() || testingSshTarget !== null}
-                        onClick={() => void handleTestSsh('new')}
-                      >
-                        {testingSshTarget === 'new' ? '测试中…' : '测试连接'}
-                      </button>
-                      {sshTestResult?.target === 'new' && sshTestResult.result.ok && (
-                        <span
-                          className="tf-mono tf-clamp-1"
-                          title={sshTestResult.result.resolvedRemoteCwd}
-                          style={{ fontSize: 'var(--text-caption)', color: 'var(--color-ink)', minWidth: 0 }}
-                        >
-                          已连通 ({sshTestResult.result.latencyMs}ms)
-                        </span>
-                      )}
-                    </div>
-                    {sshTestResult?.target === 'new' && !sshTestResult.result.ok && (
-                      <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-danger)', wordBreak: 'break-word' }}>
-                        {sshTestResult.result.error}
-                      </div>
-                    )}
+                    <SshConnectionTest
+                      key={JSON.stringify([goalSshTarget, goalRemoteCwd])}
+                      sshTarget={goalSshTarget.trim()}
+                      remoteCwd={goalRemoteCwd.trim()}
+                    />
                     {health?.settings?.permissionMode !== 'full-access' && (
                       <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
                         建议在左下角「设置」开启完全权限，便于本机 CLI 访问 SSH 密钥。
@@ -801,7 +803,6 @@ export function Sidebar({
                             style={{ height: 24, fontSize: 'var(--text-caption)', justifyContent: 'center' }}
                             onClick={() => {
                               setEditGoalWorkspaceMode('local');
-                              setSshTestResult(null);
                             }}
                           >
                             本地目录
@@ -864,7 +865,6 @@ export function Sidebar({
                                 aria-label="SSH 目标"
                                 value={editGoalSshTarget}
                                 onChange={(e) => {
-                                  setSshTestResult(null);
                                   if (e.target.value === '__custom__') {
                                     setEditGoalCustomSsh(true);
                                     setEditGoalSshTarget('');
@@ -893,10 +893,7 @@ export function Sidebar({
                                   placeholder="SSH 目标 (alias 或 user@host)"
                                   aria-label="SSH 目标"
                                   value={editGoalSshTarget}
-                                  onChange={(e) => {
-                                    setEditGoalSshTarget(e.target.value);
-                                    setSshTestResult(null);
-                                  }}
+                                  onChange={(e) => setEditGoalSshTarget(e.target.value)}
                                   required
                                 />
                                 {sshHosts.length > 0 && (
@@ -907,7 +904,6 @@ export function Sidebar({
                                     onClick={() => {
                                       setEditGoalCustomSsh(false);
                                       setEditGoalSshTarget('');
-                                      setSshTestResult(null);
                                     }}
                                   >
                                     列表
@@ -921,36 +917,14 @@ export function Sidebar({
                               placeholder="远端目录 (/path/to/repo)"
                               aria-label="远端目录"
                               value={editGoalRemoteCwd}
-                              onChange={(e) => {
-                                setEditGoalRemoteCwd(e.target.value);
-                                setSshTestResult(null);
-                              }}
+                              onChange={(e) => setEditGoalRemoteCwd(e.target.value)}
                               required
                             />
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                              <button
-                                type="button"
-                                className="tf-btn tf-btn-sm"
-                                disabled={!editGoalSshTarget.trim() || !editGoalRemoteCwd.trim() || testingSshTarget !== null}
-                                onClick={() => void handleTestSsh('edit')}
-                              >
-                                {testingSshTarget === 'edit' ? '测试中…' : '测试连接'}
-                              </button>
-                              {sshTestResult?.target === 'edit' && sshTestResult.result.ok && (
-                                <span
-                                  className="tf-mono tf-clamp-1"
-                                  title={sshTestResult.result.resolvedRemoteCwd}
-                                  style={{ fontSize: 'var(--text-caption)', color: 'var(--color-ink)', minWidth: 0 }}
-                                >
-                                  已连通 ({sshTestResult.result.latencyMs}ms)
-                                </span>
-                              )}
-                            </div>
-                            {sshTestResult?.target === 'edit' && !sshTestResult.result.ok && (
-                              <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-danger)', wordBreak: 'break-word' }}>
-                                {sshTestResult.result.error}
-                              </div>
-                            )}
+                            <SshConnectionTest
+                              key={JSON.stringify([editGoalSshTarget, editGoalRemoteCwd])}
+                              sshTarget={editGoalSshTarget.trim()}
+                              remoteCwd={editGoalRemoteCwd.trim()}
+                            />
                           </div>
                         )}
                         <div
@@ -965,7 +939,6 @@ export function Sidebar({
                             className="tf-btn tf-btn-sm tf-btn-ghost"
                             onClick={() => {
                               setEditingGoalId(null);
-                              setSshTestResult(null);
                             }}
                           >
                             取消

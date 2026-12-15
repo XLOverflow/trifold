@@ -26,7 +26,18 @@ All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), 
 | `POST /api/native-sessions/commit-goals` | `{ goals: OrganizedGoalDraft[], sessions: OrganizeSessionItem[] }` | `201 CommitOrganizedGoalsResult` — one transaction for the entire batch. |
 | `POST /api/system/pick-directory` | `{ initialPath? }` | `200 { path, cancelled }` via native OS folder picker (`501` if unavailable in headless/unsupported environment). |
 | `GET /api/system/ssh-hosts` | — | `200 { hosts: Array<{ alias, hostName?, user? }> }` parsed read-only from `~/.ssh/config` and `Include` files (skips wildcard patterns; never reads keys). |
-| `POST /api/system/test-ssh` | `{ sshTarget, remoteCwd }` | `200 SshTestResult` (`ok`, `sshTarget`, `remoteCwd`, `resolvedRemoteCwd?`, `error?`, `latencyMs`). Validates target/path (`400` on invalid input) and runs non-interactive `ssh -o BatchMode=yes -o ConnectTimeout=5 -- <sshTarget> "cd ... && pwd"`. |
+| `POST /api/system/test-ssh` | `{ sshTarget, remoteCwd }` | `200 SshTestResult` (`ok`, `sshTarget`, `remoteCwd`, `resolvedRemoteCwd?`, `error?`, `latencyMs`, `reuse?`). Validates target/path (`400` on invalid input) and runs non-interactive `ssh -o BatchMode=yes -o ConnectTimeout=5 -- <sshTarget> "cd ... && pwd"`. |
+
+#### SSH connection reuse
+
+**Test connection** checks the directory first. Its latency includes the SSH command but excludes the following local diagnostics. On success Trifold checks effective settings with `ssh -G` and, when a control path exists, the master with `ssh -O check`. Run pre-flight skips both probes.
+
+- `available`: a master answered **after** the directory check. The check may have created it; test again to measure a warm command.
+- `configured`: automatic persistence is configured but no master was confirmed. Check the socket directory and permissions.
+- `disabled`: no automatic persistent reuse detected. To opt in, use the sidebar’s copy button and put the options at the start of the matching host-specific block in `~/.ssh/config`. This affects other clients using that host too. The suggested master expires after five idle minutes.
+- `unknown`: the effective configuration could not be read. This does not fail a successful workspace check.
+
+Trifold does not edit SSH configuration or replay remote commands. Batch independent read-only checks in one SSH invocation when practical.
 
 #### Native session organization
 

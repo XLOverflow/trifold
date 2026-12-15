@@ -500,7 +500,13 @@ async function inspectPage(fixture, width, height) {
     choose(newGoalForm + ' select[aria-label="SSH 目标"]', 'devbox');
     setVal($(newGoalForm + ' input[aria-label="远端目录"]'), '/srv/repo');
     await click(newGoalForm + ' button', '测试连接');
-    await audit('ssh connection tested', () => !!find(newGoalForm, '已连通'));
+    await audit('ssh connection tested', () => !!find(newGoalForm, '已连通') && !!find(newGoalForm, '未启用自动复用'));
+    await click(newGoalForm + ' summary', '未启用自动复用');
+    await audit('ssh reuse guidance', () => !!find(newGoalForm + ' pre', 'ControlMaster auto') &&
+      !!find(newGoalForm + ' button', '复制配置'));
+    setVal($(newGoalForm + ' input[aria-label="远端目录"]'), '/srv/repo/');
+    await audit('ssh diagnostics reset', () => !find(newGoalForm, '已连通'));
+    setVal($(newGoalForm + ' input[aria-label="远端目录"]'), '/srv/repo');
     await click(newGoalForm + ' button[type="submit"]', '创建');
     await audit('remote ssh goal created', () => !$(newGoalForm) &&
       !!$(nav + ' [aria-label="远端 SSH 目标"]') &&
@@ -946,7 +952,14 @@ async function verifyViewport({ send, navigate }, home, width, height, report) {
   const dataDir = join(home, 'data-' + width);
   process.env.TRIFOLD_DATA_DIR = dataDir;
   const fakeSsh = join(home, 'fake-ssh');
-  writeFileSync(fakeSsh, '#!/bin/sh\necho "/srv/repo"\n', { mode: 0o755 });
+  writeFileSync(fakeSsh, `#!/bin/sh
+if [ "$1" = "-G" ]; then
+  echo "controlmaster false"
+  echo "controlpersist no"
+else
+  echo "/srv/repo"
+fi
+`, { mode: 0o755 });
   process.env.TRIFOLD_SSH_BIN = fakeSsh;
   mkdirSync(join(home, '.ssh'), { recursive: true });
   writeFileSync(join(home, '.ssh', 'config'), 'Host devbox\n  HostName 10.0.0.8\n  User dev\n');

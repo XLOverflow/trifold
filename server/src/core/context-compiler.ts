@@ -380,7 +380,7 @@ export function planPointContext(args: {
           `Remote SSH target: ${goal.remote.sshTarget}`,
           `Remote working directory: ${goal.remote.remoteCwd}`,
           `Local scratch cwd: ${goal.cwd}`,
-          `Remote execution rule: The codebase and runtime live on the remote host (no local mirror). Run file reads, edits, git, builds, and tests via non-interactive SSH: ssh -o BatchMode=yes -- ${goal.remote.sshTarget} "${formatRemoteCd(goal.remote.remoteCwd)} && <cmd>". Keep Trifold CLI calls (node "$TRIFOLD_CLI" ...) local; $TRIFOLD_SSH_TARGET and $TRIFOLD_REMOTE_CWD are exported.`,
+          `Remote execution rule: The codebase and runtime live on the remote host (no local mirror). Run file reads, edits, git, builds, and tests via non-interactive SSH: ssh -o BatchMode=yes -- ${goal.remote.sshTarget} "${formatRemoteCd(goal.remote.remoteCwd)} && <cmd>". Batch independent read-only checks into one SSH call when possible. Keep Trifold CLI calls (node "$TRIFOLD_CLI" ...) local; $TRIFOLD_SSH_TARGET and $TRIFOLD_REMOTE_CWD are exported.`,
         ].join('\n')
       : remoteChanged
         ? `Workspace cwd: ${goal.cwd}\nRemote SSH target: none (local workspace)`

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { ServerResponse, IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -1704,6 +1704,47 @@ test('POST points accepts title-only or prompt-only briefs and rejects when both
   assert.equal(promptOnly.point.prompt, 'Investigate latency spike\nCompare p95 before and after.');
 });
 
+test('SSH connection test distinguishes a live master from settings without exposing SSH config', async t => {
+  const { store, request } = apiFixture(t);
+  const bin = join(store.dataDir, 'ssh');
+  const previous = process.env.TRIFOLD_SSH_BIN;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TRIFOLD_SSH_BIN;
+    else process.env.TRIFOLD_SSH_BIN = previous;
+  });
+  process.env.TRIFOLD_SSH_BIN = bin;
+  writeFileSync(bin, `#!/bin/sh
+case " $* " in
+  *" -G "*)
+    case "$*" in
+      *unsupported*) exit 1 ;;
+      *off*) echo "controlmaster false"; echo "controlpersist no" ;;
+      *no-path*) echo "controlmaster auto"; echo "controlpersist 300" ;;
+      *temporary*) echo "controlmaster auto"; echo "controlpath private-socket"; echo "controlpersist no" ;;
+      *) echo "controlmaster auto"; echo "controlpath private-socket"; echo "controlpersist 300" ;;
+    esac ;;
+  *" -O check "*) case "$*" in *live*) exit 0 ;; *) exit 255 ;; esac ;;
+  *unreachable*) echo 'Connection refused' >&2; exit 255 ;;
+  *) echo /srv/repo ;;
+esac
+`, { mode: 0o755 });
+  const probe = (sshTarget: string) => request('POST', 'system/test-ssh', { sshTarget, remoteCwd: '/srv/repo' });
+  for (const [host, expected] of Object.entries({
+    live: 'available', idle: 'configured', off: 'disabled', 'no-path': 'disabled',
+    temporary: 'disabled', unsupported: 'unknown',
+  })) {
+    const result = await probe(host);
+    assert.equal(result.ok, true);
+    assert.equal(result.resolvedRemoteCwd, '/srv/repo');
+    assert.equal(result.reuse, expected, host);
+    assert.doesNotMatch(JSON.stringify(result), /private-socket/);
+  }
+  const failed = await probe('unreachable');
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /Connection refused/);
+  assert.equal(failed.reuse, undefined);
+});
+
 test('remote SSH Goal validates inputs, allocates isolated scratch cwd, propagates staleness, and updates context', async t => {
   const { store, request } = apiFixture(t, {
     testSsh: async (remote) => ({
@@ -1742,6 +1783,7 @@ test('remote SSH Goal validates inputs, allocates isolated scratch cwd, propagat
   assert.ok(freshPlan.compiledPrompt.includes('Remote SSH target: devbox'));
   assert.ok(freshPlan.compiledPrompt.includes('Remote working directory: ~/repo/app'));
   assert.ok(freshPlan.compiledPrompt.includes("cd -- ~/'repo/app' && <cmd>"));
+  assert.match(freshPlan.compiledPrompt, /batch independent read-only/i);
 
   store.updatePointRuntime(p.id, { status: 'done', conclusion, nativeSessionId: 'native-ssh-1', sessionVersion: 1 });
   const patched = await request('PATCH', `goals/${remoteGoal.id}`, {

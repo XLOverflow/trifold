@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { globSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import type { GoalRemoteConfig, SshHostEntry, SshTestResult } from '../../../shared/types.ts';
 
 export class InvalidRemoteConfigError extends Error {}
@@ -172,54 +173,52 @@ export function listSshHosts(opts?: { configPath?: string; homeDir?: string }): 
   return [...entries.values()];
 }
 
-export function testSshWorkspace(
+const exec = promisify(execFile);
+
+function runSsh(bin: string, args: string[], timeout: number) {
+  return exec(bin, args, {
+    env: { ...process.env, PATH: sshPath() }, timeout, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
+  });
+}
+
+async function diagnoseReuse(bin: string, args: string[]): Promise<NonNullable<SshTestResult['reuse']>> {
+  const probeTimeout = 1_500;
+  // A successful directory check must not depend on support for OpenSSH diagnostics.
+  const config = await runSsh(bin, ['-G', ...args], probeTimeout).then(r => r.stdout, () => null);
+  if (!config) return 'unknown';
+  const master = /^controlmaster[ \t]+(\S+)/im.exec(config)?.[1].toLowerCase();
+  const persist = /^controlpersist[ \t]+(\S+)/im.exec(config)?.[1].toLowerCase();
+  const path = /^controlpath[ \t]+(.+)$/im.exec(config)?.[1].trim();
+  if (!master || !persist) return 'unknown';
+  if (!path || path.toLowerCase() === 'none') return 'disabled';
+
+  // Check after cd + pwd: this may be the first connection, not a cache hit.
+  const available = await runSsh(bin, ['-O', 'check', ...args], probeTimeout).then(() => true, () => false);
+  if (available) return 'available';
+  return master === 'auto' && persist !== 'no' && persist !== 'false' ? 'configured' : 'disabled';
+}
+
+export async function testSshWorkspace(
   rawRemote: GoalRemoteConfig,
-  opts?: { timeoutMs?: number; sshBin?: string },
+  opts?: { timeoutMs?: number; sshBin?: string; diagnoseReuse?: boolean },
 ): Promise<SshTestResult> {
   const remote = normalizeGoalRemote(rawRemote);
-  if (!remote) {
-    return Promise.reject(new InvalidRemoteConfigError('remote configuration is required'));
-  }
+  if (!remote) throw new InvalidRemoteConfigError('remote configuration is required');
   const bin = opts?.sshBin?.trim() || process.env.TRIFOLD_SSH_BIN?.trim() || 'ssh';
   const timeout = opts?.timeoutMs ?? DEFAULT_SSH_TIMEOUT_MS;
   const started = performance.now();
   const remoteCmd = `${formatRemoteCd(remote.remoteCwd)} && pwd`;
-  const args = [
-    '-o', 'BatchMode=yes',
-    '-o', 'ConnectTimeout=5',
-    '--', remote.sshTarget, remoteCmd,
-  ];
-
-  return new Promise((resolve) => {
-    execFile(
-      bin,
-      args,
-      { env: { ...process.env, PATH: sshPath() }, timeout, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 },
-      (err, stdout, stderr) => {
-        const latencyMs = Math.max(0, Math.round(performance.now() - started));
-        if (err) {
-          resolve({
-            ok: false,
-            sshTarget: remote.sshTarget,
-            remoteCwd: remote.remoteCwd,
-            error: formatSshFailure(remote, err, String(stderr ?? '')),
-            latencyMs,
-          });
-          return;
-        }
-        const resolvedRemoteCwd = String(stdout ?? '')
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter(Boolean)
-          .at(-1) || remote.remoteCwd;
-        resolve({
-          ok: true,
-          sshTarget: remote.sshTarget,
-          remoteCwd: remote.remoteCwd,
-          resolvedRemoteCwd,
-          latencyMs,
-        });
-      },
-    );
-  });
+  const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', remote.sshTarget];
+  const elapsed = () => Math.round(performance.now() - started);
+  let stdout: string;
+  try {
+    ({ stdout } = await runSsh(bin, [...args, remoteCmd], timeout));
+  } catch (err) {
+    const stderr = (err as { stderr?: string }).stderr ?? '';
+    return { ok: false, ...remote, latencyMs: elapsed(), error: formatSshFailure(remote, err, stderr) };
+  }
+  const resolvedRemoteCwd = stdout.trim().split(/\r?\n/).at(-1)?.trim() || remote.remoteCwd;
+  const result: SshTestResult = { ok: true, ...remote, resolvedRemoteCwd, latencyMs: elapsed() };
+  if (opts?.diagnoseReuse) result.reuse = await diagnoseReuse(bin, args);
+  return result;
 }

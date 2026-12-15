@@ -43,6 +43,7 @@ export interface SshTestResult {
   resolvedRemoteCwd?: string;
   error?: string;
   latencyMs: number;
+  reuse?: 'available' | 'configured' | 'disabled' | 'unknown';
 }
 
 export interface Goal {

@@ -477,8 +477,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (!remote) {
           return sendError(res, 400, 'sshTarget and remoteCwd are required');
         }
-        const tester = deps.testSsh ?? testSshWorkspace;
-        const result = await tester(remote);
+        const result = await (deps.testSsh?.(remote) ?? testSshWorkspace(remote, { diagnoseReuse: true }));
         sendJson(res, 200, result);
         return;
       }
