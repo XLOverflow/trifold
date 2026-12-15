@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { tr } from '../lib/i18n.ts';
+import { useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -17,6 +18,7 @@ import {
   type Goal,
   type GraphPatchOp,
   type HarnessKind,
+  type HarnessStatus,
   type PlanResult,
   type Point,
 } from '../../../shared/types.ts';
@@ -26,8 +28,10 @@ interface CommandBarProps {
   disabled: boolean;
   goal: Goal;
   onToggleAutoAdvance: (autoAdvance: boolean) => Promise<void>;
-  defaultHarness: HarnessKind;
-  readyCount: number;
+  harnesses?: HarnessStatus[];
+  readyPointIds: string[];
+  onOpenPoint: (pointId: string) => void;
+  onOpenHarnesses: () => void;
   staleCount: number;
   pointsById: Map<string, Point>;
   edges: Edge[];
@@ -47,8 +51,10 @@ export function CommandBar({
   disabled,
   goal,
   onToggleAutoAdvance,
-  defaultHarness,
-  readyCount,
+  harnesses,
+  readyPointIds,
+  onOpenPoint,
+  onOpenHarnesses,
   staleCount,
   pointsById,
   edges,
@@ -64,25 +70,29 @@ export function CommandBar({
   onRunReady,
 }: CommandBarProps) {
   const [instruction, setInstruction] = useState('');
-  const [harness, setHarness] = useState<HarnessKind>(defaultHarness);
-  const [harnessTouched, setHarnessTouched] = useState(false);
+  const [chosenHarness, setHarness] = useState<HarnessKind>();
   const [savingAutoAdvance, setSavingAutoAdvance] = useState(false);
-
-  useEffect(() => {
-    if (!harnessTouched) {
-      setHarness(defaultHarness);
-    }
-  }, [defaultHarness, harnessTouched]);
+  const available = harnesses?.filter(h => h.available);
+  const harness = chosenHarness ?? available?.[0]?.kind ?? HARNESSES[0];
+  const readyCount = readyPointIds.length;
+  const offline = available && readyPointIds.find(id =>
+    !available.some(h => h.kind === pointsById.get(id)?.harness),
+  );
 
   // Mirrors maybeAutoAdvance on the server: these points pause new automatic starts.
-  const blockers = goal.autoAdvance ? [...pointsById.values()] : [];
-  const gates = blockers.filter((p) => isActiveHumanGate(p, pointsById, edges)).length;
-  const failures = blockers.filter((p) => p.status === 'failed').length;
-  const pausedBy = [gates && `${gates} 个点待拍板`, failures && `${failures} 个点执行失败`]
+  const points = [...pointsById.values()];
+  const gates = points.filter((p) => isActiveHumanGate(p, pointsById, edges));
+  const failures = points.filter((p) => p.status === 'failed').length;
+  const pausedBy = goal.autoAdvance && [
+    gates.length && tr('{0} 个点待拍板', gates.length),
+    failures && tr('{0} 个点执行失败', failures),
+  ]
     .filter(Boolean)
-    .join('，');
+    .join(tr('，'));
 
-  const canSubmit = !disabled && !planning && instruction.trim().length > 0;
+  const gettingStarted = !goal.autoAdvance && !points.some(p => p.lastRunId || p.activeRunId);
+  const noHarness = available?.length === 0;
+  const canSubmit = !disabled && !planning && !noHarness && instruction.trim().length > 0;
 
   const handleToggleAutoAdvance = async () => {
     setSavingAutoAdvance(true);
@@ -97,7 +107,7 @@ export function CommandBar({
 
   const handlePlan = async () => {
     const text = instruction.trim();
-    if (!text || disabled || planning) return;
+    if (!canSubmit) return;
     await onPlan(text, harness);
   };
 
@@ -144,8 +154,8 @@ export function CommandBar({
                   void handlePlan();
                 }
               }}
-              placeholder="一句话调整图谱：拆解新点、修改要求、调整前置关系…"
-              aria-label="自然语言图谱调度指令"
+              placeholder={tr('想做什么？比如写份周报')}
+              aria-label={tr('告诉 AI 你想完成什么，或想怎样调整计划')}
             />
           </div>
 
@@ -153,12 +163,9 @@ export function CommandBar({
             className="tf-select tf-mono"
             style={{ width: 92, flexShrink: 0, fontSize: 'var(--text-caption)' }}
             value={harness}
-            onChange={(e) => {
-              setHarness(e.target.value as HarnessKind);
-              setHarnessTouched(true);
-            }}
+            onChange={(e) => setHarness(e.target.value as HarnessKind)}
             disabled={disabled || planning}
-            aria-label="规划执行器"
+            aria-label={tr('规划执行器')}
           >
             {HARNESSES.map((kind) => (
               <option key={kind} value={kind}>{getHarnessShortName(kind)}</option>
@@ -169,10 +176,10 @@ export function CommandBar({
             type="submit"
             className="tf-btn tf-btn-primary"
             disabled={!canSubmit}
-            title="生成结构化改动预览，确认后再应用到当前图谱"
+            title={tr('让 AI 拆成步骤或调整计划。预览会消耗额度，确认前不会改动计划。')}
           >
             {planning ? <Loader2 size={14} className="animate-spin" /> : null}
-            <span>生成改动预览</span>
+            <span>{tr('生成改动预览')}</span>
           </button>
         </form>
 
@@ -185,18 +192,18 @@ export function CommandBar({
             onClick={onOpenCreatePoint}
           >
             <Plus size={14} />
-            <span>新建点</span>
+            <span>{tr('新建点')}</span>
           </button>
 
           <button
             type="button"
             className="tf-btn"
-            disabled={disabled || runningReady || readyCount === 0}
+            disabled={disabled || runningReady || noHarness || readyCount === 0}
             onClick={() => void onRunReady(false)}
             title={
               readyCount === 0
-                ? '当前没有前置依赖已完成的就绪点'
-                : `并发启动 ${readyCount} 个就绪探索点`
+                ? tr('还没有可以开始的步骤，请先完成前面的卡片')
+                : tr('只运行准备好的步骤，最多同时运行 3 个，可能消耗额度')
             }
           >
             {runningReady ? (
@@ -205,7 +212,7 @@ export function CommandBar({
               <Play size={13} />
             )}
             <span>
-              推进就绪点
+              {tr('运行就绪步骤')}
               {readyCount > 0 ? ` (${readyCount})` : ''}
             </span>
           </button>
@@ -213,13 +220,13 @@ export function CommandBar({
           <button
             type="button"
             className={goal.autoAdvance ? 'tf-btn tf-btn-primary' : 'tf-btn'}
-            disabled={disabled || savingAutoAdvance || goal.archived}
+            disabled={disabled || savingAutoAdvance || goal.archived || (!goal.autoAdvance && noHarness)}
             aria-pressed={goal.autoAdvance}
             onClick={() => void handleToggleAutoAdvance()}
-            title="自动推进就绪点，到达拍板节点或遇到失败时暂停"
+            title={tr('开启后可立即运行并消耗额度。遇到待拍板或失败的步骤会暂停。')}
           >
             <Circle size={10} fill={goal.autoAdvance ? 'currentColor' : 'none'} aria-hidden="true" />
-            <span>自动推进</span>
+            <span>{tr('自动推进')}</span>
           </button>
 
           {staleCount > 0 && (
@@ -228,14 +235,41 @@ export function CommandBar({
               className="tf-btn tf-btn-stale"
               disabled={disabled || runningReady}
               onClick={() => void onRunReady(true)}
-              title="包含已过期节点，重算受影响的下游"
+              title={tr('包含已过期节点，重算受影响的下游')}
             >
               <RefreshCw size={13} />
-              <span className="tf-tabular">重算过期点 ({staleCount})</span>
+              <span className="tf-tabular">{tr('重算过期点 ({0})', staleCount)}</span>
             </button>
           )}
         </div>
       </div>
+
+      {!disabled && !previewPlan && (
+        <div className="tf-next-step">
+          {gettingStarted && gates.length > 0 && (
+            <>
+              <button type="button" className="tf-btn tf-btn-sm tf-btn-primary" onClick={() => onOpenPoint(gates[0].id)}>
+                {tr('先做选择')} <ArrowRight size={13} />
+              </button>
+              <span>{tr('每张卡片是一步，箭头指向下一步。点「确认决定」只保存选择，不调用 AI。')}</span>
+            </>
+          )}
+          {noHarness ? (
+            <>
+              <span>{tr('尚未检测到本地 AI 工具，仍可查看和编辑计划。')}</span>
+              <button type="button" className="tf-btn tf-btn-sm" onClick={onOpenHarnesses}>{tr('查看安装提示')}</button>
+            </>
+          ) : offline ? (
+            <button type="button" className="tf-btn tf-btn-sm" onClick={() => onOpenPoint(offline)}>
+              {tr('有步骤的执行器离线，点此切换')}
+            </button>
+          ) : instruction.trim() ? (
+            <span>{tr('AI 会先给出计划，点「应用改动」才会保存。生成预览可能消耗额度。')}</span>
+          ) : gettingStarted && !gates.length && readyCount > 0 ? (
+            <span>{tr('点开卡片可单独运行，或点「运行就绪步骤」批量开始。完成后点开卡片看结果。运行可能消耗额度。')}</span>
+          ) : null}
+        </div>
+      )}
 
       {pausedBy && (
         <div
@@ -250,9 +284,9 @@ export function CommandBar({
           }}
         >
           <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-          <span>自动推进已暂停：{pausedBy}。处理完才会继续。</span>
+          <span>{tr('自动推进已暂停：')}{pausedBy}{tr('。处理完才会继续。')}</span>
           <button type="button" className="tf-btn tf-btn-sm" onClick={onOpenInbox}>
-            去处理
+            {tr('去处理')}
           </button>
         </div>
       )}
@@ -261,7 +295,7 @@ export function CommandBar({
       {previewPlan && (
         <div
           role="region"
-          aria-label="图谱改动预览"
+          aria-label={tr('图谱改动预览')}
           style={{
             marginTop: 10,
             padding: '12px 14px',
@@ -276,6 +310,7 @@ export function CommandBar({
           <div
             style={{
               display: 'flex',
+              flexWrap: 'wrap',
               alignItems: 'flex-start',
               justifyContent: 'space-between',
               gap: 12,
@@ -283,7 +318,7 @@ export function CommandBar({
           >
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontWeight: 600 }}>图谱改动预览</span>
+                <span style={{ fontWeight: 600 }}>{tr('计划预览')}</span>
                 <span className="tf-badge tf-mono">
                   {getHarnessShortName(previewPlan.plannerHarness)}
                 </span>
@@ -294,7 +329,7 @@ export function CommandBar({
                     color: 'var(--color-muted)',
                   }}
                 >
-                  {previewPlan.ops.length} 项操作
+                  {tr('{0} 项操作', previewPlan.ops.length)}
                 </span>
               </div>
               {previewPlan.summary && (
@@ -318,7 +353,7 @@ export function CommandBar({
                 disabled={applyingPreview}
               >
                 <X size={14} />
-                <span>取消</span>
+                <span>{tr('取消')}</span>
               </button>
               <button
                 type="button"
@@ -334,7 +369,7 @@ export function CommandBar({
                 ) : (
                   <Check size={13} />
                 )}
-                <span>应用改动</span>
+                <span>{tr('应用改动')}</span>
               </button>
             </div>
           </div>
@@ -346,7 +381,7 @@ export function CommandBar({
                 color: 'var(--color-muted)',
               }}
             >
-              该指令未产生需要修改图谱的操作。
+              {tr('计划没有变化。试试说得更具体，例如「写完初稿后，增加一步检查错别字」。')}
             </div>
           ) : (
             <ul
@@ -393,8 +428,7 @@ export function CommandBar({
             >
               <AlertTriangle size={14} style={{ flexShrink: 0 }} />
               <span>
-                应用后预计会将 {previewPlan.staledPointIds.length}{' '}
-                个下游探索点标记为已过期 (stale)。
+                {tr('应用后预计会将 {0} 个下游探索点标记为已过期 (stale)。', previewPlan.staledPointIds.length)}
               </span>
             </div>
           )}
@@ -415,7 +449,7 @@ function PlanOpSummary({
     case 'create_task':
       return (
         <>
-          <span className="tf-badge tf-mono">+ 任务</span>
+          <span className="tf-badge tf-mono">{tr('+ 任务')}</span>
           <span style={{ fontWeight: 500, color: 'var(--color-ink)' }}>
             {op.title}
           </span>
@@ -430,7 +464,7 @@ function PlanOpSummary({
     case 'create_point':
       return (
         <>
-          <span className="tf-badge tf-mono">+ 探索点</span>
+          <span className="tf-badge tf-mono">{tr('+ 探索点')}</span>
           <span style={{ fontWeight: 500, color: 'var(--color-ink)' }}>
             {op.title}
           </span>
@@ -441,7 +475,7 @@ function PlanOpSummary({
           )}
           {op.dependsOn && op.dependsOn.length > 0 && (
             <span style={{ color: 'var(--color-muted)' }}>
-              前置 {op.dependsOn.length} 项
+              {tr('前置 {0} 项', op.dependsOn.length)}
             </span>
           )}
         </>
@@ -450,13 +484,13 @@ function PlanOpSummary({
     case 'update_point': {
       const target = pointsById.get(op.pointId);
       const changes: string[] = [];
-      if (op.title) changes.push(`标题 → ${op.title}`);
-      if (op.prompt) changes.push('更新意图与要求');
-      if (op.harness) changes.push(`执行器 → ${getHarnessShortName(op.harness)}`);
-      if (op.model) changes.push(`模型 → ${op.model}`);
+      if (op.title) changes.push(tr('标题 → {0}', op.title));
+      if (op.prompt) changes.push(tr('更新意图与要求'));
+      if (op.harness) changes.push(tr('执行器 → {0}', getHarnessShortName(op.harness)));
+      if (op.model) changes.push(tr('模型 → {0}', op.model));
       return (
         <>
-          <span className="tf-badge tf-badge-stale tf-mono">~ 更新点</span>
+          <span className="tf-badge tf-badge-stale tf-mono">{tr('~ 更新点')}</span>
           <span style={{ fontWeight: 500, color: 'var(--color-ink)' }}>
             {target?.title ?? op.pointId}
           </span>
@@ -470,7 +504,7 @@ function PlanOpSummary({
       const toTitle = pointsById.get(op.toPointId)?.title ?? op.toPointId;
       return (
         <>
-          <span className="tf-badge tf-mono">→ 关联</span>
+          <span className="tf-badge tf-mono">{tr('→ 关联')}</span>
           <span style={{ color: 'var(--color-ink)' }}>{fromTitle}</span>
           <ArrowRight size={12} style={{ color: 'var(--color-muted)', flexShrink: 0 }} />
           <span style={{ color: 'var(--color-ink)' }}>{toTitle}</span>

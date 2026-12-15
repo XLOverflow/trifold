@@ -8,6 +8,8 @@ import {
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { HARNESSES } from '../shared/types.ts';
+import { ensureStarterGoal } from '../server/src/api/seed.ts';
 import { startServer } from '../server/src/index.ts';
 
 const host = '127.0.0.1';
@@ -138,7 +140,7 @@ function seed({ store, eventBus }) {
   const size = 25 * 1024;
   for (let i = 0; i < 205; i++) {
     eventBus.appendSessionEvent(trace.eventsPath, {
-      timestamp: now, status: 'ok',
+      timestamp: now, status: i === 0 ? 'error' : 'ok',
       ...(i === 204
         ? { kind: 'tool_result', title: 'Simulation output', text: 'x'.repeat(size), raw: { bytes: size } }
         : { kind: 'message', title: 'Simulation', text: `Checked trial ${i + 1}` }),
@@ -226,6 +228,49 @@ async function connect(browser, profile, report) {
   }
   for (const domain of ['Page', 'Runtime', 'Network', 'Log']) await send(domain + '.enable');
   return { send, navigate, ws };
+}
+
+async function inspectLanguage(browserDefault) {
+  const $ = selector => document.querySelector(selector);
+  const wait = async condition => {
+    for (let i = 0; i < 200; i++) {
+      if (condition()) return;
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+    throw new Error('Language check timed out: ' + condition);
+  };
+  await wait(() => document.querySelectorAll('.tf-node-card').length === 4);
+  const picker = $('.tf-language');
+  if (picker?.value !== 'auto' || document.documentElement.lang !== browserDefault) {
+    throw new Error('Expected browser language: ' + browserDefault);
+  }
+  async function choose(value, expected) {
+    picker.value = value;
+    picker.dispatchEvent(new Event('change', { bubbles: true }));
+    await wait(() => document.documentElement.lang === expected);
+  }
+  await choose('en', 'en');
+  if (!$('[aria-label="New goal"]') || !$('.tf-next-step').innerText.includes('Make a choice') ||
+      /\p{Script=Han}/u.test($('.tf-main').innerText)) throw new Error('Starter not in English');
+  $('.tf-next-step button').click();
+  await wait(() => $('.tf-drawer')?.innerText.includes('The future in science fiction'));
+  if (/\p{Script=Han}/u.test($('.tf-drawer').innerText) || $('#drawer-prompt').checkVisibility()) {
+    throw new Error('Expected a translated starter brief with the original available on request');
+  }
+  const input = $('.tf-drawer form textarea');
+  $('.tf-drawer form button').click();
+  await wait(() => input.value === 'The future in science fiction');
+  await choose('zh-CN', 'zh-CN');
+  if (!$('[aria-label="新建目标"]') || input.value !== 'The future in science fiction' || !input.isConnected) {
+    throw new Error('Switching language must preserve the decision draft');
+  }
+  await choose('auto', browserDefault);
+  await choose('en', 'en');
+  const save = [...document.querySelectorAll('.tf-drawer form button')].find(b => b.innerText === 'Save decision');
+  save.click();
+  await wait(() => $('.tf-commandbar-wrap').innerText.includes('Run ready (2)'));
+  if (/\p{Script=Han}/u.test($('.tf-main').innerText)) throw new Error('Untranslated starter decision');
+  await choose('zh-CN', 'zh-CN');
 }
 
 // Runs in the page. Accumulate geometry failures instead of stopping after the first bad control.
@@ -459,6 +504,8 @@ async function inspectPage(fixture, width, height) {
     await click('.tf-commandbar-wrap button', '新建点');
     const cp = modal + '[aria-label="新建探索点"]';
     await audit('create point', () => !!$(cp + ' .tf-modal') && !!$(cp + ' #cp-task option[value="__new__"]'));
+    choose(cp + ' #cp-harness', 'dsh');
+    await audit('DSH profile model', () => !!$(cp + ' [aria-label="模型"]:disabled') && !!find(cp, '由 dsh 配置'));
     choose(cp + ' #cp-task', '__new__');
     await audit('create point new task', () => visible($(cp + ' input[aria-label="新任务名称"]')));
     const setVal = (el, value) => {
@@ -483,6 +530,8 @@ async function inspectPage(fixture, width, height) {
     await audit('created point in new task', () => !$(cp) && cards() === fixture.count + 1 &&
       $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check' &&
       !!find('.tf-drawer', '下游') && !!find('.tf-drawer', fixture.gate.title));
+    check($('.tf-drawer [aria-label="切换执行器"]')?.value === 'dsh' &&
+      !!$('.tf-drawer [aria-label="选择模型"]:disabled'), 'DSH Point should retain its profile-managed model');
     choose('.tf-drawer select[aria-label="关联方向"]', 'downstream');
     await audit('drawer downstream picker', () => !!$('.tf-drawer select[aria-label="选择下游探索点"]'));
     choose('.tf-drawer select[aria-label="选择下游探索点"]', fixture.interrupted.id);
@@ -617,6 +666,7 @@ async function inspectPage(fixture, width, height) {
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');
     await audit('import session', () => !!$('#import-target-task') && !!find('.tf-import-row', 'Design the alpha pipeline'));
+    check(!!find('.tf-import-filters button', 'DSH'), 'missing local DSH filter');
     check(all('.tf-import-row button:enabled').length === 3, 'expected three unimported single-session actions by default');
     check(!find('.tf-import-row', 'Previously imported simulation'), 'single import should hide already-imported sessions by default');
     check(!find('.tf-import-row', '仅元数据'), 'metadata-only records should not clutter selectable session rows');
@@ -653,8 +703,8 @@ async function inspectPage(fixture, width, height) {
     };
     await openSidebar();
     const summaryBar = nav + ' button.tf-harness-summary[aria-haspopup="dialog"]';
-    check(visible($(summaryBar)) && !!find(summaryBar, 'Codex') && !!find(summaryBar, '1/3'),
-      `expected single-row harness summary showing Codex and 1/3, got ${$(summaryBar)?.textContent}`);
+    check(visible($(summaryBar)) && !!find(summaryBar, 'Codex') && !!find(summaryBar, '1/4'),
+      `expected single-row harness summary showing Codex and 1/4, got ${$(summaryBar)?.textContent}`);
     await click(summaryBar);
     await audit('local harness diagnostics', () => visible($(refresh)) && !!find(section, '本地执行器'));
     checkDiagnostics();
@@ -670,8 +720,8 @@ async function inspectPage(fixture, width, height) {
     check(!$(dialog + ' [aria-label="默认思考强度"]'), 'the harness tab should not show run settings');
     await click(dialog + ' [aria-label="关闭窗口"]');
     await openSidebar();
-    check(!!find(summaryBar, 'Codex · AGY +1') && !!find(summaryBar, '3/3'),
-      `expected refreshed harness summary showing Codex · AGY +1 and 3/3, got ${$(summaryBar)?.textContent}`);
+    check(!!find(summaryBar, 'Codex · AGY +2') && !!find(summaryBar, '4/4'),
+      `expected refreshed harness summary showing Codex · AGY +2 and 4/4, got ${$(summaryBar)?.textContent}`);
     await click('.tf-sidebar button[aria-label="打开设置"]');
     const inputSelector = dialog + ' input[aria-label="Agent 自动派生上限"]';
     const permGroup = dialog + ' [aria-label="执行权限"]';
@@ -680,7 +730,8 @@ async function inspectPage(fixture, width, height) {
       $(inputSelector)?.value === '20' && !!find(dialog, '已派生 1 / 20') &&
       !!find(dialog + ' [aria-label="默认思考强度"] button', 'max') && !!find(dialog, '实际强度'));
     const modelRows = all(dialog + ' .tf-settings-model-row');
-    check(modelRows.length === 3 && modelRows[0].textContent.endsWith('medium') && !$(section) &&
+    check(modelRows.length === 4 && !!$(dialog + ' [aria-label="DSH 默认模型"]:disabled') &&
+      !!find(dialog + ' .tf-settings-model-row', '由 dsh 配置') && modelRows[0].textContent.endsWith('medium') && !$(section) &&
       modelRows.every((row, index) => !index || row.getBoundingClientRect().top >= modelRows[index - 1].getBoundingClientRect().bottom),
       'each harness should have its own model row with the effort it really uses');
     await click(permGroup + ' button', '完全权限');
@@ -770,6 +821,8 @@ async function inspectPage(fixture, width, height) {
     const rows = () => all('.tf-event-row').length;
     // Index intentionally excludes tool_result. Only the full trace contains the last row.
     await audit('session index', () => rows() === 200 && !!find('.tf-timeline', '200 / 204'));
+    check(!!find('.tf-run-telemetry span[title*="当前已加载的时间线事件"]', '报错 1 次') &&
+      !find('.tf-run-telemetry span', '工具'), 'Timeline errors must be scoped and visible without tool calls');
     await click('.tf-timeline-tools button', '全部轨迹');
     const more = '加载全部（剩余 5 条）';
     await audit('session first page', () => rows() === 200 && !!find('.tf-timeline button', more));
@@ -1113,21 +1166,48 @@ fi
   const app = startServer({ host, port: 0, dataDir, seed: false });
   const { server, store, runner } = app;
   // Health discovery must not execute the operator's installed CLIs or read their settings.
-  runner.detectHarnesses = async (_settings, opts) => ['codex', 'agy', 'claude'].map(kind => {
+  runner.detectHarnesses = async (_settings, opts) => HARNESSES.map(kind => {
     const available = kind === 'codex' || opts?.forceRefresh === true;
     return {
-      kind, available, defaultModel: '', defaultEffort: kind === 'codex' ? 'medium' : 'max',
-      efforts: kind === 'codex' ? ['low', 'medium'] : ['low', 'medium', 'high', 'xhigh', 'max'], models: available ? ['default'] : [],
+      kind, available, defaultModel: '', defaultEffort: kind === 'dsh' ? 'none' : kind === 'codex' ? 'medium' : 'max',
+      efforts: kind === 'dsh' ? [] : kind === 'codex' ? ['low', 'medium'] : ['low', 'medium', 'high', 'xhigh', 'max'],
+      models: available && kind !== 'dsh' ? ['default'] : [],
       binaryPath: available ? join(home, 'local-harness-installation'.repeat(4), 'bin', kind) : null,
       version: available ? (kind === 'codex' ? '1.0' : '2.0') : null,
     };
   });
   try {
-    const fixture = seed(app);
+    ensureStarterGoal(store, app.eventBus, home, () => null);
+    const [starter] = store.listGoals();
+    const points = store.listPoints(starter.id);
     server.listen(0, host);
     await once(server, 'listening');
     const url = `http://${host}:${server.address().port}/`;
     await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width === 390 });
+    const userAgent = (await send('Browser.getVersion')).userAgent;
+    const acceptLanguage = width === 390 ? 'zh-CN' : width === 1080 ? 'fr-FR' : 'en-US';
+    await send('Emulation.setUserAgentOverride', { userAgent, acceptLanguage });
+    await navigate(url);
+    const { exceptionDetails: error } = await send('Runtime.evaluate', {
+      expression: `(${inspectLanguage})('${acceptLanguage === 'zh-CN' ? 'zh-CN' : 'en'}')`,
+      awaitPromise: true,
+    });
+    if (error) throw new Error(error.exception?.description ?? error.text);
+    await navigate('about:blank');
+    const saved = store.listPoints(starter.id);
+    const choice = points.find(p => p.status === 'needs_human');
+    for (const p of points) {
+      const current = saved.find(s => s.id === p.id);
+      if (p.id === choice.id) {
+        assert(current.prompt.startsWith(p.prompt) && current.prompt.endsWith('The future in science fiction'));
+        assert.equal(current.status, 'done');
+      } else assert.deepEqual(current, p, 'Changing language modified the starter');
+    }
+    assert.equal(store.listRunsForGoal(starter.id).length, 0);
+    store.deleteGoal(starter.id);
+    const fixture = seed(app);
+    // The remaining scenarios require the Chinese override to survive reload.
+    await send('Emulation.setUserAgentOverride', { userAgent, acceptLanguage: 'en-US' });
     await navigate(url);
     const { result, exceptionDetails } = await send('Runtime.evaluate', {
       expression: `(${inspectPage})(${JSON.stringify(fixture)}, ${width}, ${height})`,
@@ -1168,6 +1248,7 @@ async function main() {
   const profile = join(home, 'profile');
   process.env.HOME = home;
   process.env.CODEX_HOME = join(home, '.codex');
+  process.env.DSH_HOME = join(home, '.dsh');
   delete process.env.CLAUDE_CONFIG_DIR;
   let browser, page;
   let stderr = '';
@@ -1179,7 +1260,7 @@ async function main() {
     // Fail closed if the zero-token path ever attempts to launch a planner.
     const stub = join(home, 'unexpected-planner');
     writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
-    process.env.TRIFOLD_CODEX_BIN = process.env.TRIFOLD_AGY_BIN = process.env.TRIFOLD_CLAUDE_BIN = stub;
+    process.env.TRIFOLD_CODEX_BIN = process.env.TRIFOLD_AGY_BIN = process.env.TRIFOLD_CLAUDE_BIN = process.env.TRIFOLD_DSH_BIN = stub;
     browser = spawn(chrome, [
       '--headless=new',
       '--disable-gpu',

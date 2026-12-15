@@ -1,3 +1,5 @@
+import { diagnostic } from '../lib/diagnostics.ts';
+import { tr } from '../lib/i18n.ts';
 import { useMemo, useState } from 'react';
 import {
   AlertCircle,
@@ -90,17 +92,17 @@ export function InboxView({
         >
           <CheckCircle2 size={24} style={{ color: 'var(--color-muted)' }} />
           <div style={{ fontWeight: 600, fontSize: 'var(--text-lead)' }}>
-            暂无待人工处理项
+            {tr('暂无待人工处理项')}
           </div>
           <p style={{ margin: 0, color: 'var(--color-body)' }}>
-            当前没有待拍板、已过期或执行失败的探索点。
+            {tr('当前没有待拍板、已过期或执行失败的探索点。')}
           </p>
           <button
             type="button"
             className="tf-btn"
             onClick={onReturnToGraph}
           >
-            <span>返回图谱</span>
+            <span>{tr('返回图谱')}</span>
             <ArrowRight size={14} />
           </button>
         </div>
@@ -127,7 +129,7 @@ export function InboxView({
       >
         {/* 1. Needs Human Section */}
         {needsHumanPoints.length > 0 && (
-          <section aria-label="待人工拍板">
+          <section aria-label={tr('待人工拍板')}>
             <div
               style={{
                 display: 'flex',
@@ -138,7 +140,7 @@ export function InboxView({
             >
               <MessageSquare size={16} style={{ color: 'var(--color-warning)' }} />
               <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
-                待人工拍板
+                {tr('待人工拍板')}
               </h2>
               <span className="tf-badge tf-badge-needs_human tf-mono tf-tabular">
                 {needsHumanPoints.length}
@@ -162,7 +164,7 @@ export function InboxView({
 
         {/* 2. Stale Section */}
         {stalePoints.length > 0 && (
-          <section aria-label="受上游更新影响的过期点">
+          <section aria-label={tr('受上游更新影响的过期点')}>
             <div
               style={{
                 display: 'flex',
@@ -175,7 +177,7 @@ export function InboxView({
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <AlertTriangle size={16} style={{ color: 'var(--color-stale)' }} />
                 <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
-                  已过期 · 需要重算
+                  {tr('已过期 · 需要重算')}
                 </h2>
                 <span className="tf-badge tf-badge-stale tf-mono tf-tabular">
                   {stalePoints.length}
@@ -201,7 +203,7 @@ export function InboxView({
                   ) : (
                     <RefreshCw size={13} />
                   )}
-                  <span>重算所有就绪过期点</span>
+                  <span>{tr('重算所有就绪过期点')}</span>
                 </button>
               )}
             </div>
@@ -267,7 +269,7 @@ export function InboxView({
                           lineHeight: 1.5,
                         }}
                       >
-                        过期原因：{point.staleReason || '上游探索点已变更'}
+                        {tr('过期原因：')}{point.staleReason ? diagnostic(point.staleReason) : tr('上游探索点已变更')}
                       </div>
                       {downstreamCount > 0 && (
                         <div
@@ -276,7 +278,7 @@ export function InboxView({
                             color: 'var(--color-muted)',
                           }}
                         >
-                          影响范围：还有 {downstreamCount} 个下游点依赖此节点结论
+                          {tr('影响范围：还有')} {downstreamCount} {tr('个下游点依赖此节点结论')}
                         </div>
                       )}
                     </div>
@@ -287,7 +289,7 @@ export function InboxView({
                         className="tf-btn tf-btn-sm"
                         onClick={() => onSelectPoint(point.id, 'overview')}
                       >
-                        查看详情
+                        {tr('查看详情')}
                       </button>
                       <button
                         type="button"
@@ -307,7 +309,7 @@ export function InboxView({
                         ) : (
                           <RefreshCw size={13} />
                         )}
-                        <span>立即重跑</span>
+                        <span>{tr('立即重跑')}</span>
                       </button>
                     </div>
                   </div>
@@ -319,7 +321,7 @@ export function InboxView({
 
         {/* 3. Failed Section */}
         {failedPoints.length > 0 && (
-          <section aria-label="执行失败">
+          <section aria-label={tr('执行失败')}>
             <div
               style={{
                 display: 'flex',
@@ -330,7 +332,7 @@ export function InboxView({
             >
               <AlertCircle size={16} style={{ color: 'var(--color-danger)' }} />
               <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
-                执行失败
+                {tr('执行失败')}
               </h2>
               <span className="tf-badge tf-badge-failed tf-mono tf-tabular">
                 {failedPoints.length}
@@ -414,9 +416,9 @@ export function InboxView({
                       >
                         {latestRun?.status === 'interrupted'
                           ? point.nativeSessionId
-                            ? '上次执行被意外中断（如服务重启）。中断前上下文与文件进度已保留，可直接从断点续跑。'
-                            : '上次执行被意外中断（如服务重启），尚未生成会话记录，可直接重新运行。'
-                          : latestRun?.error || '运行异常终止，请打开 Session 轨迹检查原始日志。'}
+                            ? tr('上次执行被意外中断（如服务重启）。中断前上下文与文件进度已保留，可直接从断点续跑。')
+                            : tr('上次执行被意外中断（如服务重启），尚未生成会话记录，可直接重新运行。')
+                          : latestRun?.error || tr('运行异常终止，请打开 Session 轨迹检查原始日志。')}
                       </div>
                     </div>
 
@@ -426,7 +428,7 @@ export function InboxView({
                         className="tf-btn tf-btn-sm"
                         onClick={() => onSelectPoint(point.id, 'session')}
                       >
-                        查看轨迹
+                        {tr('查看轨迹')}
                       </button>
                       <button
                         type="button"
@@ -452,8 +454,8 @@ export function InboxView({
                         )}
                         <span>
                           {latestRun?.status === 'interrupted' && point.nativeSessionId
-                            ? '从断点续跑'
-                            : '重试'}
+                            ? tr('从断点续跑')
+                            : tr('重试')}
                         </span>
                       </button>
                     </div>
@@ -555,7 +557,7 @@ function NeedsHumanCard({
           className="tf-btn tf-btn-sm tf-btn-ghost"
           onClick={onOpenDetail}
         >
-          打开详情
+          {tr('打开详情')}
         </button>
       </div>
 
@@ -570,7 +572,7 @@ function NeedsHumanCard({
           whiteSpace: 'pre-wrap',
         }}
       >
-        {q?.question || 'Agent 请求人工确认后继续推进。'}
+        {q?.question || tr('Agent 请求人工确认后继续推进。')}
       </div>
 
       {/* Quick Options */}
@@ -596,7 +598,7 @@ function NeedsHumanCard({
       <textarea
         className="tf-textarea"
         rows={2}
-        placeholder="选择上方选项，或直接输入你的明确拍板结论…"
+        placeholder={tr('选择上方选项，或直接输入你的明确拍板结论…')}
         value={answer}
         onChange={(e) => setAnswer(e.target.value)}
         required
@@ -619,32 +621,32 @@ function NeedsHumanCard({
           }}
         >
           {downstreamCount > 0
-            ? `确认后自动锁定该节点，并使 ${downstreamCount} 个下游点标为需重算`
-            : '确认后将记录决定并自动锁定该节点'}
+            ? tr('确认后锁定，影响后续 {0} 步。「继续执行」会让 AI 运行这一步。', downstreamCount)
+            : tr('决定将锁定。「继续执行」会让 AI 运行这一步。')}
         </span>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <button
             type="button"
-            className="tf-btn"
+            className={point.lastRunId ? 'tf-btn' : 'tf-btn tf-btn-primary'}
             disabled={!answer.trim() || submittingMode !== null}
             onClick={() => void submitAnswer(false)}
           >
             {submittingMode === 'save' ? (
               <Loader2 size={14} className="animate-spin" />
             ) : null}
-            <span>确认决定</span>
+            <span>{tr('确认决定')}</span>
           </button>
 
           <button
             type="submit"
-            className="tf-btn tf-btn-primary"
+            className={point.lastRunId ? 'tf-btn tf-btn-primary' : 'tf-btn'}
             disabled={!answer.trim() || submittingMode !== null}
           >
             {submittingMode === 'rerun' ? (
               <Loader2 size={14} className="animate-spin" />
             ) : null}
-            <span>确认并继续执行</span>
+            <span>{tr('确认并继续执行')}</span>
           </button>
         </div>
       </div>

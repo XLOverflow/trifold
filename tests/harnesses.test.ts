@@ -30,7 +30,7 @@ import {
 } from '../server/src/harnesses/detect.ts';
 import {
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
-  parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
+  parseCodexNativeRollout, parseCodexStreamLine, parseNativeTranscript, readCodexCumulativeUsage,
 } from '../server/src/harnesses/parsers.ts';
 
 const now = '2026-12-14T00:00:00Z';
@@ -157,6 +157,99 @@ test('stream parsers ignore diagnostics, malformed and unknown frames', () => {
     for (const line of ['warning', '', 'null', '{}', '{"event":"step_update"}', '{"type":"item.completed"}']) {
       assert.deepEqual(parse(line).events, []);
     }
+  }
+});
+
+test('completed compaction boundaries are system signals, not answers, tool text or partial steps', () => {
+  const step = (state: string, step_type: string) => ({
+    event: 'step_update', step_update: { step_index: 4, state, step_type },
+  });
+  const boundary = { type: 'system', subtype: 'compact_boundary' };
+  const cases = [
+    [parseCodexStreamLine, { type: 'context_compacted' }],
+    [parseCodexStreamLine, { type: 'event_msg', payload: { type: 'context_compacted' } }],
+    [parseCodexStreamLine, { type: 'item.completed', item: { type: 'context_compaction' } }],
+    [parseAgyStreamLine, { event: 'context_compacted', conversation_id: 'agy' }],
+    [parseAgyStreamLine, step('DONE', 'context_compaction')],
+    [parseClaudeStreamLine, boundary],
+  ] as const;
+  for (const [parse, row] of cases) {
+    const frame = parse(JSON.stringify(row), now);
+    assert.equal(frame.events.length, 1, JSON.stringify(row));
+    const [event] = frame.events;
+    assert.equal(event.kind, 'system');
+    assert.equal(event.contextCompacted, true);
+    assert.equal(event.timestamp, now);
+    assert.match(event.title, /压缩/);
+    assert.equal(frame.finalMessage, undefined);
+    assert.equal(frame.failure, undefined);
+  }
+  for (const [parse, row] of [
+    [parseCodexStreamLine, { type: 'item.started', item: { type: 'context_compaction' } }],
+    [parseCodexStreamLine, { type: 'item.completed', item: { type: 'agent_message', text: 'context_compacted' } }],
+    [parseAgyStreamLine, step('ACTIVE', 'context_compaction')],
+    [parseAgyStreamLine, step('DONE', 'checkpoint')],
+    [parseClaudeStreamLine, { ...boundary, parent_tool_use_id: 'sub' }],
+    [parseClaudeStreamLine, { type: 'system', subtype: 'status', status: 'compacting' }],
+  ] as const) {
+    assert.ok(!parse(JSON.stringify(row)).events.some(event => event.contextCompacted));
+  }
+});
+
+test('native transcripts retain compaction signals without copying replacement history', () => {
+  for (const [harness, row] of [
+    ['codex', { type: 'compacted', payload: { replacement_history: ['PRIVATE'] } }],
+    ['codex', { type: 'event_msg', payload: { type: 'context_compacted' } }],
+    ['agy', { type: 'CONTEXT_COMPACTED', content: 'PRIVATE' }],
+    ['claude', { type: 'system', subtype: 'compact_boundary' }],
+  ] as const) {
+    const events = parseNativeTranscript(harness, JSON.stringify({ timestamp: now, ...row }));
+    assert.equal(events.length, 1, harness);
+    assert.equal(events[0].contextCompacted, true);
+    assert.equal(events[0].kind, 'system');
+    assert.doesNotMatch(JSON.stringify(events), /PRIVATE/);
+  }
+  assert.deepEqual(parseNativeTranscript('claude', JSON.stringify({
+    type: 'system', subtype: 'compact_boundary', isSidechain: true,
+  })), []);
+  const checkpoint = { type: 'CHECKPOINT' };
+  const manual = parseNativeTranscript('agy', [checkpoint, { type: 'USER_INPUT', content: '/compact' }, checkpoint]
+    .map(row => JSON.stringify(row)).join('\n'));
+  assert.deepEqual(manual.map(e => [e.kind, e.contextCompacted]), [['user', undefined], ['system', true]]);
+  const mirrored = parseNativeTranscript('codex', [
+    { type: 'compacted', payload: {} }, { type: 'event_msg', payload: { type: 'context_compacted' } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  assert.equal(mirrored.length, 1);
+});
+
+test('auto checks the selected native transcript even when older Runs lack system markers', t => {
+  const { store, goalId, taskId } = fixture(t);
+  for (const [harness, row] of [
+    ['codex', { type: 'compacted' }],
+    ['agy', { type: 'CONTEXT_COMPACTED' }],
+    ['claude', { type: 'system', subtype: 'compact_boundary' }],
+  ] as const) {
+    const base = { goalId, taskId, harness, prompt: 'Review' };
+    const source = store.createPoint({ ...base, title: 'Source' }).point;
+    const clean = store.createPoint({ ...base, title: 'Clean' }).point;
+    const target = store.createPoint({ ...base, title: 'Target', dependsOn: [source.id, clean.id] }).point;
+    const path = join(store.dataDir, harness + '.jsonl');
+    store.updatePointRuntime(source.id, { nativeSessionId: harness, nativeSessionPath: path });
+    store.updatePointRuntime(clean.id, { nativeSessionId: harness + '-clean' });
+    const preview = (id: string) => planPointContext({
+      goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: target, allPoints: store.listPoints(goalId),
+      edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '', inheritFromPointId: id,
+    });
+    writeFileSync(path, JSON.stringify({ type: 'message', text: 'context_compacted' }));
+    assert.equal(preview(source.id).sessionStrategy, 'append_upstream');
+    fs.appendFileSync(path, '\n' + JSON.stringify(row) + '\n{"torn":');
+    const plan = preview(source.id);
+    assert.equal(plan.sessionStrategy, 'fresh');
+    assert.match(plan.fallbackReason!, /压缩/);
+    assert.doesNotMatch(plan.upstreams.find(u => u.pointId === clean.id)!.reason, /压缩/);
+    assert.equal(preview(clean.id).sessionStrategy, 'append_upstream');
+    store.updatePointRuntime(source.id, { nativeSessionId: harness + '-replacement' });
+    assert.equal(preview(source.id).sessionStrategy, 'append_upstream');
   }
 });
 
@@ -293,7 +386,7 @@ test('Codex desktop rollouts coalesce per-step usage, format exec tool titles, a
 
 test('detection discovers harnesses dynamically without hardcoded private models', async () => {
   const statuses = await detectHarnesses();
-  assert.deepEqual(statuses.map(h => h.kind), ['codex', 'agy', 'claude']);
+  assert.deepEqual(statuses.map(h => h.kind), HARNESSES);
   for (const status of statuses) {
     assert.ok(Array.isArray(status.models));
     assert.equal(typeof status.defaultModel, 'string');
@@ -386,8 +479,10 @@ function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://loc
 
 function isolateHome(t: TestContext, home: string) {
   setEnv(t, 'HOME', home);
+  setEnv(t, 'DSH_HOME', join(home, '.dsh'));
   setEnv(t, 'CODEX_HOME', '');
-  setEnv(t, 'CLAUDE_CONFIG_DIR', '');
+  // An empty override can send Claude's config backups to the repository cwd.
+  setEnv(t, 'CLAUDE_CONFIG_DIR', join(home, '.claude'));
 }
 
 test('install-skill copies the bundled Skill into a custom directory or the isolated default home', async t => {
@@ -603,6 +698,110 @@ function stubSuccessfulWorker(bin: string) {
   writeFileSync(bin, `#!/usr/bin/env node
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
 `, { mode: 0o755 });
+}
+
+test('legacy Codex .jsonl.zst imports check native compaction before auto preview and launch', async t => {
+  const { store, apiUrl, goalId, taskId, bin, runner, completed, create } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  const dir = join(store.dataDir, '.codex/sessions/2026/01/01');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'rollout-2026-01-01T10-00-00-legacy.jsonl.zst');
+  const rows = [
+    { type: 'session_meta', payload: { id: 'legacy', cwd: store.dataDir } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'Explain context_compacted' } },
+    { type: 'event_msg', payload: { type: 'agent_message', message: 'Source answer' } },
+  ].map(row => JSON.stringify(row)).join('\n');
+  const clean = zstdCompressSync(Buffer.from(rows));
+  writeFileSync(path, clean);
+  const { point } = await runner.importNativeSession({ goalId, taskId, harness: 'codex', sessionId: 'legacy', path });
+  const child = create('Continue', point.id);
+  const preview = async (id = child, query = '') => (await fetch(apiUrl + '/api/points/' + id + '/context' + query)).json();
+  assert.equal((await preview()).sessionStrategy, 'append_upstream');
+
+  writeFileSync(path, 'invalid archive');
+  const invalid = await preview();
+  assert.equal(invalid.sessionStrategy, 'fresh');
+  assert.match(invalid.fallbackReason, /无法验证/);
+  rmSync(path);
+  writeFileSync(path + '.clean', clean);
+  symlinkSync(path + '.clean', path);
+  assert.match((await preview()).fallbackReason, /无法验证/);
+  rmSync(path);
+
+  // Model an old import: the boundary exists only in the rollout, not the Run events.
+  writeFileSync(path, zstdCompressSync(Buffer.from(rows + '\n{"type":"compacted","payload":{}}')));
+  const plan = await preview();
+  assert.equal(plan.sessionStrategy, 'fresh');
+  assert.match(plan.fallbackReason, /有损压缩/);
+  assert.equal(plan.inheritNativeSessionId, null);
+  assert.equal(plan.kvCacheAttempted, false);
+  assert.equal(plan.upstreams[0].delivery, 'card_and_read');
+  assert.match(plan.compiledPrompt, /L0 cards[^]*Source answer/);
+  assert.equal((await preview(child, '?inheritStrategy=append')).sessionStrategy, 'append_upstream');
+  assert.equal((await preview(child, '?inheritStrategy=fork')).sessionStrategy, 'fork_upstream');
+  assert.equal((await preview(point.id, '?mode=resume')).sessionStrategy, 'resume_self');
+
+  writeFileSync(bin, `#!/usr/bin/env node
+require('node:fs').writeFileSync('args.json', JSON.stringify(process.argv.slice(2)));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+`, { mode: 0o755 });
+  const { run } = await runner.startPointRun({ pointId: child });
+  await completed;
+  assert.equal(run.sessionStrategy, 'fresh');
+  assert.equal(store.getRun(run.id)?.status, 'done');
+  const args = JSON.parse(readFileSync(join(store.dataDir, 'args.json'), 'utf8'));
+  assert.equal(args[0], 'exec');
+  for (const arg of ['resume', 'fork', 'legacy']) assert.ok(!args.includes(arg));
+});
+
+for (const streamMarker of [false, true]) {
+  test(`Codex compaction (stream: ${streamMarker}) survives resume and changes both preview and launch`, async t => {
+    const { store, bus, apiUrl, goalId, taskId, bin, runner, completed, create } = await httpFixture(t);
+    const path = seedCodexRollout(t, store.dataDir);
+    store.updateGoal(goalId, { description: 'Goal constraint' });
+    store.updateTask(taskId, { description: 'Task constraint' });
+    const parent = create('Seed'), child = create('Continue', parent);
+    writeFileSync(bin, `#!/usr/bin/env node
+const send = row => console.log(JSON.stringify(row));
+send({type:'thread.started',thread_id:'parent'});
+require('node:fs').appendFileSync(${JSON.stringify(path)}, JSON.stringify({type:'compacted',payload:{}})+'\\n');
+if (${streamMarker}) send({type:'context_compacted'});
+send({type:'item.completed',item:{type:'agent_message',text:'Source answer'}});
+`, { mode: 0o755 });
+    const { run } = await runner.startPointRun({ pointId: parent });
+    await completed;
+    const preview = async (query = '') => (await fetch(apiUrl + '/api/points/' + child + '/context' + query)).json();
+    const plan = await preview();
+    assert.equal(plan.sessionStrategy, 'fresh');
+    assert.match(plan.fallbackReason, /压缩/);
+    assert.equal(plan.kvCacheAttempted, false);
+    assert.equal(plan.inheritNativeSessionId, null);
+    assert.equal(plan.upstreams[0].delivery, 'card_and_read');
+    assert.match(plan.compiledPrompt, /Goal constraint[^]*Task constraint[^]*L0 cards[^]*Source answer[^]*read-session/);
+    assert.equal((await preview('?inheritStrategy=append')).sessionStrategy, 'append_upstream');
+    assert.equal((await preview('?inheritStrategy=fork')).sessionStrategy, 'fork_upstream');
+    assert.equal((await preview('?mode=fresh')).fallbackReason, null);
+    const self = await fetch(apiUrl + '/api/points/' + parent + '/context?mode=resume');
+    assert.equal((await self.json()).sessionStrategy, 'resume_self');
+    const timeline = bus.buildSessionView({ level: 'index', point: store.getPoint(parent)!,
+      run: store.getRun(run.id), crossReads: [] });
+    assert.equal(timeline.events.filter(e => e.contextCompacted).length, 1);
+
+    const resumed = store.createRun({ goalId, pointId: parent, harness: 'codex', model: 'default',
+      mode: 'resume', nativeSessionId: 'parent', compiledPrompt: 'Continue', eventsPath: join(store.runsDir, 'next.jsonl') });
+    store.updateRun(resumed.id, { status: 'done' });
+    store.updatePointRuntime(parent, { lastRunId: resumed.id });
+    rmSync(path);
+    create('Sibling', parent);
+    assert.match((await preview()).fallbackReason, /压缩/);
+    stubSuccessfulWorker(bin);
+    const { run: launched } = await runner.startPointRun({ pointId: child });
+    assert.equal(launched.sessionStrategy, 'fresh');
+    assert.equal(launched.compiledPrompt, plan.compiledPrompt);
+    await runner.shutdown();
+    store.updatePointRuntime(parent, { nativeSessionId: 'replacement' });
+    assert.equal((await preview()).sessionStrategy, 'fork_upstream');
+  });
 }
 
 test('PATCH autoAdvance starts A and each completion launches exactly the next ready Point', { timeout: 10000 }, async t => {
@@ -2214,7 +2413,7 @@ console.log(JSON.stringify(args[0] === 'exec' ? { type: 'item.completed', item: 
 
   // Full access applies to workers only, so planners must still be limited.
   store.updateSettings({ defaultEffort: 'max', permissionMode: 'full-access' });
-  const planner: Record<HarnessKind, (args: string[]) => boolean> = {
+  const planner: Record<Exclude<HarnessKind, 'dsh'>, (args: string[]) => boolean> = {
     codex: args => args.includes('sandbox_mode="read-only"') && args.includes('--ephemeral'),
     agy: args => args.includes('plan') && args.includes('--sandbox'),
     claude: args => args[args.indexOf('--tools') + 1] === '' && args.join(' ').includes('"disableAllHooks":true'),
@@ -2226,6 +2425,7 @@ console.log(JSON.stringify(args[0] === 'exec' ? { type: 'item.completed', item: 
       store.updateSettings({ defaultModels: { claude: model } });
       const expected = { codex, agy: 'xhigh', claude: 'max' };
       for (const harness of HARNESSES) {
+        if (harness === 'dsh') continue; // Headless uses profile settings; covered in dsh.test.ts.
         assert.equal(await run(harness), expected[harness], `${harness} default`);
         assert.equal(await run(harness, 'high'), 'high', `${harness} explicit`);
         await runner.planGraph({ goalId, instruction: 'x', harness });

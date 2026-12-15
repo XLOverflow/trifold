@@ -13,8 +13,7 @@ const root = dirname(import.meta.dirname);
 const pythonHome = process.env.HOME; // Preserve user-installed Pillow outside the isolated demo home.
 const chrome = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const host = '127.0.0.1';
-const port = 4399;
-const origin = `http://${host}:${port}`;
+let origin;
 const cwd = '/workspace/acme-billing';
 
 async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
@@ -26,15 +25,22 @@ async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
   return data;
 }
 
+function saveResult(point, summary, artifacts = []) {
+  return api('/points/' + point.id, {
+    status: 'done', staleReason: null,
+    conclusion: { summary, source: 'human_edit', artifacts, highlights: [], updatedAt: new Date().toISOString() },
+  }, 'PATCH');
+}
+
 async function seed(home) {
   const { goal } = await api('/goals', {
-    title: 'Ship Billing v2 Migration', cwd,
+    title: 'Billing v2 rollout', cwd,
     description: 'Move checkout to Billing v2 without duplicate charges or slower payments.',
   });
   const base = '/goals/' + goal.id;
   const { tasks: [investigate] } = await api(base + '/graph');
-  await api('/tasks/' + investigate.id, { title: 'Parallel Investigation' }, 'PATCH');
-  const { task: ship } = await api(base + '/tasks', { title: 'Converge & Ship' });
+  await api('/tasks/' + investigate.id, { title: 'Parallel audits' }, 'PATCH');
+  const { task: ship } = await api(base + '/tasks', { title: 'Release plan' });
 
   // Import synthetic native transcripts so Trifold itself builds the runs and events.jsonl.
   async function session(task, title, harness, sessionId, rows) {
@@ -66,7 +72,7 @@ async function seed(home) {
       ].join('\n') } },
     ]);
 
-  const benchmark = await session(investigate, 'Benchmark checkout latency & retry UX', 'agy',
+  const benchmark = await session(investigate, 'Benchmark checkout latency', 'agy',
     'd7f09de5-8102-4893-b116-ff87a203cfc3', [
       { type: 'USER_INPUT', content: 'Measure checkout p99 under load and verify the retry flow on timeout.' },
       { tool_calls: [{ name: 'run_command', args: 'k6 run --vus 50 --duration 5m checkout.js' }] },
@@ -81,16 +87,12 @@ async function seed(home) {
       ].join('\n') },
     ]);
 
-  const decision = 'Canary 5% traffic with automatic rollback on p99 > 400ms';
+  const decision = 'Canary at 5%. Roll back if p99 exceeds 400 ms.';
   const { point: gate } = await api(base + '/points', {
-    title: 'Decision: Rollout Guardrail', taskId: ship.id, prompt: decision, lockedByHuman: true,
+    title: 'Set rollout guardrails', taskId: ship.id, prompt: decision, lockedByHuman: true,
   });
-  await api('/points/' + gate.id, {
-    status: 'done',
-    conclusion: { summary: decision, source: 'human_edit', artifacts: [], highlights: [], updatedAt: new Date().toISOString() },
-  }, 'PATCH');
-
-  const runbook = await session(ship, 'Synthesize Migration Runbook', 'codex',
+  await saveResult(gate, decision);
+  const runbook = await session(ship, 'Write the migration runbook', 'codex',
     '01999ad5-c9a6-7a49-821f-7332d211b597', [
       { type: 'event_msg', payload: { type: 'user_message', message: 'Turn both audits and the rollout decision into a release checklist.' } },
       { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: 'cat ops/billing/canary.yml' } },
@@ -104,15 +106,12 @@ async function seed(home) {
     const result = await api(`/points/${target.id}/session?callerPointId=${runbook.id}&level=${level}`);
     assert(result.events.some(e => e.kind === 'tool_call'));
   }
-  await api(`/points/${runbook.id}/agent/commit`, {
-    artifacts: ['ops/billing/runbook.md', 'ops/billing/canary.yml'],
-    summary: [
-      '### Ready for a 5% canary',
-      '1. Verify `event.id` deduplication in [stripe.ts:42](server/webhooks/stripe.ts#L42).',
-      '2. Enable `billing_v2` for **5%** of customers. Baseline p99: **318 ms**.',
-      '3. **Roll back automatically** if checkout `p99 > 400ms`.',
-    ].join('\n'),
-  });
+  await saveResult(runbook, [
+    '### Ready for a 5% canary',
+    '1. Verify `event.id` deduplication in [stripe.ts:42](server/webhooks/stripe.ts#L42).',
+    '2. Enable `billing_v2` for **5%** of customers. Baseline p99: **318 ms**.',
+    '3. **Roll back automatically** if checkout `p99 > 400ms`.',
+  ].join('\n'), ['ops/billing/runbook.md', 'ops/billing/canary.yml']);
 
   const graph = await api(base + '/graph');
   assert.equal(graph.points.length, 4);
@@ -190,7 +189,10 @@ async function connect(browser) {
   await send('Log.enable');
   await send('Runtime.enable');
   await send('Page.enable');
-  await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
+  await send('Emulation.setDeviceMetricsOverride', { width: 1560, height: 900, deviceScaleFactor: 2, mobile: false });
+  await send('Emulation.setUserAgentOverride', {
+    userAgent: (await send('Browser.getVersion')).userAgent, acceptLanguage: 'en-US',
+  });
   await send('Page.navigate', { url: origin });
   await wait(`document.querySelectorAll('.tf-node-card').length === 4 && document.querySelector('.tf-sidebar [title="./.trifold"]') !== null`);
   await evaluate('document.fonts.ready.then(() => true)');
@@ -201,8 +203,9 @@ async function connect(browser) {
       ...Array.from(document.querySelectorAll('[title]'), e => e.title)
     ].join('\\n')`);
     assert(text.includes(cwd));
+    assert.doesNotMatch(text.replace('简体中文', ''), /\p{Script=Han}/u, 'Non-English demo copy');
     assert.doesNotMatch(text, /\/(?:Users|home|private|var|tmp)\/|gh[op]_|bnpm[.]byted/i);
-    assert(!await evaluate(`!!document.querySelector('.tf-toast[data-tone="error"],select[aria-label="选择模型"] option[value]:not([value=""])')`));
+    assert(!await evaluate(`!!document.querySelector('.tf-toast[data-tone="error"],select[aria-label="Choose model"] option[value]:not([value=""])')`));
     const { data } = await send('Page.captureScreenshot', { format: 'png' });
     assert.deepEqual(errors, [], 'Browser errors: ' + errors.join('; '));
     writeFileSync(file, Buffer.from(data, 'base64'));
@@ -239,18 +242,14 @@ async function storyboard({ send, evaluate, wait, capture }, { audit, benchmark,
     }
   }
 
-  await click('[aria-label="切换深色外观"]', '', 0);
-  await wait(`document.documentElement.dataset.theme === 'dark'`);
-  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 780, y: 400 });
-  await sleep(240);
-  await capture('trifold-hero-dark.png');
-  await click('[aria-label="切换浅色外观"]', '', 0);
-  await wait(`!document.documentElement.dataset.theme`);
-  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 780, y: 400 });
-  await sleep(240);
   await frame(950);
   await click('.tf-node-card', runbook.title, 240);
-  await wait(`document.querySelector('.tf-drawer')?.innerText.includes('Fork 复用 KV Cache')`);
+  await wait(`document.querySelector('.tf-drawer')?.innerText.includes('Summary + on-demand read')`);
+  // Pan by half the drawer width to center the graph in the space left of it.
+  const pan = deltaX => send('Input.dispatchMouseEvent', {
+    type: 'mouseWheel', x: 310, y: 230, deltaX: deltaX * 2, deltaY: 0,
+  });
+  await pan(280);
   await sleep(250);
   await frame(400);
   const scroll = await evaluate(`(() => {
@@ -269,7 +268,16 @@ async function storyboard({ send, evaluate, wait, capture }, { audit, benchmark,
   assert(await evaluate(`[...document.querySelectorAll('.tf-node-card')].every(e =>
     e.getBoundingClientRect().right < document.querySelector('.tf-drawer').getBoundingClientRect().left)`),
     'Drawer obscures graph');
-  await frame(1500, 'trifold-hero.png');
+  await click('[aria-label="Switch to dark mode"]', '', 0);
+  await wait(`document.documentElement.dataset.theme === 'dark'`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 310, y: 230 });
+  await sleep(240);
+  await capture('trifold-hero-dark-en.png');
+  await click('[aria-label="Switch to light mode"]', '', 0);
+  await wait(`!document.documentElement.dataset.theme`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 310, y: 230 });
+  await sleep(240);
+  await frame(1500, 'trifold-hero-en.png');
   await click('.tf-drawer [role=tab]', 'Session');
   await wait(`document.querySelector('.tf-drawer')?.innerText.includes('exec_command')`);
   await frame(950);
@@ -288,21 +296,21 @@ async function storyboard({ send, evaluate, wait, capture }, { audit, benchmark,
     await send('Input.insertText', { text });
     await frame(100);
   }
-  await click('.tf-drawer button', '保存');
+  await click('.tf-drawer button', 'Save');
   // A brief edit invalidates *both* the audit and its dependent. Show the audit's
-  // follow-up commit before the final shot; don't fake a downstream-only counter.
+  // revised result before the final shot; don't fake a downstream-only counter.
   await wait(`document.querySelectorAll('.tf-node-card[data-status=stale]').length === 2`);
   await sleep(180);
   await frame(450);
-  await api(`/points/${audit.id}/agent/commit`, {
-    summary: '### No duplicate charges after 24h\n- Replayed 1,000 delayed events. Each `event.id` produced one ledger entry.',
-  });
-  await wait(`document.querySelector('.tf-commandbar-wrap')?.innerText.includes('重算过期点 (1)') &&
+  await saveResult(audit,
+    '### No duplicate charges after 24h\n- Replayed 1,000 delayed events. Each `event.id` produced one ledger entry.');
+  await wait(`document.querySelector('.tf-commandbar-wrap')?.innerText.includes('Rerun stale (1)') &&
     document.querySelector('.tf-node-card[data-status=stale]')?.innerText.includes(${JSON.stringify(runbook.title)})`);
   await sleep(200);
   await frame(600);
-  await click('[aria-label="关闭探索点面板"]');
+  await click('[aria-label="Close point panel"]');
   await wait(`!document.querySelector('.tf-drawer')`);
+  await pan(-280);
   await sleep(240);
   await frame(1500);
   return frames;
@@ -315,10 +323,10 @@ from PIL import Image, ImageDraw
 
 shots = json.load(sys.stdin)
 # A single adaptive palette keeps static text identical between frames.
-sheet = Image.new('RGB', (1280, 800 * len(shots)))
+sheet = Image.new('RGB', (1560, 900 * len(shots)))
 for i, shot in enumerate(shots):
     with Image.open(shot['file']) as im:
-        sheet.paste(im.resize((1280, 800), Image.Resampling.LANCZOS), (0, i * 800))
+        sheet.paste(im.resize((1560, 900), Image.Resampling.LANCZOS), (0, i * 900))
 sheet = sheet.quantize(colors=256)
 cursor = Image.new('RGBA', (80, 100))
 ImageDraw.Draw(cursor).polygon([(4,4),(4,79),(22,61),(37,96),(52,89),(36,56),(66,56)],
@@ -342,7 +350,7 @@ def add(image, duration, x, y, click=False):
 
 x, y = 780, 400
 for i, shot in enumerate(shots):
-    image = sheet.crop((0, 800*i, 1280, 800*(i+1)))
+    image = sheet.crop((0, 900*i, 1560, 900*(i+1)))
     add(image, shot['duration'], x, y, shot.get('click'))
     if 'move' in shot:
         u, v = shot['move']['x'], shot['move']['y']
@@ -352,7 +360,7 @@ for i, shot in enumerate(shots):
             add(image, 40, x+(u-x)*t, y+(v-y)*t)
         x, y = u, v
 assert 10000 <= sum(delays) <= 12000
-frames[0].save('trifold-demo.gif', save_all=True, append_images=frames[1:], duration=delays,
+frames[0].save('trifold-demo-en.gif', save_all=True, append_images=frames[1:], duration=delays,
                loop=0, optimize=True, disposal=1)
 print(f'{len(frames)} frames, {sum(delays)/1000:.2f}s')
 `], { input: JSON.stringify(frames), stdio: ['pipe', 'inherit', 'inherit'], env: { ...process.env, HOME: pythonHome } });
@@ -369,21 +377,22 @@ const home = mkdtempSync(join(tmpdir(), 'trifold-demo-'));
 process.chdir(home);
 process.env.HOME = home;
 process.env.TRIFOLD_DATA_DIR = './.trifold';
-const { server, store, runner } = startServer({ host, port, seed: false });
+const { server, store, runner } = startServer({ host, port: 0, seed: false });
 // Keep health checks away from the host's binaries, model settings and sessions.
 runner.detectHarnesses = async () => ['codex', 'agy'].map(kind => ({
-  kind, available: true, binaryPath: null, version: null, defaultModel: '', models: [],
+  kind, available: true, binaryPath: null, version: null, defaultModel: '', models: [], efforts: ['high'], defaultEffort: 'high',
 }));
 let browser;
 try {
-  server.listen(port, host);
+  server.listen(0, host);
   await once(server, 'listening');
+  origin = `http://${host}:${server.address().port}`;
   const points = await seed(home);
   console.log('Verified four locked points, three context deliveries and two session reads');
   browser = spawn(chrome, [
     '--headless', '--use-mock-keychain', '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--disable-extensions', '--disable-gpu', '--hide-scrollbars',
-    '--force-color-profile=srgb', '--window-size=1280,800', '--user-data-dir=' + join(home, 'profile'),
+    '--force-color-profile=srgb', '--window-size=1560,900', '--user-data-dir=' + join(home, 'profile'),
     ...(chrome.endsWith('chrome-headless-shell') ? ['--single-process'] : []), 'about:blank',
   ], { stdio: 'ignore', env: { HOME: home, TMPDIR: home, PATH: process.env.PATH } });
   await once(browser, 'spawn');
@@ -391,10 +400,10 @@ try {
   const frames = await storyboard(page, points);
   page.ws.close();
   encode(frames);
-  assert(statSync('trifold-demo.gif').size <= 1_800_000, 'GIF exceeds 1.8 MB');
+  assert(statSync('trifold-demo-en.gif').size <= 1_800_000, 'GIF exceeds 1.8 MB');
   const assets = join(root, 'docs/assets');
   mkdirSync(assets, { recursive: true });
-  for (const name of ['trifold-hero.png', 'trifold-hero-dark.png', 'trifold-demo.gif']) {
+  for (const name of ['trifold-hero-en.png', 'trifold-hero-dark-en.png', 'trifold-demo-en.gif']) {
     copyFileSync(name, join(assets, name));
     console.log(name, statSync(name).size, 'bytes');
   }

@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { goalLabel, showEnglishStarter, starterPoint, starterTask } from './lib/starter.ts';
+import { language, subscribeLanguage, tr } from './lib/i18n.ts';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, useLayoutEffect } from 'react';
 import {
   AlertCircle,
   Inbox,
@@ -11,7 +13,6 @@ import {
 } from 'lucide-react';
 import type { UpdateGoalInput, UpdateSettingsInput } from '../../shared/interfaces.ts';
 import {
-  HARNESSES,
   type Goal,
   type GoalGraphSnapshot,
   type GoalRemoteConfig,
@@ -77,6 +78,11 @@ interface ToastItem {
 const STORAGE_THEME_KEY = 'trifold-theme';
 
 export function App() {
+  const locale = useSyncExternalStore(subscribeLanguage, language);
+  useLayoutEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
+
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
       return localStorage.getItem(STORAGE_THEME_KEY) === 'dark'
@@ -166,14 +172,14 @@ export function App() {
       setHealthError(null);
       if (refresh) {
         const summary = next.harnesses.map(h =>
-          `${getHarnessShortName(h.kind)} ${h.available ? '就绪' : '离线'}`,
+          `${getHarnessShortName(h.kind)} ${h.available ? tr('就绪') : tr('离线')}`,
         );
         pushToast(summary.join(' · '));
       }
     } catch (err) {
       const message = getErrorMessage(err);
       setHealthError(message);
-      if (refresh) pushToast(`重新检测失败：${message}`, 'error');
+      if (refresh) pushToast(tr('重新检测失败：{0}', message), 'error');
     } finally {
       setRefreshingHealth(false);
     }
@@ -189,7 +195,7 @@ export function App() {
         setGoals(goals);
         setSelectedGoalId((goals.find((g) => !g.archived) ?? goals[0])?.id ?? null);
       } catch (err) {
-        pushToast(`加载目标列表失败：${getErrorMessage(err)}`, 'error');
+        pushToast(tr('加载目标列表失败：{0}', getErrorMessage(err)), 'error');
       } finally {
         setGoalsLoaded(true);
       }
@@ -314,15 +320,16 @@ export function App() {
   }, [importMode, settingsTab, createPointModal.open, selectedPointId, previewPlan]);
 
   // Derived graph collections
-  const tasks = snapshot?.tasks ?? [];
-  const points = snapshot?.points ?? [];
+  const starter = showEnglishStarter(snapshot?.goal);
+  const tasks = useMemo(() => (starter ? snapshot?.tasks.map(starterTask) : snapshot?.tasks) ?? [], [snapshot, starter]);
+  const points = useMemo(() => (starter ? snapshot?.points.map(starterPoint) : snapshot?.points) ?? [], [snapshot, starter]);
   const edges = snapshot?.edges ?? [];
   const crossReads = snapshot?.crossReads ?? [];
   const liveRunIds = snapshot?.liveRunIds ?? [];
   const runsByPoint = snapshot?.runsByPoint ?? {};
   const goalUsage = useMemo(
     () => summarizeTokens(Object.values(runsByPoint).flat()),
-    [runsByPoint],
+    [runsByPoint, locale],
   );
 
   const pointsById = useMemo(
@@ -360,15 +367,10 @@ export function App() {
     [points, liveRunIds],
   );
 
-  const readyCount = useMemo(
-    () => computeReadyPointIds(points, edges, false).length,
+  const readyPointIds = useMemo(
+    () => computeReadyPointIds(points, edges),
     [points, edges],
   );
-
-  const defaultHarness: HarnessKind = useMemo(() => {
-    const available = (kind: HarnessKind) => health?.harnesses.find((h) => h.kind === kind)?.available;
-    return HARNESSES.find(available) ?? 'codex';
-  }, [health]);
 
   // Action Handlers
   const handleSelectPoint = (
@@ -407,9 +409,11 @@ export function App() {
       const { goal } = await createGoal(data);
       setGoals((prev) => [goal, ...prev]);
       setSelectedGoalId(goal.id);
-      pushToast(`已创建目标「${goal.title}」`);
+      setActiveView('graph');
+      setSidebarOpen(false);
+      pushToast(tr('已创建目标「{0}」', goal.title));
     } catch (err) {
-      pushToast(`创建目标失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('创建目标失败：{0}', getErrorMessage(err)), 'error');
       throw err;
     }
   };
@@ -423,26 +427,26 @@ export function App() {
           ordered = (await fetchGoals()).goals;
         } catch (err) {
           ordered = goals.map((g) => g.id === goalId ? goal : g);
-          pushToast(`刷新目标列表失败：${getErrorMessage(err)}`, 'error');
+          pushToast(tr('刷新目标列表失败：{0}', getErrorMessage(err)), 'error');
         }
         setGoals(ordered);
         if (data.archived) {
           const next = ordered.find((g) => !g.archived);
           if (next) setSelectedGoalId((id) => id === goalId ? next.id : id);
         }
-        if (data.archived !== undefined) pushToast(goal.archived ? '目标已归档' : '已取消归档');
-        else pushToast(goal.pinned ? '目标已置顶' : '已取消置顶');
+        if (data.archived !== undefined) pushToast(goal.archived ? tr('目标已归档') : tr('已取消归档'));
+        else pushToast(goal.pinned ? tr('目标已置顶') : tr('已取消置顶'));
         return;
       }
       setGoals((prev) => prev.map((g) => (g.id === goalId ? goal : g)));
       await refreshGraph(goalId, { silent: true });
       if (staledPointIds && staledPointIds.length > 0) {
-        pushToast(`目标设置已保存，${staledPointIds.length} 个探索点标为需重算`, 'warning');
+        pushToast(tr('目标设置已保存，{0} 个探索点标为需重算', staledPointIds.length), 'warning');
       } else {
-        pushToast('目标设置已保存');
+        pushToast(tr('目标设置已保存'));
       }
     } catch (err) {
-      pushToast(`更新目标失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('更新目标失败：{0}', getErrorMessage(err)), 'error');
       throw err;
     }
   };
@@ -464,9 +468,9 @@ export function App() {
         }
         return next;
       });
-      pushToast('目标已删除');
+      pushToast(tr('目标已删除'));
     } catch (err) {
-      pushToast(`删除目标失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('删除目标失败：{0}', getErrorMessage(err)), 'error');
     } finally {
       if (deletingGoalIdRef.current === goalId) deletingGoalIdRef.current = null;
     }
@@ -481,7 +485,7 @@ export function App() {
       await createTask(selectedGoalId, data);
       await refreshGraph(selectedGoalId, { silent: true });
     } catch (err) {
-      pushToast(`创建任务失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('创建任务失败：{0}', getErrorMessage(err)), 'error');
       throw err;
     }
   };
@@ -495,12 +499,12 @@ export function App() {
       const res = await updateTask(taskId, data);
       await refreshGraph(selectedGoalId, { silent: true });
       if (res.staledPointIds.length > 0) {
-        pushToast(`任务已保存，${res.staledPointIds.length} 个探索点标为需重算`, 'warning');
+        pushToast(tr('任务已保存，{0} 个探索点标为需重算', res.staledPointIds.length), 'warning');
       } else {
-        pushToast('任务已保存');
+        pushToast(tr('任务已保存'));
       }
     } catch (err) {
-      pushToast(`更新任务失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('更新任务失败：{0}', getErrorMessage(err)), 'error');
       throw err;
     }
   };
@@ -515,9 +519,9 @@ export function App() {
         setJumpBackStack([]);
       }
       await refreshGraph(selectedGoalId, { silent: true });
-      pushToast('任务已删除');
+      pushToast(tr('任务已删除'));
     } catch (err) {
-      pushToast(`删除任务失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('删除任务失败：{0}', getErrorMessage(err)), 'error');
     }
   };
 
@@ -537,7 +541,7 @@ export function App() {
       let targetTaskId = data.taskId;
       if (!targetTaskId) {
         const { task } = await createTask(selectedGoalId, {
-          title: data.newTaskTitle || '默认任务',
+          title: data.newTaskTitle || tr('默认任务'),
         });
         targetTaskId = task.id;
       }
@@ -555,13 +559,13 @@ export function App() {
         try {
           await runPoint(res.point.id, { mode: 'auto' });
         } catch (runErr) {
-          pushToast(`节点已创建，但启动运行失败：${getErrorMessage(runErr)}`, 'error');
+          pushToast(tr('节点已创建，但启动运行失败：{0}', getErrorMessage(runErr)), 'error');
         }
       }
       await refreshGraph(selectedGoalId, { silent: true });
       handleSelectPoint(res.point.id, data.autoRun ? 'session' : 'overview');
     } catch (err) {
-      pushToast(`创建探索点失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('创建探索点失败：{0}', getErrorMessage(err)), 'error');
       throw err;
     }
   };
@@ -583,12 +587,12 @@ export function App() {
       await refreshGraph(selectedGoalId, { silent: true });
       if (res.staledPointIds.length > 0) {
         pushToast(
-          `已保存变更，并将 ${res.staledPointIds.length} 个下游探索点标记为需重算`,
+          tr('已保存变更，并将 {0} 个下游探索点标记为需重算', res.staledPointIds.length),
           'warning',
         );
       }
     } catch (err) {
-      pushToast(`保存失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('保存失败：{0}', getErrorMessage(err)), 'error');
       throw err;
     }
   };
@@ -603,7 +607,7 @@ export function App() {
       setJumpBackStack([]);
     }
     await refreshGraph(sourceGoalId, { silent: true });
-    pushToast(`已移入「${goal.title}」·「${task?.title ?? '主线任务'}」`);
+    pushToast(tr('已移入「{0}」·「{1}」', goal.title, task?.title ?? tr('主线任务')));
   };
 
   const handleDeletePoint = async (pointId: string) => {
@@ -615,9 +619,9 @@ export function App() {
         setJumpBackStack([]);
       }
       await refreshGraph(selectedGoalId, { silent: true });
-      pushToast('探索点已删除');
+      pushToast(tr('探索点已删除'));
     } catch (err) {
-      pushToast(`删除探索点失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('删除探索点失败：{0}', getErrorMessage(err)), 'error');
     }
   };
 
@@ -630,7 +634,7 @@ export function App() {
     return (
       unfinished.length === 0 ||
       window.confirm(
-        `以下上游还没完成：\n${unfinished.map((p) => `· ${p?.title}`).join('\n')}\n\n现在运行会消耗额度，且结果会被标为过期。仍要运行吗？`,
+        tr('以下上游还没完成：\n{0}\n\n现在运行会消耗额度，且结果会被标为过期。仍要运行吗？', unfinished.map((p) => `· ${p?.title}`).join('\n')),
       )
     );
   };
@@ -646,15 +650,15 @@ export function App() {
       await refreshGraph(selectedGoalId, { silent: true });
       if (res.staledPointIds.length > 0) {
         pushToast(
-          `已确认决定，${res.staledPointIds.length} 个下游探索点标为需重算`,
+          tr('已确认决定，{0} 个下游探索点标为需重算', res.staledPointIds.length),
           'warning',
         );
       } else {
-        pushToast(body.rerunPoint ? '已确认决定并继续执行' : '已记录决定并锁定节点');
+        pushToast(body.rerunPoint ? tr('已确认决定并继续执行') : tr('已保存决定，后续步骤会参考你的选择'));
       }
       return true;
     } catch (err) {
-      pushToast(`提交决定失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('提交决定失败：{0}', getErrorMessage(err)), 'error');
       throw err;
     }
   };
@@ -674,7 +678,7 @@ export function App() {
       await runPoint(pointId, body);
       await refreshGraph(selectedGoalId, { silent: true });
     } catch (err) {
-      pushToast(`启动运行失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('启动运行失败：{0}', getErrorMessage(err)), 'error');
     }
   };
 
@@ -683,9 +687,9 @@ export function App() {
     try {
       await stopPoint(pointId);
       await refreshGraph(selectedGoalId, { silent: true });
-      pushToast('已发送停止信号');
+      pushToast(tr('已发送停止信号'));
     } catch (err) {
-      pushToast(`停止运行失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('停止运行失败：{0}', getErrorMessage(err)), 'error');
     }
   };
 
@@ -695,9 +699,9 @@ export function App() {
       const res = await forkPoint(pointId);
       await refreshGraph(selectedGoalId, { silent: true });
       handleSelectPoint(res.point.id, 'overview');
-      pushToast(`已分叉出新探索点「${res.point.title}」`);
+      pushToast(tr('已分叉出新探索点「{0}」', res.point.title));
     } catch (err) {
-      pushToast(`分叉失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('分叉失败：{0}', getErrorMessage(err)), 'error');
     }
   };
 
@@ -710,7 +714,7 @@ export function App() {
       await createEdge(selectedGoalId, body);
       await refreshGraph(selectedGoalId, { silent: true });
     } catch (err) {
-      pushToast(`添加关联失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('添加关联失败：{0}', getErrorMessage(err)), 'error');
       throw err;
     }
   };
@@ -721,7 +725,7 @@ export function App() {
       await deleteEdge(edgeId);
       await refreshGraph(selectedGoalId, { silent: true });
     } catch (err) {
-      pushToast(`删除连线失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('删除连线失败：{0}', getErrorMessage(err)), 'error');
     }
   };
 
@@ -732,12 +736,12 @@ export function App() {
       const res = await runReadyPoints(selectedGoalId, { includeStale });
       await refreshGraph(selectedGoalId, { silent: true });
       if (res.startedRuns.length === 0) {
-        pushToast('当前没有可立即启动的就绪探索点');
+        pushToast(tr('当前没有可立即启动的就绪探索点'));
       } else {
-        pushToast(`已并行启动 ${res.startedRuns.length} 个探索点`);
+        pushToast(tr('已并行启动 {0} 个探索点', res.startedRuns.length));
       }
     } catch (err) {
-      pushToast(`推进就绪点失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('推进就绪点失败：{0}', getErrorMessage(err)), 'error');
     } finally {
       setRunningReady(false);
     }
@@ -756,10 +760,10 @@ export function App() {
       });
       setPreview({ goalId, plan: result });
       if (goalId !== currentGoalId.current) {
-        pushToast(`「${goalTitle}」的改动预览已生成，切回该目标查看`);
+        pushToast(tr('「{0}」的改动预览已生成，切回该目标查看', goalTitle ?? goalId));
       }
     } catch (err) {
-      pushToast(`规划失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('规划失败：{0}', getErrorMessage(err)), 'error');
     } finally {
       setPlanning(false);
     }
@@ -773,7 +777,7 @@ export function App() {
     try {
       const res = await applyGoalPatch(goalId, {
         ops: plan.ops,
-        reason: plan.summary ? `应用规划预览: ${plan.summary.slice(0, 60)}` : '应用图谱改动预览',
+        reason: plan.summary ? tr('应用规划预览: {0}', plan.summary.slice(0, 60)) : tr('应用图谱改动预览'),
       });
       setPreview(null);
       if (goalId !== currentGoalId.current) {
@@ -785,12 +789,12 @@ export function App() {
       }
       pushToast(
         res.staledPointIds.length > 0
-          ? `已应用 ${plan.ops.length} 项改动，${res.staledPointIds.length} 个下游点标记为过期`
-          : `已应用 ${plan.ops.length} 项图谱改动`,
+          ? tr('已应用 {0} 项改动，{1} 个下游点标记为过期', plan.ops.length, res.staledPointIds.length)
+          : tr('已应用 {0} 项图谱改动', plan.ops.length),
         res.staledPointIds.length > 0 ? 'warning' : 'info',
       );
     } catch (err) {
-      pushToast(`应用预览失败：${getErrorMessage(err)}`, 'error');
+      pushToast(tr('应用预览失败：{0}', getErrorMessage(err)), 'error');
     } finally {
       setApplyingPreview(false);
     }
@@ -806,7 +810,7 @@ export function App() {
     } catch (err) {
       const affected = result.goals.map(entry => entry.goal);
       setGoals(prev => [...affected, ...prev.filter(g => !affected.some(a => a.id === g.id))]);
-      pushToast(`刷新目标列表失败：${getErrorMessage(err)}`, 'warning');
+      pushToast(tr('刷新目标列表失败：{0}', getErrorMessage(err)), 'warning');
     }
     setImportMode(null);
     setActiveView('graph');
@@ -817,7 +821,7 @@ export function App() {
     } else {
       setSelectedGoalId(firstId);
     }
-    pushToast(`已创建 ${created} 个目标，导入 ${result.totalImportedPoints} 个历史会话`);
+    pushToast(tr('已创建 {0} 个目标，导入 {1} 个历史会话', created, result.totalImportedPoints));
   };
 
   const handleImportNativeSession = async (data: ImportSelection) => {
@@ -826,13 +830,13 @@ export function App() {
     const res = 'remoteKey' in data
       ? await importRemoteSession(selectedGoalId, data.remoteKey, { taskId, newTaskTitle })
       : await importNativeSession(selectedGoalId, {
-          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || '导入的原生会话' })).task.id,
+          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || tr('导入的原生会话') })).task.id,
           harness: data.harness, sessionId: data.sessionId, path: data.path, title: data.title,
         });
     if (currentGoalId.current !== selectedGoalId) return;
     await refreshGraph(selectedGoalId, { silent: true });
     handleSelectPoint(res.point.id, 'session');
-    pushToast(`已导入原生 Session「${res.point.title}」`);
+    pushToast(tr('已导入原生 Session「{0}」', res.point.title));
   };
 
   const handleUpdateSettings = useCallback(
@@ -845,14 +849,14 @@ export function App() {
             ? { ...prev, settings: res.settings, harnesses: res.harnesses }
             : { ok: true, settings: res.settings, harnesses: res.harnesses, dataDir: '' },
         );
-        const modeLabel = res.settings.permissionMode === 'full-access' ? '完全权限' : '工作区沙盒';
+        const modeLabel = res.settings.permissionMode === 'full-access' ? tr('完全权限') : tr('工作区沙盒');
         pushToast(
           body.permissionMode !== undefined
-            ? `已切换执行权限为「${modeLabel}」`
-            : '已更新默认配置',
+            ? tr('已切换执行权限为「{0}」', modeLabel)
+            : tr('已更新默认配置'),
         );
       } catch (err) {
-        pushToast(`更新配置失败：${getErrorMessage(err)}`, 'error');
+        pushToast(tr('更新配置失败：{0}', getErrorMessage(err)), 'error');
       }
     },
     [pushToast],
@@ -876,7 +880,7 @@ export function App() {
         onCreateGoal={handleCreateGoal}
         onUpdateGoal={handleUpdateGoal}
         onDeleteGoal={handleDeleteGoal}
-        tasks={tasks}
+        tasks={snapshot?.tasks ?? []}
         points={points}
         focusedTaskId={focusedTaskId}
         onFocusTask={(id) => setFocusedTaskId(id)}
@@ -911,7 +915,7 @@ export function App() {
               type="button"
               className="tf-icon-btn tf-mobile-only"
               onClick={() => setSidebarOpen(true)}
-              aria-label="打开导航侧边栏"
+              aria-label={tr('打开导航侧边栏')}
             >
               <Menu size={18} />
             </button>
@@ -934,16 +938,16 @@ export function App() {
                     letterSpacing: '-0.02em',
                   }}
                 >
-                  {selectedGoal.title}
+                  {goalLabel(selectedGoal)}
                 </h1>
-                {selectedGoal.archived && <span className="tf-badge">已归档</span>}
+                {selectedGoal.archived && <span className="tf-badge">{tr('已归档')}</span>}
                 {selectedGoal.remote ? (
                   <button
                     type="button"
                     className="tf-badge tf-mono tf-goal-cwd"
                     onClick={() => setImportMode('remote')}
-                    aria-label="查看 SSH 会话"
-                    title={`查看 SSH 会话 · ${selectedGoal.remote.sshTarget}:${selectedGoal.remote.remoteCwd}\n本地暂存目录：${selectedGoal.cwd}`}
+                    aria-label={tr('查看 SSH 会话')}
+                    title={tr('查看 SSH 会话 · {0}:{1}\n本地暂存目录：{2}', selectedGoal.remote.sshTarget, selectedGoal.remote.remoteCwd, selectedGoal.cwd)}
                     style={{ maxWidth: 280, flexShrink: 1, minWidth: 0, cursor: 'pointer' }}
                   >
                     <span className="tf-clamp-1">
@@ -966,14 +970,14 @@ export function App() {
                 {livePointCount > 0 && (
                   <span className="tf-badge tf-badge-running tf-tabular">
                     <span className="tf-dot tf-dot-running-live" />
-                    <span>{livePointCount} 运行中</span>
+                    <span>{livePointCount} {tr('运行中')}</span>
                   </span>
                 )}
                 {goalUsage && (
                   <span
                     className="tf-badge tf-mono tf-tabular"
                     style={{ flexShrink: 0, maxWidth: '50%' }}
-                    title={`Goal 累计\n${goalUsage.detail}`}
+                    title={tr('Goal 累计\n{0}', goalUsage.detail)}
                   >
                     <span className="tf-clamp-1">{goalUsage.label}</span>
                   </span>
@@ -994,7 +998,7 @@ export function App() {
 
           {/* View Switcher — Attention Inbox badge stays quiet/hidden when count === 0 */}
           {selectedGoal && (
-            <div className="tf-segmented" role="tablist" aria-label="视图切换">
+            <div className="tf-segmented" role="tablist" aria-label={tr('视图切换')}>
               <button
                 type="button"
                 role="tab"
@@ -1004,7 +1008,7 @@ export function App() {
                 onClick={() => setActiveView('graph')}
               >
                 <Network size={14} />
-                <span>图谱</span>
+                <span>{tr('图谱')}</span>
               </button>
 
               <button
@@ -1016,7 +1020,7 @@ export function App() {
                 onClick={() => setActiveView('inbox')}
               >
                 <Inbox size={14} />
-                <span>待拍板</span>
+                <span>{tr('待拍板')}</span>
                 {attentionCount > 0 && (
                   <span
                     className="tf-mono tf-tabular"
@@ -1048,7 +1052,7 @@ export function App() {
                 onClick={() => setActiveView('list')}
               >
                 <List size={14} />
-                <span>列表</span>
+                <span>{tr('列表')}</span>
               </button>
             </div>
           )}
@@ -1060,8 +1064,10 @@ export function App() {
             disabled={snapshot?.goal.id !== selectedGoalId}
             goal={selectedGoal}
             onToggleAutoAdvance={(autoAdvance) => handleUpdateGoal(selectedGoal.id, { autoAdvance })}
-            defaultHarness={defaultHarness}
-            readyCount={readyCount}
+            harnesses={health?.harnesses}
+            readyPointIds={readyPointIds}
+            onOpenPoint={handleSelectPoint}
+            onOpenHarnesses={() => setSettingsTab('harnesses')}
             staleCount={staleCount}
             pointsById={pointsById}
             edges={edges}
@@ -1094,7 +1100,7 @@ export function App() {
               }}
             >
               <Loader2 size={16} className="animate-spin" />
-              <span>正在连接 Trifold 控制面…</span>
+              <span>{tr('正在连接 Trifold 控制面…')}</span>
             </div>
           ) : !selectedGoal ? (
             <EmptyGoalWorkspace onCreateGoal={handleCreateGoal} />
@@ -1119,14 +1125,14 @@ export function App() {
                 }}
               >
                 <AlertCircle size={18} />
-                <span>加载图谱失败：{graphError}</span>
+                <span>{tr('加载图谱失败：')}{graphError}</span>
               </div>
               <button
                 type="button"
                 className="tf-btn"
                 onClick={() => selectedGoalId && void refreshGraph(selectedGoalId)}
               >
-                重试
+                {tr('重试')}
               </button>
             </div>
           ) : loadingGraph && !snapshot ? (
@@ -1141,7 +1147,7 @@ export function App() {
               }}
             >
               <Loader2 size={16} className="animate-spin" />
-              <span>加载目标图谱…</span>
+              <span>{tr('加载目标图谱…')}</span>
             </div>
           ) : (
             <>
@@ -1209,6 +1215,7 @@ export function App() {
               {selectedPoint && (
                 <PointDrawer
                   point={selectedPoint}
+                  original={starter ? snapshot?.points.find(p => p.id === selectedPoint.id) : undefined}
                   goals={goals}
                   tasks={tasks}
                   allPoints={points}
@@ -1316,7 +1323,7 @@ export function App() {
                 onClick={() =>
                   setToasts((prev) => prev.filter((item) => item.id !== t.id))
                 }
-                aria-label="关闭通知"
+                aria-label={tr('关闭通知')}
               >
                 <X size={13} />
               </button>
@@ -1403,7 +1410,7 @@ function EmptyGoalWorkspace({
               letterSpacing: '-0.02em',
             }}
           >
-            创建第一个目标
+            {tr('创建第一个目标')}
           </h2>
         </div>
 
@@ -1416,12 +1423,12 @@ function EmptyGoalWorkspace({
               color: 'var(--color-body)',
             }}
           >
-            目标名称
+            {tr('目标名称')}
           </label>
           <input
             id="empty-goal-title"
             className="tf-input"
-            placeholder="例如：重构本地索引存储引擎"
+            placeholder={tr('例如：给新同事写一份项目上手指南')}
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             autoFocus
@@ -1438,7 +1445,7 @@ function EmptyGoalWorkspace({
               color: 'var(--color-body)',
             }}
           >
-            工作目录（Agent 会在这里读写文件）
+            {tr('工作目录（Agent 会在这里读写文件）')}
           </label>
           <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
             <input
@@ -1451,7 +1458,7 @@ function EmptyGoalWorkspace({
               required
             />
             <button type="button" className="tf-btn" onClick={() => void handlePick()}>
-              选择文件夹
+              {tr('选择文件夹')}
             </button>
           </div>
           {pickError && (
@@ -1470,13 +1477,13 @@ function EmptyGoalWorkspace({
               color: 'var(--color-body)',
             }}
           >
-            背景说明（可选）
+            {tr('背景说明（可选）')}
           </label>
           <textarea
             id="empty-goal-desc"
             className="tf-textarea"
             rows={2}
-            placeholder="简述目标边界或最终验收标准"
+            placeholder={tr('例如：面向第一次接触项目的人，只写步骤，不改代码。')}
             value={description}
             onChange={(e) => setDescription(e.target.value)}
           />
@@ -1493,7 +1500,7 @@ function EmptyGoalWorkspace({
             ) : (
               <Plus size={14} />
             )}
-            <span>创建目标</span>
+            <span>{tr('创建目标')}</span>
           </button>
         </div>
       </form>

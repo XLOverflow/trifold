@@ -1,3 +1,4 @@
+import { tr } from '../lib/i18n.ts';
 import { useEffect, useMemo, useState } from 'react';
 import { Loader2, Play, X } from 'lucide-react';
 import {
@@ -8,7 +9,7 @@ import {
   type ReasoningEffort,
   type Task,
 } from '../../../shared/types.ts';
-import { getHarnessDisplayName } from '../lib/layout.ts';
+import { defaultModelLabel, getHarnessDisplayName } from '../lib/layout.ts';
 
 interface CreatePointModalProps {
   open: boolean;
@@ -55,10 +56,11 @@ export function CreatePointModal({
   onCreate,
 }: CreatePointModalProps) {
   const [taskId, setTaskId] = useState('');
-  const [newTaskTitle, setNewTaskTitle] = useState('默认任务');
+  const [newTaskTitle, setNewTaskTitle] = useState(tr('默认任务'));
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
-  const [harness, setHarness] = useState<HarnessKind>('codex');
+  const [chosenHarness, setHarness] = useState<HarnessKind>();
+  const harness = chosenHarness ?? harnesses.find(h => h.available)?.kind ?? HARNESSES[0];
   const [model, setModel] = useState<string>('');
   const [dependsOn, setDependsOn] = useState<string[]>([]);
   const [insertBefore, setInsertBefore] = useState<string[]>([]);
@@ -76,11 +78,11 @@ export function CreatePointModal({
       setNewTaskTitle('');
     } else {
       setTaskId(NEW_TASK_OPTION);
-      setNewTaskTitle('默认任务');
+      setNewTaskTitle(tr('默认任务'));
     }
     setTitle('');
     setPrompt('');
-    setHarness(continueFromPoint?.harness ?? 'codex');
+    setHarness(continueFromPoint?.harness);
     setModel(continueFromPoint?.model ?? '');
     setDependsOn(continueFromPoint ? [continueFromPoint.id] : []);
     setInsertBefore([]);
@@ -163,7 +165,7 @@ export function CreatePointModal({
       className="tf-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label={continueFromPoint ? '续接探索点' : '新建探索点'}
+      aria-label={continueFromPoint ? tr('续接探索点') : tr('新建探索点')}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -182,15 +184,15 @@ export function CreatePointModal({
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600, flexShrink: 0 }}>
-              {continueFromPoint ? '续接探索点' : '新建探索点'}
+              {continueFromPoint ? tr('续接探索点') : tr('新建探索点')}
             </h2>
             {continueFromPoint && (
               <span
                 className="tf-badge tf-clamp-1"
-                title={`承接：${continueFromPoint.title}`}
+                title={tr('承接：{0}', continueFromPoint.title)}
                 style={{ maxWidth: 280 }}
               >
-                承接 · {continueFromPoint.title}
+                {tr('承接 ·')} {continueFromPoint.title}
               </span>
             )}
           </div>
@@ -198,7 +200,7 @@ export function CreatePointModal({
             type="button"
             className="tf-icon-btn"
             onClick={onClose}
-            aria-label="关闭窗口"
+            aria-label={tr('关闭窗口')}
           >
             <X size={16} />
           </button>
@@ -221,7 +223,7 @@ export function CreatePointModal({
                 htmlFor="cp-task"
                 style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)', fontWeight: 500 }}
               >
-                所属任务
+                {tr('所属任务')}
               </label>
               {tasks.length > 0 ? (
                 <>
@@ -236,15 +238,15 @@ export function CreatePointModal({
                         {t.title}
                       </option>
                     ))}
-                    <option value={NEW_TASK_OPTION}>+ 新建任务…</option>
+                    <option value={NEW_TASK_OPTION}>{tr('+ 新建任务…')}</option>
                   </select>
                   {creatingNewTask && (
                     <input
                       className="tf-input"
                       value={newTaskTitle}
                       onChange={(e) => setNewTaskTitle(e.target.value)}
-                      placeholder="新任务名称（必填）"
-                      aria-label="新任务名称"
+                      placeholder={tr('新任务名称（必填）')}
+                      aria-label={tr('新任务名称')}
                       autoFocus
                       required
                     />
@@ -256,7 +258,7 @@ export function CreatePointModal({
                   className="tf-input"
                   value={newTaskTitle}
                   onChange={(e) => setNewTaskTitle(e.target.value)}
-                  placeholder="新建任务名称"
+                  placeholder={tr('新建任务名称')}
                   required
                 />
               )}
@@ -267,7 +269,7 @@ export function CreatePointModal({
                 htmlFor="cp-harness"
                 style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)', fontWeight: 500 }}
               >
-                执行器与模型
+                {tr('执行器与模型')}
               </label>
               <div style={{ display: 'flex', gap: 6 }}>
                 <select
@@ -289,15 +291,10 @@ export function CreatePointModal({
                   style={{ flex: 1, fontSize: 'var(--text-caption)' }}
                   value={model}
                   onChange={(e) => setModel(e.target.value)}
-                  aria-label="模型"
+                  disabled={harness === 'dsh' && !model}
+                  aria-label={tr('模型')}
                 >
-                  <option value="">
-                    默认 ({harnessInfo?.defaultEffort ?? defaultEffort}
-                    {harnessInfo?.defaultModel
-                      ? ` · ${harnessInfo.modelLabels?.[harnessInfo.defaultModel] ?? harnessInfo.defaultModel}`
-                      : ''}
-                    )
-                  </option>
+                  <option value="">{defaultModelLabel(harness, harnessInfo, defaultEffort)}</option>
                   {availableModels.map((m) => (
                     <option key={m} value={m}>
                       {harnessInfo?.modelLabels?.[m] ?? m}
@@ -313,12 +310,12 @@ export function CreatePointModal({
               htmlFor="cp-title"
               style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)', fontWeight: 500 }}
             >
-              标题
+              {tr('标题')}
             </label>
             <input
               id="cp-title"
               className="tf-input"
-              placeholder="简明标题"
+              placeholder={tr('例如：列出文章提纲')}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               autoFocus={!continueFromPoint}
@@ -330,13 +327,13 @@ export function CreatePointModal({
               htmlFor="cp-prompt"
               style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)', fontWeight: 500 }}
             >
-              意图与要求
+              {tr('想让 AI 做什么？（标题与要求至少填一项）')}
             </label>
             <textarea
               id="cp-prompt"
               className="tf-textarea"
               rows={4}
-              placeholder="补充背景、约束与期望产出…"
+              placeholder={tr('例如：为第一次参加读书会的朋友写一份提纲，列出三个讨论问题。')}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               autoFocus={Boolean(continueFromPoint)}
@@ -361,9 +358,9 @@ export function CreatePointModal({
                     fontWeight: 500,
                   }}
                 >
-                  上下游关联（可选）
+                  {tr('上下游关联（可选）')}
                 </span>
-                <div className="tf-segmented" role="tablist" aria-label="关联方向">
+                <div className="tf-segmented" role="tablist" aria-label={tr('关联方向')}>
                   <button
                     type="button"
                     role="tab"
@@ -373,7 +370,7 @@ export function CreatePointModal({
                     style={{ height: 24, padding: '0 8px', fontSize: 'var(--text-caption)' }}
                     onClick={() => setLinkTab('dependsOn')}
                   >
-                    前置{dependsOn.length > 0 ? ` (${dependsOn.length})` : ''}
+                    {tr('前置')}{dependsOn.length > 0 ? ` (${dependsOn.length})` : ''}
                   </button>
                   <button
                     type="button"
@@ -384,7 +381,7 @@ export function CreatePointModal({
                     style={{ height: 24, padding: '0 8px', fontSize: 'var(--text-caption)' }}
                     onClick={() => setLinkTab('insertBefore')}
                   >
-                    下游{insertBefore.length > 0 ? ` (${insertBefore.length})` : ''}
+                    {tr('下游')}{insertBefore.length > 0 ? ` (${insertBefore.length})` : ''}
                   </button>
                 </div>
               </div>
@@ -438,7 +435,7 @@ export function CreatePointModal({
                             flexShrink: 0,
                           }}
                         >
-                          {linkTab === 'dependsOn' ? '已选下游' : '已选前置'}
+                          {linkTab === 'dependsOn' ? tr('已选下游') : tr('已选前置')}
                         </span>
                       ) : taskName ? (
                         <span
@@ -475,7 +472,7 @@ export function CreatePointModal({
             onClick={onClose}
             disabled={submitting}
           >
-            取消
+            {tr('取消')}
           </button>
           {primaryAutoRun ? (
             <>
@@ -486,20 +483,20 @@ export function CreatePointModal({
                 onClick={() => void submitWith(false)}
               >
                 {submittingMode === 'create' ? <Loader2 size={14} className="animate-spin" /> : null}
-                <span>仅创建</span>
+                <span>{tr('仅创建')}</span>
               </button>
               <button
                 type="submit"
                 className="tf-btn tf-btn-primary"
                 disabled={!canSubmit}
-                title="创建并立即续跑（⌘/Ctrl+Enter）"
+                title={tr('创建并立即续跑（⌘/Ctrl+Enter）')}
               >
                 {submittingMode === 'run' ? (
                   <Loader2 size={14} className="animate-spin" />
                 ) : (
                   <Play size={13} />
                 )}
-                <span>创建并运行</span>
+                <span>{tr('创建并运行')}</span>
               </button>
             </>
           ) : (
@@ -516,7 +513,7 @@ export function CreatePointModal({
                   ) : (
                     <Play size={13} />
                   )}
-                  <span>创建并运行</span>
+                  <span>{tr('创建并运行')}</span>
                 </button>
               )}
               <button
@@ -525,7 +522,7 @@ export function CreatePointModal({
                 disabled={!canSubmit}
               >
                 {submittingMode === 'create' ? <Loader2 size={14} className="animate-spin" /> : null}
-                <span>创建探索点</span>
+                <span>{tr('创建探索点')}</span>
               </button>
             </>
           )}

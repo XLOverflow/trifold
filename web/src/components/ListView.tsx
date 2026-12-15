@@ -1,3 +1,5 @@
+import { diagnostic } from '../lib/diagnostics.ts';
+import { language, tr, type Message } from '../lib/i18n.ts';
 import { useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
@@ -79,28 +81,28 @@ export function summarizeTokens(runs: Run[]) {
   const compact = (n: number) => compactTokens.format(n).replace('K', 'k');
   if (input !== undefined) {
     parts.push(`in ${compact(input)}`);
-    details.push(`输入 ${input.toLocaleString()} Token`);
+    details.push(tr('输入 {0} Token', input.toLocaleString()));
   }
   if (output !== undefined) {
     parts.push(`out ${compact(output)}`);
-    details.push(`输出 ${output.toLocaleString()} Token`);
+    details.push(tr('输出 {0} Token', output.toLocaleString()));
   }
-  if (reads !== undefined) details.push(`缓存读取 ${reads.toLocaleString()} Token`);
+  if (reads !== undefined) details.push(tr('缓存读取 {0} Token', reads.toLocaleString()));
   if (comparableInput > 0) {
     const rate = `${((hits / comparableInput) * 100).toFixed(1)}%`;
     parts.push(`cache ${rate}`);
-    details.push(`有效命中率 ${rate}（可比运行：${hits.toLocaleString()} / ${comparableInput.toLocaleString()}）`);
+    details.push(tr('有效命中率 {0}（可比运行：{1} / {2}）', rate, hits.toLocaleString(), comparableInput.toLocaleString()));
   } else if (reads) {
-    parts.push(`缓存读取 ${compact(reads)}`);
+    parts.push(tr('缓存读取 {0}', compact(reads)));
   }
   if (costRuns) {
-    parts.push(unpriced ? `部分费用 ${formatCost(cost)}` : formatCost(cost));
-    details.push(`费用 ${formatCost(cost)}（仅含报告了费用的 ${costRuns} 次运行；${COST_NOTE}）`);
+    parts.push(unpriced ? tr('部分费用 {0}', formatCost(cost)) : formatCost(cost));
+    details.push(tr('费用 {0}（仅含报告了费用的 {1} 次运行；{2}）', formatCost(cost), costRuns, tr(COST_NOTE)));
   }
   return { label: parts.join(' · '), detail: details.join('\n') };
 }
 
-const STATUS_FILTERS: { key: 'all' | PointStatus; label: string }[] = [
+const STATUS_FILTERS: { key: 'all' | PointStatus; label: Message }[] = [
   { key: 'all', label: '全部' },
   { key: 'running', label: '运行中' },
   { key: 'needs_human', label: '待拍板' },
@@ -193,13 +195,13 @@ export function ListView({
     if (orphans.length > 0) {
       groups.push({
         taskId: '__unassigned__',
-        title: '未分组探索点',
+        title: tr('未分组探索点'),
         items: orphans,
       });
     }
 
     return groups;
-  }, [tasks, filteredPoints]);
+  }, [tasks, filteredPoints, language()]);
 
   const flatOrder = useMemo(
     () => grouped.flatMap((g) => g.items.map((p) => p.id)),
@@ -264,7 +266,7 @@ export function ListView({
                   className={`tf-btn tf-btn-sm ${active ? 'tf-btn-primary' : ''}`}
                   onClick={() => setStatusFilter(f.key)}
                 >
-                  <span>{f.label}</span>
+                  <span>{tr(f.label)}</span>
                   <span className="tf-mono tf-tabular" style={{ opacity: 0.78 }}>
                     {statusCounts[f.key] ?? 0}
                   </span>
@@ -289,10 +291,10 @@ export function ListView({
             <input
               className="tf-input"
               style={{ paddingLeft: 32, height: 30 }}
-              placeholder="筛选标题、要求或结论…"
+              placeholder={tr('筛选标题、要求或结论…')}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              aria-label="筛选探索点"
+              aria-label={tr('筛选探索点')}
             />
           </div>
         </div>
@@ -309,7 +311,7 @@ export function ListView({
               background: 'var(--color-surface)',
             }}
           >
-            没有符合当前条件的探索点。
+            {tr('没有符合当前条件的探索点。')}
           </div>
         ) : (
           grouped.map((group) => (
@@ -342,7 +344,7 @@ export function ListView({
                     color: 'var(--color-muted)',
                   }}
                 >
-                  {group.items.length} 个探索点
+                  {tr('{0} 个探索点', group.items.length)}
                 </span>
               </div>
 
@@ -363,19 +365,19 @@ export function ListView({
                       }}
                     >
                       <th style={{ padding: '8px 14px', fontWeight: 500, width: 112 }}>
-                        状态
+                        {tr('状态')}
                       </th>
                       <th style={{ padding: '8px 14px', fontWeight: 500 }}>
-                        探索点与结论摘要
+                        {tr('探索点与结论摘要')}
                       </th>
                       <th style={{ padding: '8px 14px', fontWeight: 500, width: 112 }}>
-                        执行器
+                        {tr('执行器')}
                       </th>
                       <th style={{ padding: '8px 14px', fontWeight: 500, width: 100 }}>
-                        锁定 / 跨读
+                        {tr('锁定 / 跨读')}
                       </th>
                       <th style={{ padding: '8px 14px', fontWeight: 500, width: 92 }}>
-                        依赖 / 版本
+                        {tr('依赖 / 版本')}
                       </th>
                       <th
                         style={{
@@ -385,7 +387,7 @@ export function ListView({
                           textAlign: 'right',
                         }}
                       >
-                        操作
+                        {tr('操作')}
                       </th>
                     </tr>
                   </thead>
@@ -405,7 +407,7 @@ export function ListView({
                         point.pendingQuestion?.question
                           ? point.pendingQuestion.question
                           : point.status === 'stale' && point.staleReason
-                            ? point.staleReason
+                            ? diagnostic(point.staleReason)
                             : point.conclusion?.summary || point.prompt;
 
                       return (
@@ -451,7 +453,7 @@ export function ListView({
                               {usage && (
                                 <span
                                   className="tf-mono tf-tabular tf-clamp-1"
-                                  title={`本点累计\n${usage.detail}`}
+                                  title={tr('本点累计\n{0}', usage.detail)}
                                   style={{
                                     marginLeft: 'auto',
                                     flexShrink: 0,
@@ -495,8 +497,8 @@ export function ListView({
                                     alignItems: 'center',
                                     color: 'var(--color-muted)',
                                   }}
-                                  title="人工已锁定"
-                                  aria-label="人工已锁定"
+                                  title={tr('人工已锁定')}
+                                  aria-label={tr('人工已锁定')}
                                 >
                                   <Lock size={12} />
                                 </span>
@@ -504,7 +506,7 @@ export function ListView({
                               {xCount > 0 && (
                                 <span
                                   className="tf-badge tf-badge-xread tf-mono"
-                                  title={`已读取 ${xCount} 个上游 Session`}
+                                  title={tr('已读取 {0} 个上游 Session', xCount)}
                                 >
                                   <BookOpen size={11} />
                                   {xCount}
@@ -551,7 +553,7 @@ export function ListView({
                                 }}
                               >
                                 <Square size={11} />
-                                <span>停止</span>
+                                <span>{tr('停止')}</span>
                               </button>
                             ) : (
                               <button
@@ -568,7 +570,7 @@ export function ListView({
                                 }}
                               >
                                 <Play size={11} />
-                                <span>运行</span>
+                                <span>{tr('运行')}</span>
                               </button>
                             )}
                           </td>

@@ -1,20 +1,45 @@
 #!/usr/bin/env node
-import { constants, copyFileSync, lstatSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { parseArgs } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { parseArgs, promisify } from 'node:util';
 
-const usage = `Usage: trifold <command>
+const entry = fileURLToPath(import.meta.url);
+const isMain = import.meta.main ?? (process.argv[1] && realpathSync(process.argv[1]) === entry);
+const node = { version: process.versions.node, ok: parseInt(process.versions.node, 10) >= 24 };
+// Diagnose old runtimes before Node tries to load any TypeScript.
+if (isMain && !node.ok) {
+  const detail = 'Trifold requires Node 24 or later.';
+  if (process.argv[2] === 'doctor' && process.argv.includes('--json')) {
+    console.log(JSON.stringify({ ok: false, node, detail }));
+  } else {
+    console.error(`Node ${node.version}: ${detail}`);
+  }
+  process.exit(1);
+}
+// Node refuses to strip TypeScript inside node_modules. A checkout uses source even after packing.
+const ext = existsSync(new URL('../shared/types.ts', import.meta.url)) ? 'ts' : 'js';
+const { HARNESSES } = await import(`../shared/types.${ext}`);
+const { version } = createRequire(import.meta.url)('../package.json');
+
+const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>] [--no-open]
+  Start the local app and open a browser (default: http://127.0.0.1:4319).
+  serve [same options]  Start without opening a browser
+  --help | --version
+  doctor [--json] [--ssh <target> [--remote-cwd <dir>]]  Check local setup; SSH is opt-in
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]
-  spawn-point --task <id> --title '...' --prompt '...' [--harness codex|agy|claude] [--depends-on id1,id2]
+  spawn-point --task <id> --title '...' --prompt '...' [--harness ${HARNESSES.join('|')}] [--depends-on id1,id2]
               [--insert-before id1,id2]
   link <fromPointId> <toPointId>
   ask-human --question '...' [--options 'A|B|C']
   commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2']
   install-skill [--dir <path>]  Write SKILL.md in this directory (default: ~/.agents/skills/trifold)
-  mcp | serve`;
+  mcp`;
 
 const string = { type: 'string' };
 const strings = { type: 'array', items: string };
@@ -34,7 +59,7 @@ export const tools = [
     includeRaw: { type: 'boolean', description: 'Include original raw payloads (off by default).' },
   }, ['pointId']),
   tool('spawn_point', 'Create a point after dependsOn and before insertBefore, preserving existing edges.', {
-    goalId: string, taskId: string, title: string, prompt: string, harness: { ...string, enum: ['codex', 'agy', 'claude'] },
+    goalId: string, taskId: string, title: string, prompt: string, harness: { ...string, enum: HARNESSES },
     dependsOn: strings, insertBefore: strings,
   }, ['taskId', 'title', 'prompt']),
   tool('link_points', 'Link points: toPoint builds on fromPoint.', {
@@ -121,8 +146,125 @@ export async function callTool(name, args = {}) {
   }
 }
 
+// Avoid model discovery (including 'agy models') and never print raw CLI diagnostics.
+const exec = promisify(execFile);
+async function checkHarness(kind, remote) {
+  const { resolveHarnessBin, harnessPath, dshVersionError } = await import(`../server/src/harnesses/detect.${ext}`);
+  const { isTrifoldSkillInstalled } = await import(`../server/src/core/context-compiler.${ext}`);
+  const bin = resolveHarnessBin(kind);
+  const skillInstalled = isTrifoldSkillInstalled(process.cwd(), undefined, kind);
+  const probe = async (...args) => {
+    try {
+      const { stdout, stderr } = await exec(bin, args, {
+        env: { ...process.env, PATH: harnessPath(bin) }, timeout: 3000, killSignal: 'SIGKILL', maxBuffer: 256 * 1024,
+      });
+      // The runner accepts version evidence only on stdout for Claude Code and DSH.
+      return kind === 'claude' || kind === 'dsh' ? stdout.trim() : stdout.trim() || stderr.trim();
+    } catch {
+      return '';
+    }
+  };
+  const output = bin ? await probe('--version') : '';
+  const version = /\bv?(\d+\.\d+(?:\.\d+)?(?:-rc\.\d+)?)\b/.exec(output)?.[1] ?? null;
+  const result = { kind, version, skillInstalled };
+  let detail;
+  if (!version) {
+    detail = (bin ? 'Cannot verify --version.' : 'Not found.') + ` Check PATH or TRIFOLD_${kind.toUpperCase()}_BIN.`;
+  } else if (kind === 'dsh') {
+    detail = dshVersionError(output);
+  } else if (remote && (kind === 'agy' || kind === 'claude')) {
+    detail = 'The workspace sandbox blocks SSH. Choose another harness.';
+  } else if (kind === 'claude') {
+    // The runner also verifies merged write grants at launch, not during this local check.
+    const minimum = '2.1.314';
+    if (process.platform !== 'darwin' || !/^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/.test(output)
+        || version.localeCompare(minimum, 'en', { numeric: true }) < 0) {
+      detail = `Requires macOS and Claude Code ${minimum} or later.`;
+    }
+  } else {
+    const help = kind === 'codex' ? await probe('exec', '--help') : await probe('--help');
+    if (!/(?:^|\s)--sandbox(?:\s|=|$)/.test(help) || (kind === 'codex' && !help.includes('workspace-write'))) {
+      return { ...result, sandbox: 'unknown', detail: 'Cannot confirm --sandbox in CLI help. Check the CLI version.' };
+    }
+  }
+  return { ...result, sandbox: detail ? 'blocked' : 'eligible', detail };
+}
+
+function checkMcp() {
+  const input = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize' },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+  ].map(message => JSON.stringify(message)).join('\n') + '\n';
+  try {
+    const output = execFileSync(process.execPath, [entry, 'mcp'], {
+      input, stdio: 'pipe', encoding: 'utf8', timeout: 3000, killSignal: 'SIGKILL',
+    });
+    const [init, list] = output.trim().split('\n').map(line => JSON.parse(line).result);
+    if (init.serverInfo.name === 'trifold' && tools.every(tool => list.tools.some(t => t.name === tool.name))) {
+      return { ok: true, toolCount: list.tools.length };
+    }
+  } catch { /* Missing or broken stdio server. The HTTP CLI works independently. */ }
+  return { ok: false };
+}
+
+function formatDoctor({ ok, node, harnesses, mcp, ssh }) {
+  const lines = [
+    `Node ${node.version} | workspace-write prerequisites: ${ok ? 'passed' : 'not met'} (not a test run)`,
+    ...harnesses.map(h => `${h.kind} ${h.version ?? '-'}: sandbox ${h.sandbox}; Skill ${h.skillInstalled ? 'found' : 'missing'}` +
+      (h.detail ? '. ' + h.detail : '')),
+    mcp.ok ? `MCP stdio: ${mcp.toolCount} tools (client registration not checked)` : 'MCP stdio failed. Check trifold mcp.',
+    !ssh ? 'SSH reuse: not checked. Use --ssh <target> to test a trusted host.'
+      : ssh.ok ? `SSH: ${ssh.latencyMs} ms; reuse: ${ssh.reuse}`
+      : 'SSH failed. Check BatchMode authentication and the remote directory.',
+  ];
+  if (harnesses.some(h => !h.skillInstalled)) {
+    lines.push('Optional: trifold install-skill (Claude Code: add --dir .claude/skills/trifold).');
+  }
+  return lines.join('\n');
+}
+
+async function doctor(argv) {
+  const { values } = parseArgs({ args: argv, options: { json: { type: 'boolean' }, ssh: string, 'remote-cwd': string } });
+  const { ssh: sshTarget, 'remote-cwd': remoteCwd = '~' } = values;
+  let ssh = null;
+  if (sshTarget !== undefined) {
+    const { testSshWorkspace } = await import(`../server/src/harnesses/ssh.${ext}`);
+    const { ok, latencyMs, reuse } = await testSshWorkspace({ sshTarget, remoteCwd }, { diagnoseReuse: true });
+    ssh = { ok, latencyMs, reuse };
+  } else if (values['remote-cwd'] !== undefined) {
+    throw new Error('--remote-cwd requires --ssh');
+  }
+  const harnesses = await Promise.all(HARNESSES.map(kind => checkHarness(kind, ssh !== null)));
+  const ok = (!ssh || ssh.ok) && harnesses.some(h => h.sandbox === 'eligible');
+  const report = { ok, node, harnesses, mcp: checkMcp(), ssh };
+  console.log(values.json ? JSON.stringify(report, null, 2) : formatDoctor(report));
+  if (!ok) process.exitCode = 1;
+}
+
+function openBrowser(url) {
+  const [program, ...args] = process.platform === 'darwin' ? ['open', url]
+    : process.platform === 'win32' ? ['rundll32.exe', 'url.dll,FileProtocolHandler', url]
+    : ['xdg-open', url];
+  execFile(program, args, error => {
+    if (error) console.warn(`[trifold] Could not open the browser. Visit ${url} manually.`);
+  });
+}
+
 async function main([command, ...argv]) {
-  if (!command || ['--help', '-h', 'help'].includes(command)) return console.log(usage);
+  if (['--help', '-h', 'help'].includes(command)) return console.log(usage);
+  if (command === '--version' || command === '-v') return console.log(version);
+  if (command === undefined || command === 'serve' || command.startsWith('-')) {
+    const { values } = parseArgs({
+      args: command?.startsWith('-') ? [command, ...argv] : argv,
+      options: { host: string, port: string, 'data-dir': string, 'no-open': { type: 'boolean' } },
+    });
+    const { listen } = await import(`../server/src/index.${ext}`);
+    const url = await listen({ host: values.host, port: values.port, dataDir: values['data-dir'] });
+    if (command !== 'serve' && !values['no-open']) openBrowser(url);
+    return;
+  }
+  if (command === 'doctor') return doctor(argv);
   if (command === 'install-skill') {
     const { values: { dir } } = parseArgs({ args: argv, options: { dir: string } });
     if (dir !== undefined && !dir.trim()) throw new Error('--dir requires a directory');
@@ -143,20 +285,9 @@ async function main([command, ...argv]) {
     return console.log(JSON.stringify({ path }));
   }
   if (command === 'mcp') {
-    const { serveMcp } = await import('../server/src/mcp/stdio-server.ts');
+    const { serveMcp } = await import(`../server/src/mcp/stdio-server.${ext}`);
     return serveMcp({ tools, callTool });
   }
-  if (command === 'serve') {
-    const { startServer } = await import('../server/src/index.ts');
-    const { server, apiUrl, runner } = startServer();
-    const url = new URL(apiUrl);
-    server.listen(Number(url.port || 80), url.hostname, () => {
-      console.log('[trifold] listening on ' + apiUrl);
-      void runner.detectHarnesses().catch(() => {});
-    });
-    return;
-  }
-
   const name = 'trifold_' + (command === 'link' ? 'link_points' : command.replaceAll('-', '_'));
   const schema = tools.find(t => t.name === name)?.inputSchema;
   if (!schema) throw new Error(usage);
@@ -185,7 +316,7 @@ async function main([command, ...argv]) {
   console.log(JSON.stringify(await callTool(name, args), null, 2));
 }
 
-if (import.meta.main) {
+if (isMain) {
   try { await main(process.argv.slice(2)); }
   catch (err) {
     console.error('trifold:', err.message);

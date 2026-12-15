@@ -1,7 +1,10 @@
+import { tr } from './i18n.ts';
 import type {
   CrossReadRecord,
   Edge,
   HarnessKind,
+  HarnessStatus,
+  ReasoningEffort,
   Point,
   PointStatus,
   Task,
@@ -103,15 +106,15 @@ export function getStatusPresentation(
   if (status === 'running') {
     if (isLive) {
       return {
-        label: '运行中',
-        shortLabel: '运行中',
+        label: tr('运行中'),
+        shortLabel: tr('运行中'),
         dotClass: 'tf-dot-running-live',
         badgeClass: 'tf-badge-running',
       };
     }
     return {
-      label: '状态未观测',
-      shortLabel: '未观测',
+      label: tr('状态未观测'),
+      shortLabel: tr('未观测'),
       dotClass: 'tf-dot-running-unobserved',
       badgeClass: '',
     };
@@ -119,44 +122,44 @@ export function getStatusPresentation(
   switch (status) {
     case 'needs_human':
       return {
-        label: '待拍板',
-        shortLabel: '待拍板',
+        label: tr('待拍板'),
+        shortLabel: tr('待拍板'),
         dotClass: 'tf-dot-needs_human',
         badgeClass: 'tf-badge-needs_human',
       };
     case 'stale':
       return {
-        label: '已过期',
-        shortLabel: '过期',
+        label: tr('已过期'),
+        shortLabel: tr('过期'),
         dotClass: 'tf-dot-stale',
         badgeClass: 'tf-badge-stale',
       };
     case 'failed':
       return {
-        label: '执行失败',
-        shortLabel: '失败',
+        label: tr('执行失败'),
+        shortLabel: tr('失败'),
         dotClass: 'tf-dot-failed',
         badgeClass: 'tf-badge-failed',
       };
     case 'done':
       return {
-        label: '已完成',
-        shortLabel: '完成',
+        label: tr('已完成'),
+        shortLabel: tr('完成'),
         dotClass: 'tf-dot-done',
         badgeClass: 'tf-badge-done',
       };
     case 'pending':
     default:
       return {
-        label: '待执行',
-        shortLabel: '待执行',
+        label: tr('待执行'),
+        shortLabel: tr('待执行'),
         dotClass: 'tf-dot-pending',
         badgeClass: '',
       };
   }
 }
 
-const harnessNames: Record<HarnessKind, string> = { codex: 'Codex', agy: 'AGY', claude: 'Claude' };
+const harnessNames: Record<HarnessKind, string> = { codex: 'Codex', agy: 'AGY', claude: 'Claude', dsh: 'DSH' };
 
 export function getHarnessShortName(harness: HarnessKind): string {
   return harnessNames[harness];
@@ -164,6 +167,13 @@ export function getHarnessShortName(harness: HarnessKind): string {
 
 export function getHarnessDisplayName(harness: HarnessKind): string {
   return harness === 'claude' ? 'Claude Code' : harnessNames[harness];
+}
+
+export function defaultModelLabel(kind: HarnessKind, info: HarnessStatus | undefined, effort: ReasoningEffort) {
+  if (kind === 'dsh') return tr('由 dsh 配置');
+  const model = info?.defaultModel;
+  const label = model && (info.modelLabels?.[model] ?? model);
+  return tr('默认 ({0}{1})', info?.defaultEffort ?? effort, label ? ' · ' + label : '');
 }
 
 /**
@@ -551,7 +561,7 @@ export function computeGraphLayout(
   if (orphanPoints.length > 0) {
     laneBuckets.push({
       taskId: '__unassigned__',
-      title: '未分组探索点',
+      title: tr('未分组探索点'),
       description: '',
       isVirtual: true,
       points: orphanPoints,

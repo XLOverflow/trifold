@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useRef, useState } from 'react';
 import type { MovePointInput, MovePointResult, UpdateGoalInput, UpdateSettingsInput } from '../../../shared/interfaces.ts';
 import type {
@@ -83,7 +84,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
       (typeof errObj?.error === 'string' && errObj.error) ||
       (typeof errObj?.message === 'string' && errObj.message) ||
       (typeof payload === 'string' && payload.trim()) ||
-      `请求失败 (${res.status})`;
+      tr('请求失败 ({0})', res.status);
     throw new ApiError(message, res.status, payload);
   }
 
@@ -641,12 +642,12 @@ export function formatRelativeTime(iso: string | null | undefined): string {
   const time = Date.parse(iso);
   if (Number.isNaN(time)) return '—';
   const diffSec = Math.round((Date.now() - time) / 1000);
-  if (diffSec < 15) return '刚刚';
-  if (diffSec < 60) return `${diffSec} 秒前`;
+  if (diffSec < 15) return tr('刚刚');
+  if (diffSec < 60) return tr('{0} 秒前', diffSec);
   const diffMin = Math.round(diffSec / 60);
-  if (diffMin < 60) return `${diffMin} 分钟前`;
+  if (diffMin < 60) return tr('{0} 分钟前', diffMin);
   const diffHr = Math.round(diffMin / 60);
-  if (diffHr < 24) return `${diffHr} 小时前`;
+  if (diffHr < 24) return tr('{0} 小时前', diffHr);
   const d = new Date(time);
   const mm = String(d.getMonth() + 1).padStart(2, '0');
   const dd = String(d.getDate()).padStart(2, '0');

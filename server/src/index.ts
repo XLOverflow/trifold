@@ -1,4 +1,7 @@
+import { once } from 'node:events';
+import { mkdirSync } from 'node:fs';
 import http from 'node:http';
+import { isIPv6 } from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { TrifoldEventBus } from './core/events.ts';
@@ -7,39 +10,46 @@ import { HarnessRunner } from './harnesses/runner.ts';
 import { createRequestHandler } from './api/router.ts';
 import { ensureStarterGoal } from './api/seed.ts';
 
-const PORT = Number(process.env.TRIFOLD_PORT || process.env.PORT || '4319');
+const PORT = process.env.TRIFOLD_PORT || process.env.PORT || '4319';
 const HOST = process.env.TRIFOLD_HOST || '127.0.0.1';
 const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
 const STATIC_DIR = path.join(REPO_ROOT, 'dist/web');
 const CLI_PATH = path.join(REPO_ROOT, 'bin/trifold.mjs');
 
-export function startServer(options?: { port?: number; host?: string; dataDir?: string; seed?: boolean }) {
-  const port = options?.port ?? PORT;
-  const host = options?.host ?? HOST;
-  const store = new TrifoldStore(options?.dataDir);
-  const eventBus = new TrifoldEventBus();
-  const apiUrl = `http://${host}:${port}`;
-  const runner = new HarnessRunner({
-    store,
-    eventBus,
-    apiUrl,
-    cliPath: CLI_PATH,
-  });
+type ServerOptions = { port?: number | string; host?: string; dataDir?: string; seed?: boolean };
 
-  if (options?.seed !== false) {
-    ensureStarterGoal(store, eventBus, REPO_ROOT);
+export function startServer(options: ServerOptions = {}) {
+  const rawPort = options.port ?? PORT;
+  const port = Number(rawPort);
+  if (!/^\d+$/.test(String(rawPort)) || port > 65535) throw new Error('Expected a port from 0 to 65535.');
+  const host = options.host ?? HOST;
+  if (!isIPv6(host) && !/^[a-zA-Z0-9.-]+$/.test(host)) throw new Error('Expected a host name or IP address, not a URL.');
+  if (options.dataDir !== undefined && !options.dataDir.trim()) throw new Error('--data-dir must not be empty');
+  const store = new TrifoldStore(options.dataDir === undefined ? undefined : path.resolve(options.dataDir));
+  const eventBus = new TrifoldEventBus();
+  const server = http.createServer();
+  const localHost = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host;
+  // The CLI, router and workers all need the bound port when the OS chooses it.
+  function apiUrl() {
+    const address = server.address();
+    const boundPort = address && typeof address !== 'string' ? address.port : port;
+    return `http://${isIPv6(localHost) ? `[${localHost}]` : localHost}:${boundPort}`;
+  }
+  const runtime = { store, eventBus, cliPath: CLI_PATH };
+  const runner = new HarnessRunner({ ...runtime, get apiUrl() { return apiUrl(); } });
+
+  if (options.seed !== false && !store.listGoals().length) {
+    // An npx cache entry can disappear on upgrade and should never be the agent workspace.
+    const workspace = path.resolve(store.dataDir, 'starter');
+    mkdirSync(workspace, { recursive: true });
+    ensureStarterGoal(store, eventBus, workspace);
   }
 
-  const handler = createRequestHandler({
-    store,
-    eventBus,
-    runner,
-    staticDir: STATIC_DIR,
-    apiUrl,
-    cliPath: CLI_PATH,
-  });
-
-  const server = http.createServer(handler);
+  const app = {
+    ...runtime, server, runner, staticDir: STATIC_DIR, port, host,
+    get apiUrl() { return apiUrl(); },
+  };
+  server.on('request', createRequestHandler(app));
   // Only the instance that actually got the port may reconcile: a replacement that fails to bind must leave the
   // live runs of the server still holding it untouched.
   server.once('listening', () => {
@@ -49,7 +59,7 @@ export function startServer(options?: { port?: number; host?: string; dataDir?: 
     }
   });
   installShutdownHandlers({ server, store, runner });
-  return { server, store, eventBus, runner, apiUrl };
+  return app;
 }
 
 /**
@@ -78,11 +88,16 @@ function installShutdownHandlers({ server, store, runner }: { server: http.Serve
   process.on('exit', () => runner.killAllNow());
 }
 
+export async function listen(options?: ServerOptions) {
+  const app = startServer(options);
+  app.server.listen(app.port, app.host);
+  await once(app.server, 'listening');
+  console.log(`[trifold] listening on ${app.apiUrl}`);
+  console.log(`[trifold] data directory: ${app.store.dataDir}`);
+  void app.runner.detectHarnesses().catch(() => {});
+  return app.apiUrl;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { server, apiUrl, store, runner } = startServer();
-  server.listen(PORT, HOST, () => {
-    console.log(`[trifold] listening on ${apiUrl}`);
-    console.log(`[trifold] data directory: ${store.dataDir}`);
-    void runner.detectHarnesses().catch(() => {});
-  });
+  await listen();
 }

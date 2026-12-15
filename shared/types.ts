@@ -1,7 +1,7 @@
 // Trifold canonical shared contract — Occam's Razor V0.2:
 // Four primitives (Goal, Task, Point, Edge), one edge relation, one unified Point brief + human lock.
 
-export const HARNESSES = ['codex', 'agy', 'claude'] as const;
+export const HARNESSES = ['codex', 'agy', 'claude', 'dsh'] as const;
 export type HarnessKind = (typeof HARNESSES)[number];
 
 export function isHarness(value: unknown): value is HarnessKind {
@@ -120,6 +120,8 @@ export interface Point {
   nativeSessionPath: string | null;
   /** Point version reflected in the native session, or null if unknown. */
   sessionVersion: number | null;
+  /** Derived on demand for inheritance candidates from the current native session's Run events. */
+  readonly sessionCompacted?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -188,6 +190,8 @@ export interface SessionEvent {
   kind: SessionEventKind;
   title: string;
   text: string;
+  /** A completed, lossy native context compaction, not a request or progress update. */
+  contextCompacted?: true;
   truncated?: boolean;
   originalLength?: number;
   toolName?: string;
@@ -402,6 +406,7 @@ export interface PointContextPlan {
   harness: HarnessKind;
   requestedMode: 'auto' | 'fresh' | 'resume';
   sessionStrategy: SessionStrategy;
+  fallbackReason: string | null;
   inheritFromPointId: string | null;
   inheritFromTitle: string | null;
   inheritNativeSessionId: string | null;

@@ -1,3 +1,5 @@
+import { goalLabel, showEnglishStarter, starterTask } from '../lib/starter.ts';
+import { languagePreference, setLanguage, tr } from '../lib/i18n.ts';
 import { useState } from 'react';
 import {
   Archive,
@@ -7,6 +9,7 @@ import {
   ChevronRight,
   Download,
   FolderOpen,
+  Languages,
   Moon,
   Pencil,
   Pin,
@@ -126,7 +129,7 @@ const reuseConfig = `  ControlMaster auto
 function SshConnectionTest({ sshTarget, remoteCwd }: GoalRemoteConfig) {
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<SshTestResult | null>(null);
-  const [copyLabel, setCopyLabel] = useState('复制配置');
+  const [copyLabel, setCopyLabel] = useState<'复制配置' | '已复制' | '请手动复制'>('复制配置');
   const slow = result?.ok && result.latencyMs >= 1_000;
 
   async function testConnection() {
@@ -156,27 +159,27 @@ function SshConnectionTest({ sshTarget, remoteCwd }: GoalRemoteConfig) {
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
         <button type="button" className="tf-btn tf-btn-sm"
           disabled={!sshTarget || !remoteCwd || testing} onClick={testConnection}>
-          {testing ? '测试中…' : '测试连接'}
+          {testing ? tr('测试中…') : tr('测试连接')}
         </button>
         {result?.ok && (
-          <span className="tf-mono" title={result.resolvedRemoteCwd}>已连通 ({result.latencyMs}ms)</span>
+          <span className="tf-mono" title={result.resolvedRemoteCwd}>{tr('已连通 (')}{result.latencyMs}ms)</span>
         )}
       </div>
       {result && !result.ok && <div style={{ color: 'var(--color-danger)' }}>{result.error}</div>}
-      {result?.reuse === 'available' && '主连接可用'}
-      {result?.reuse === 'configured' && '已配置复用，未确认主连接。请检查 ControlPath 目录和权限。'}
-      {result?.reuse === 'unknown' && '无法检测 SSH 复用配置。'}
-      {slow && <div>本次较慢，建议再测一次对比耗时。</div>}
+      {result?.reuse === 'available' && tr('主连接可用')}
+      {result?.reuse === 'configured' && tr('已配置复用，未确认主连接。请检查 ControlPath 目录和权限。')}
+      {result?.reuse === 'unknown' && tr('无法检测 SSH 复用配置。')}
+      {slow && <div>{tr('本次较慢，建议再测一次对比耗时。')}</div>}
       {(result?.reuse === 'disabled' || slow) && (
         <details style={{ marginTop: 4 }}>
           <summary style={{ cursor: 'pointer' }}>
-            {result.reuse === 'disabled' ? '未启用自动复用 · 查看配置' : '对照复用配置'}
+            {result.reuse === 'disabled' ? tr('未启用自动复用 · 查看配置') : tr('对照复用配置')}
           </summary>
-          若未启用，将以下选项放在 ~/.ssh/config 对应 Host 段开头。已启用则无需重复添加。
+          {tr('若未启用，将以下选项放在 ~/.ssh/config 对应 Host 段开头。已启用则无需重复添加。')}
           <pre className="tf-mono" style={{ whiteSpace: 'pre-wrap', userSelect: 'text', margin: '4px 0' }}>
             {reuseConfig}
           </pre>
-          <button type="button" className="tf-btn tf-btn-sm" onClick={copyConfig}>{copyLabel}</button>
+          <button type="button" className="tf-btn tf-btn-sm" onClick={copyConfig}>{tr(copyLabel)}</button>
         </details>
       )}
     </div>
@@ -275,7 +278,7 @@ export function Sidebar({
         else setEditGoalCwd(result.path);
       }
     } catch (err) {
-      setPickDirError(err instanceof Error ? err.message : '打开目录选择器失败，请手动输入路径');
+      setPickDirError(err instanceof Error ? err.message : tr('打开目录选择器失败，请手动输入路径'));
     } finally {
       setPickingDirTarget(null);
     }
@@ -411,6 +414,7 @@ export function Sidebar({
   };
 
   const harnesses = health?.harnesses ?? [];
+  const starter = showEnglishStarter(goals.find(g => g.id === selectedGoalId));
 
   return (
     <>
@@ -447,12 +451,24 @@ export function Sidebar({
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <Languages size={14} aria-hidden="true" />
+            <select
+              className="tf-select tf-language"
+              aria-label={tr('界面语言')}
+              title={tr('界面语言')}
+              defaultValue={languagePreference()}
+              onChange={e => setLanguage(e.target.value)}
+            >
+              <option value="auto">{tr('跟随浏览器')}</option>
+              <option value="en" lang="en">English</option>
+              <option value="zh-CN" lang="zh-CN">简体中文</option>
+            </select>
             <button
               type="button"
               className="tf-icon-btn"
               onClick={onToggleTheme}
-              aria-label={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
-              title={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
+              aria-label={theme === 'dark' ? tr('切换浅色外观') : tr('切换深色外观')}
+              title={theme === 'dark' ? tr('切换浅色外观') : tr('切换深色外观')}
             >
               {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
             </button>
@@ -460,7 +476,7 @@ export function Sidebar({
               type="button"
               className="tf-icon-btn tf-mobile-only"
               onClick={onCloseMobile}
-              aria-label="关闭侧边栏"
+              aria-label={tr('关闭侧边栏')}
             >
               <X size={16} />
             </button>
@@ -483,7 +499,7 @@ export function Sidebar({
                 color: 'var(--color-danger)',
               }}
             >
-              后端检测失败：{healthError}
+              {tr('后端检测失败：')}{healthError}
             </div>
           )}
           {sseState.reconnecting && (
@@ -498,7 +514,7 @@ export function Sidebar({
               }}
             >
               <span className="tf-dot tf-dot-stale" />
-              <span>实时事件流重连中…</span>
+              <span>{tr('实时事件流重连中…')}</span>
             </div>
           )}
         </div>
@@ -516,7 +532,7 @@ export function Sidebar({
           }}
         >
           {/* Goals Section */}
-          <section aria-label="目标列表">
+          <section aria-label={tr('目标列表')}>
             <div
               style={{
                 display: 'flex',
@@ -535,17 +551,17 @@ export function Sidebar({
                   letterSpacing: '0.04em',
                 }}
               >
-                目标 · GOALS
+                {tr('目标 · GOALS')}
               </span>
               <button
                 type="button"
-                className="tf-icon-btn"
-                style={{ width: 24, height: 24 }}
+                className="tf-btn tf-btn-sm"
                 onClick={() => setShowNewGoal((v) => !v)}
-                aria-label="新建目标"
-                title="新建目标"
+                aria-expanded={showNewGoal}
+                aria-label={tr('新建目标')}
               >
                 {showNewGoal ? <X size={14} /> : <Plus size={14} />}
+                {tr('新建目标')}
               </button>
             </div>
 
@@ -565,7 +581,7 @@ export function Sidebar({
               >
                 <input
                   className="tf-input"
-                  placeholder="目标标题（必填）"
+                  placeholder={tr('目标标题（必填）')}
                   value={goalTitle}
                   onChange={(e) => setGoalTitle(e.target.value)}
                   autoFocus
@@ -574,7 +590,7 @@ export function Sidebar({
                 <div
                   className="tf-segmented"
                   role="tablist"
-                  aria-label="工作区类型"
+                  aria-label={tr('工作区类型')}
                   style={{ display: 'grid', gridTemplateColumns: '1fr 1fr' }}
                 >
                   <button
@@ -588,7 +604,7 @@ export function Sidebar({
                       setGoalWorkspaceMode('local');
                     }}
                   >
-                    本地目录
+                    {tr('本地目录')}
                   </button>
                   <button
                     type="button"
@@ -603,7 +619,7 @@ export function Sidebar({
                       void loadSshHosts();
                     }}
                   >
-                    远端 SSH
+                    {tr('远端 SSH')}
                   </button>
                 </div>
                 {goalWorkspaceMode === 'local' ? (
@@ -612,8 +628,8 @@ export function Sidebar({
                       <input
                         className="tf-input tf-mono"
                         style={{ fontSize: 'var(--text-caption)', flex: 1, minWidth: 0 }}
-                        placeholder="工作目录（必填）"
-                        title="Agent 会在这个目录里读写文件"
+                        placeholder={tr('工作目录（必填）')}
+                        title={tr('Agent 会在这个目录里读写文件')}
                         required
                         value={goalCwd}
                         onChange={(e) => setGoalCwd(e.target.value)}
@@ -624,12 +640,15 @@ export function Sidebar({
                         style={{ width: 32, height: 32, flexShrink: 0 }}
                         onClick={() => void handlePickDirectory('new')}
                         disabled={pickingDirTarget !== null}
-                        aria-label="在文件管理器中选择工作目录"
-                        title="在文件管理器中选择目录"
+                        aria-label={tr('在文件管理器中选择工作目录')}
+                        title={tr('在文件管理器中选择目录')}
                       >
                         <FolderOpen size={14} />
                       </button>
                     </div>
+                    <span style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)' }}>
+                      {tr('AI 能在这里读写文件。第一次试用，建议选一个空文件夹。')}
+                    </span>
                     {pickDirError && (
                       <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-danger)' }}>
                         {pickDirError}
@@ -642,7 +661,7 @@ export function Sidebar({
                       <select
                         className="tf-select tf-mono"
                         style={{ fontSize: 'var(--text-caption)' }}
-                        aria-label="SSH 目标"
+                        aria-label={tr('SSH 目标')}
                         value={goalSshTarget}
                         onChange={(e) => {
                           if (e.target.value === '__custom__') {
@@ -654,7 +673,7 @@ export function Sidebar({
                         }}
                         required
                       >
-                        <option value="">从 ~/.ssh/config 选择…</option>
+                        <option value="">{tr('从 ~/.ssh/config 选择…')}</option>
                         {sshHosts.map((h) => (
                           <option key={h.alias} value={h.alias}>
                             {h.alias}
@@ -663,15 +682,15 @@ export function Sidebar({
                               : ''}
                           </option>
                         ))}
-                        <option value="__custom__">+ 手动输入…</option>
+                        <option value="__custom__">{tr('+ 手动输入…')}</option>
                       </select>
                     ) : (
                       <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
                         <input
                           className="tf-input tf-mono"
                           style={{ fontSize: 'var(--text-caption)', flex: 1, minWidth: 0 }}
-                          placeholder="SSH 目标 (alias 或 user@host)"
-                          aria-label="SSH 目标"
+                          placeholder={tr('SSH 目标 (alias 或 user@host)')}
+                          aria-label={tr('SSH 目标')}
                           value={goalSshTarget}
                           onChange={(e) => setGoalSshTarget(e.target.value)}
                           required
@@ -686,7 +705,7 @@ export function Sidebar({
                               setGoalSshTarget('');
                             }}
                           >
-                            列表
+                            {tr('列表')}
                           </button>
                         )}
                       </div>
@@ -700,7 +719,7 @@ export function Sidebar({
                     />
                     {health?.settings?.permissionMode !== 'full-access' && (
                       <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
-                        建议在左下角「设置」开启完全权限，便于本机 CLI 访问 SSH 密钥。
+                        {tr('建议在左下角「设置」开启完全权限，便于本机 CLI 访问 SSH 密钥。')}
                       </div>
                     )}
                   </div>
@@ -709,7 +728,7 @@ export function Sidebar({
                   className="tf-textarea"
                   rows={2}
                   style={{ fontSize: 'var(--text-caption)' }}
-                  placeholder="目标背景（可选）"
+                  placeholder={tr('目标背景（可选）')}
                   value={goalDesc}
                   onChange={(e) => setGoalDesc(e.target.value)}
                 />
@@ -719,7 +738,7 @@ export function Sidebar({
                     className="tf-btn tf-btn-sm tf-btn-ghost"
                     onClick={() => setShowNewGoal(false)}
                   >
-                    取消
+                    {tr('取消')}
                   </button>
                   <button
                     type="submit"
@@ -732,7 +751,7 @@ export function Sidebar({
                       creatingGoal
                     }
                   >
-                    {creatingGoal ? '创建中…' : '创建'}
+                    {creatingGoal ? tr('创建中…') : tr('创建')}
                   </button>
                 </div>
               </form>
@@ -747,7 +766,7 @@ export function Sidebar({
                     color: 'var(--color-muted)',
                   }}
                 >
-                  暂无目标
+                  {tr('暂无目标')}
                 </div>
               ) : (
                 activeGoals.map((g) => {
@@ -775,7 +794,7 @@ export function Sidebar({
                           className="tf-input"
                           value={editGoalTitle}
                           onChange={(e) => setEditGoalTitle(e.target.value)}
-                          placeholder="目标标题"
+                          placeholder={tr('目标标题')}
                           required
                         />
                         <textarea
@@ -784,12 +803,12 @@ export function Sidebar({
                           style={{ fontSize: 'var(--text-caption)' }}
                           value={editGoalDesc}
                           onChange={(e) => setEditGoalDesc(e.target.value)}
-                          placeholder="目标描述（可选）"
+                          placeholder={tr('目标描述（可选）')}
                         />
                         <div
                           className="tf-segmented"
                           role="tablist"
-                          aria-label="工作区类型"
+                          aria-label={tr('工作区类型')}
                           style={{ display: 'grid', gridTemplateColumns: '1fr 1fr' }}
                         >
                           <button
@@ -803,7 +822,7 @@ export function Sidebar({
                               setEditGoalWorkspaceMode('local');
                             }}
                           >
-                            本地目录
+                            {tr('本地目录')}
                           </button>
                           <button
                             type="button"
@@ -822,7 +841,7 @@ export function Sidebar({
                               });
                             }}
                           >
-                            远端 SSH
+                            {tr('远端 SSH')}
                           </button>
                         </div>
                         {editGoalWorkspaceMode === 'local' ? (
@@ -833,7 +852,7 @@ export function Sidebar({
                                 style={{ fontSize: 'var(--text-caption)', flex: 1, minWidth: 0 }}
                                 value={editGoalCwd}
                                 onChange={(e) => setEditGoalCwd(e.target.value)}
-                                placeholder="工作目录（必填）"
+                                placeholder={tr('工作目录（必填）')}
                                 required
                               />
                               <button
@@ -842,8 +861,8 @@ export function Sidebar({
                                 style={{ width: 32, height: 32, flexShrink: 0 }}
                                 onClick={() => void handlePickDirectory('edit')}
                                 disabled={pickingDirTarget !== null}
-                                aria-label="在文件管理器中选择工作目录"
-                                title="在文件管理器中选择目录"
+                                aria-label={tr('在文件管理器中选择工作目录')}
+                                title={tr('在文件管理器中选择目录')}
                               >
                                 <FolderOpen size={14} />
                               </button>
@@ -860,7 +879,7 @@ export function Sidebar({
                               <select
                                 className="tf-select tf-mono"
                                 style={{ fontSize: 'var(--text-caption)' }}
-                                aria-label="SSH 目标"
+                                aria-label={tr('SSH 目标')}
                                 value={editGoalSshTarget}
                                 onChange={(e) => {
                                   if (e.target.value === '__custom__') {
@@ -872,7 +891,7 @@ export function Sidebar({
                                 }}
                                 required
                               >
-                                <option value="">从 ~/.ssh/config 选择…</option>
+                                <option value="">{tr('从 ~/.ssh/config 选择…')}</option>
                                 {sshHosts.map((h) => (
                                   <option key={h.alias} value={h.alias}>
                                     {h.alias}
@@ -881,15 +900,15 @@ export function Sidebar({
                                       : ''}
                                   </option>
                                 ))}
-                                <option value="__custom__">+ 手动输入…</option>
+                                <option value="__custom__">{tr('+ 手动输入…')}</option>
                               </select>
                             ) : (
                               <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
                                 <input
                                   className="tf-input tf-mono"
                                   style={{ fontSize: 'var(--text-caption)', flex: 1, minWidth: 0 }}
-                                  placeholder="SSH 目标 (alias 或 user@host)"
-                                  aria-label="SSH 目标"
+                                  placeholder={tr('SSH 目标 (alias 或 user@host)')}
+                                  aria-label={tr('SSH 目标')}
                                   value={editGoalSshTarget}
                                   onChange={(e) => setEditGoalSshTarget(e.target.value)}
                                   required
@@ -904,7 +923,7 @@ export function Sidebar({
                                       setEditGoalSshTarget('');
                                     }}
                                   >
-                                    列表
+                                    {tr('列表')}
                                   </button>
                                 )}
                               </div>
@@ -932,7 +951,7 @@ export function Sidebar({
                               setEditingGoalId(null);
                             }}
                           >
-                            取消
+                            {tr('取消')}
                           </button>
                           <button
                             type="submit"
@@ -945,7 +964,7 @@ export function Sidebar({
                                 : !editGoalCwd.trim())
                             }
                           >
-                            {savingGoal ? '保存…' : '保存'}
+                            {savingGoal ? tr('保存…') : tr('保存')}
                           </button>
                         </div>
                       </form>
@@ -974,8 +993,8 @@ export function Sidebar({
                         onClick={() => selectGoal(g.id)}
                         title={
                           g.remote
-                            ? `${g.title}\nSSH ${g.remote.sshTarget}:${g.remote.remoteCwd}`
-                            : g.title
+                            ? `${goalLabel(g)}\nSSH ${g.remote.sshTarget}:${g.remote.remoteCwd}`
+                            : goalLabel(g)
                         }
                         aria-current={selected}
                         style={{
@@ -991,8 +1010,8 @@ export function Sidebar({
                           gap: 5,
                         }}
                       >
-                        {g.pinned && <Pin size={12} aria-label="已置顶" style={{ flexShrink: 0, color: 'var(--color-muted)' }} />}
-                        {g.remote && <Terminal size={12} aria-label="远端 SSH 目标" style={{ flexShrink: 0, color: 'var(--color-muted)' }} />}
+                        {g.pinned && <Pin size={12} aria-label={tr('已置顶')} style={{ flexShrink: 0, color: 'var(--color-muted)' }} />}
+                        {g.remote && <Terminal size={12} aria-label={tr('远端 SSH 目标')} style={{ flexShrink: 0, color: 'var(--color-muted)' }} />}
                         <span
                           className="tf-clamp-1"
                           style={{
@@ -1002,18 +1021,18 @@ export function Sidebar({
                               : 'var(--color-body)',
                           }}
                         >
-                          {g.title}
+                          {goalLabel(g)}
                         </span>
                       </button>
 
                       {selected && !isConfirmingDel && (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                          <GoalAction icon={g.pinned ? PinOff : Pin} label={g.pinned ? '取消置顶' : '置顶'}
+                          <GoalAction icon={g.pinned ? PinOff : Pin} label={g.pinned ? tr('取消置顶') : tr('置顶')}
                             disabled={savingGoal} onClick={() => void changeGoalFlags(g.id, { pinned: !g.pinned })} />
-                          <GoalAction icon={Archive} label="归档" disabled={savingGoal}
+                          <GoalAction icon={Archive} label={tr('归档')} disabled={savingGoal}
                             onClick={() => void changeGoalFlags(g.id, { archived: true })} />
-                          <GoalAction icon={Pencil} label="编辑目标" onClick={() => beginEditGoal(g)} />
-                          <GoalAction icon={Trash2} label="删除目标" onClick={() => setConfirmDeleteGoalId(g.id)} />
+                          <GoalAction icon={Pencil} label={tr('编辑目标')} onClick={() => beginEditGoal(g)} />
+                          <GoalAction icon={Trash2} label={tr('删除目标')} onClick={() => setConfirmDeleteGoalId(g.id)} />
                         </div>
                       )}
 
@@ -1029,14 +1048,14 @@ export function Sidebar({
                             }}
                           >
                             <Check size={12} />
-                            删除
+                            {tr('删除')}
                           </button>
                           <button
                             type="button"
                             className="tf-icon-btn"
                             style={{ width: 24, height: 24 }}
                             onClick={() => setConfirmDeleteGoalId(null)}
-                            aria-label="取消删除"
+                            aria-label={tr('取消删除')}
                           >
                             <X size={13} />
                           </button>
@@ -1056,7 +1075,7 @@ export function Sidebar({
                     onClick={() => setArchiveOpen((open) => !open)}
                   >
                     {archiveOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    已归档 ({archivedGoals.length})
+                    {tr('已归档 (')}{archivedGoals.length})
                   </button>
                   {archiveOpen && archivedGoals.map((g) => (
                     <div key={g.id} style={{
@@ -1066,15 +1085,15 @@ export function Sidebar({
                     }}>
                       <button
                         type="button"
-                        title={g.title}
+                        title={goalLabel(g)}
                         aria-current={g.id === selectedGoalId}
                         className="tf-btn tf-btn-sm tf-btn-ghost"
                         style={{ flex: 1, minWidth: 0, justifyContent: 'flex-start', padding: 0, color: 'var(--color-muted)' }}
                         onClick={() => selectGoal(g.id)}
                       >
-                        <span className="tf-clamp-1">{g.title}</span>
+                        <span className="tf-clamp-1">{goalLabel(g)}</span>
                       </button>
-                      <GoalAction icon={ArchiveRestore} label="取消归档" disabled={savingGoal}
+                      <GoalAction icon={ArchiveRestore} label={tr('取消归档')} disabled={savingGoal}
                         onClick={() => void changeGoalFlags(g.id, { archived: false })} />
                     </div>
                   ))}
@@ -1085,7 +1104,7 @@ export function Sidebar({
 
           {/* Tasks Under Selected Goal */}
           {selectedGoalId && (
-            <section aria-label="任务列表">
+            <section aria-label={tr('任务列表')}>
               <div
                 style={{
                   display: 'flex',
@@ -1104,15 +1123,15 @@ export function Sidebar({
                     letterSpacing: '0.04em',
                   }}
                 >
-                  任务 · TASKS
+                  {tr('任务 · TASKS')}
                 </span>
                 <button
                   type="button"
                   className="tf-icon-btn"
                   style={{ width: 24, height: 24 }}
                   onClick={() => setShowNewTask((v) => !v)}
-                  aria-label="新建任务"
-                  title="新建任务"
+                  aria-label={tr('新建任务')}
+                  title={tr('新建任务')}
                 >
                   {showNewTask ? <X size={14} /> : <Plus size={14} />}
                 </button>
@@ -1134,7 +1153,7 @@ export function Sidebar({
                 >
                   <input
                     className="tf-input"
-                    placeholder="任务名称（如：数据架构探索）"
+                    placeholder={tr('任务名称（如：数据架构探索）')}
                     value={taskTitle}
                     onChange={(e) => setTaskTitle(e.target.value)}
                     autoFocus
@@ -1143,7 +1162,7 @@ export function Sidebar({
                   <input
                     className="tf-input"
                     style={{ fontSize: 'var(--text-caption)' }}
-                    placeholder="简短描述（可选）"
+                    placeholder={tr('简短描述（可选）')}
                     value={taskDesc}
                     onChange={(e) => setTaskDesc(e.target.value)}
                   />
@@ -1155,14 +1174,14 @@ export function Sidebar({
                       className="tf-btn tf-btn-sm tf-btn-ghost"
                       onClick={() => setShowNewTask(false)}
                     >
-                      取消
+                      {tr('取消')}
                     </button>
                     <button
                       type="submit"
                       className="tf-btn tf-btn-sm tf-btn-primary"
                       disabled={!taskTitle.trim() || creatingTask}
                     >
-                      {creatingTask ? '添加…' : '添加'}
+                      {creatingTask ? tr('添加…') : tr('添加')}
                     </button>
                   </div>
                 </form>
@@ -1177,7 +1196,7 @@ export function Sidebar({
                       color: 'var(--color-muted)',
                     }}
                   >
-                    暂无任务，点右上角 + 创建
+                    {tr('暂无任务，点右上角 + 创建')}
                   </div>
                 ) : (
                   sortedTasks.map((t) => {
@@ -1206,7 +1225,7 @@ export function Sidebar({
                         >
                           <input
                             className="tf-input"
-                            placeholder="任务名称"
+                            placeholder={tr('任务名称')}
                             value={editTaskTitle}
                             onChange={(e) => setEditTaskTitle(e.target.value)}
                             autoFocus
@@ -1215,7 +1234,7 @@ export function Sidebar({
                           <input
                             className="tf-input"
                             style={{ fontSize: 'var(--text-caption)' }}
-                            placeholder="任务描述（可选）"
+                            placeholder={tr('任务描述（可选）')}
                             value={editTaskDesc}
                             onChange={(e) => setEditTaskDesc(e.target.value)}
                           />
@@ -1225,14 +1244,14 @@ export function Sidebar({
                               className="tf-btn tf-btn-sm tf-btn-ghost"
                               onClick={() => setEditingTaskId(null)}
                             >
-                              取消
+                              {tr('取消')}
                             </button>
                             <button
                               type="submit"
                               className="tf-btn tf-btn-sm tf-btn-primary"
                               disabled={!editTaskTitle.trim() || savingTask}
                             >
-                              {savingTask ? '保存…' : '保存'}
+                              {savingTask ? tr('保存…') : tr('保存')}
                             </button>
                           </div>
                         </form>
@@ -1283,7 +1302,7 @@ export function Sidebar({
                               fontWeight: focused ? 500 : 400,
                             }}
                           >
-                            {t.title}
+                            {starter ? starterTask(t).title : t.title}
                           </span>
                           <span
                             className="tf-mono tf-tabular"
@@ -1304,8 +1323,8 @@ export function Sidebar({
                               className="tf-icon-btn"
                               style={{ width: 22, height: 22 }}
                               onClick={() => onOpenCreatePoint(t.id)}
-                              aria-label={`在 ${t.title} 下新建探索点`}
-                              title="在此任务下新建探索点"
+                              aria-label={tr('在 {0} 下新建探索点', t.title)}
+                              title={tr('在此任务下新建探索点')}
                             >
                               <Plus size={13} />
                             </button>
@@ -1314,8 +1333,8 @@ export function Sidebar({
                               className="tf-icon-btn"
                               style={{ width: 22, height: 22 }}
                               onClick={() => beginEditTask(t)}
-                              aria-label={`编辑任务 ${t.title}`}
-                              title="编辑任务"
+                              aria-label={tr('编辑任务 {0}', t.title)}
+                              title={tr('编辑任务')}
                             >
                               <Pencil size={12} />
                             </button>
@@ -1324,8 +1343,8 @@ export function Sidebar({
                               className="tf-icon-btn"
                               style={{ width: 22, height: 22 }}
                               onClick={() => setConfirmDeleteTaskId(t.id)}
-                              aria-label={`删除任务 ${t.title}`}
-                              title={taskPoints.length > 0 ? `删除任务（含 ${taskPoints.length} 个探索点）` : '删除任务'}
+                              aria-label={tr('删除任务 {0}', t.title)}
+                              title={taskPoints.length > 0 ? tr('删除任务（含 {0} 个探索点）', taskPoints.length) : tr('删除任务')}
                             >
                               <Trash2 size={12} />
                             </button>
@@ -1336,21 +1355,21 @@ export function Sidebar({
                               type="button"
                               className="tf-btn tf-btn-sm tf-btn-danger"
                               style={{ height: 24, padding: '0 6px', whiteSpace: 'nowrap' }}
-                              title={taskPoints.length > 0 ? `将同时删除该任务下的 ${taskPoints.length} 个探索点` : '确认删除任务'}
+                              title={taskPoints.length > 0 ? tr('将同时删除该任务下的 {0} 个探索点', taskPoints.length) : tr('确认删除任务')}
                               onClick={async () => {
                                 await onDeleteTask(t.id);
                                 setConfirmDeleteTaskId(null);
                               }}
                             >
                               <Check size={12} />
-                              删除
+                              {tr('删除')}
                             </button>
                             <button
                               type="button"
                               className="tf-icon-btn"
                               style={{ width: 24, height: 24 }}
                               onClick={() => setConfirmDeleteTaskId(null)}
-                              aria-label="取消删除任务"
+                              aria-label={tr('取消删除任务')}
                             >
                               <X size={13} />
                             </button>
@@ -1382,11 +1401,11 @@ export function Sidebar({
               className="tf-btn"
               style={{ flexShrink: 0 }}
               onClick={() => onOpenSettings('run')}
-              aria-label="打开设置"
-              title="全局默认与当前目标设置"
+              aria-label={tr('打开设置')}
+              title={tr('全局默认与当前目标设置')}
             >
               <Settings size={14} />
-              <span>设置</span>
+              <span>{tr('设置')}</span>
             </button>
             <button
               type="button"
@@ -1395,7 +1414,7 @@ export function Sidebar({
               onClick={onOpenImportSession}
             >
               <Download size={14} />
-              <span>导入本地会话</span>
+              <span>{tr('导入本地会话')}</span>
             </button>
           </div>
           {health?.dataDir && (
@@ -1437,9 +1456,9 @@ function HarnessSummaryBar({
 
   let summaryText: string;
   if (!loaded) {
-    summaryText = hasError ? '执行器未连接' : '检测执行器…';
+    summaryText = hasError ? tr('执行器未连接') : tr('检测执行器…');
   } else if (readyNames.length === 0) {
-    summaryText = '无可用执行器';
+    summaryText = tr('无可用执行器');
   } else if (readyNames.length <= 2) {
     summaryText = readyNames.join(' · ');
   } else {
@@ -1457,12 +1476,12 @@ function HarnessSummaryBar({
   const tooltipLines = harnesses.map((h) => {
     const label = getHarnessShortName(h.kind);
     return h.available
-      ? `${label}：就绪${h.version ? ` (${h.version})` : ''}${h.defaultModel ? ` · 默认 ${h.modelLabels?.[h.defaultModel] ?? h.defaultModel}` : ''}`
-      : `${label}：离线${h.detail ? `（${h.detail}）` : ''}`;
+      ? tr('{0}：就绪{1}{2}', label, h.version ? ` (${h.version})` : '', h.defaultModel ? tr(' · 默认 {0}', h.modelLabels?.[h.defaultModel] ?? h.defaultModel) : '')
+      : tr('{0}：离线{1}', label, h.detail ? `（${h.detail}）` : '');
   });
   const titleText = [
-    ...(tooltipLines.length ? tooltipLines : ['正在检测本地执行器']),
-    '点击打开设置查看详情或重新检测',
+    ...(tooltipLines.length ? tooltipLines : [tr('正在检测本地执行器')]),
+    tr('点击打开设置查看详情或重新检测'),
   ].join('\n');
 
   return (
@@ -1470,7 +1489,7 @@ function HarnessSummaryBar({
       type="button"
       className="tf-harness-summary"
       title={titleText}
-      aria-label="查看本地执行器状态"
+      aria-label={tr('查看本地执行器状态')}
       aria-haspopup="dialog"
       onClick={onOpenSettings}
     >

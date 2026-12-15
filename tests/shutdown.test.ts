@@ -75,7 +75,8 @@ async function realServer(t: TestContext, mode: string, entry: string[], points 
     const child: ChildProcess = spawn(process.execPath, ['--experimental-strip-types', ...entry], {
       cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, HOME: dir, CODEX_HOME: '', TRIFOLD_DATA_DIR: dir, TRIFOLD_HOST: '127.0.0.1',
-        TRIFOLD_PORT: String(port), TRIFOLD_CODEX_BIN: stub, TRIFOLD_AGY_BIN: stub, STUB_DIR: dir, STUB_MODE: mode },
+        TRIFOLD_PORT: String(port), TRIFOLD_CODEX_BIN: stub, TRIFOLD_AGY_BIN: stub, TRIFOLD_CLAUDE_BIN: stub, TRIFOLD_DSH_BIN: stub,
+        STUB_DIR: dir, STUB_MODE: mode },
     });
     let text = '';
     for (const stream of [child.stdout!, child.stderr!]) stream.on('data', chunk => { text += chunk; });

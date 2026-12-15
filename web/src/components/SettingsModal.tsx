@@ -1,3 +1,4 @@
+import { tr, type Message } from '../lib/i18n.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Minus, Plus, RefreshCw, X } from 'lucide-react';
 import type { UpdateSettingsInput } from '../../../shared/interfaces.ts';
@@ -13,14 +14,14 @@ import {
 import type { HealthResponse } from '../lib/api.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
 
-const PERMISSION_MODE_META: Record<PermissionMode, { label: string; title: string }> = {
+const PERMISSION_MODE_META: Record<PermissionMode, { label: Message; title: Message }> = {
   'workspace-write': {
     label: '工作区沙盒',
-    title: '限制在工作区沙盒内执行（Codex workspace-write / AGY --sandbox / Claude Code 沙箱），规划类调用始终只读。Claude Code 的限制只覆盖 Shell 命令和内置文件工具，不含 hooks 和 MCP，且仅支持 macOS，其他系统会拒绝启动',
+    title: '限制在工作区沙盒内执行（Codex workspace-write / AGY --sandbox / Claude Code 沙箱 / DSH workspace-write），规划类调用始终只读。Claude Code 的限制只覆盖 Shell 命令和内置文件工具，不含 hooks 和 MCP，且仅支持 macOS，其他系统会拒绝启动',
   },
   'full-access': {
     label: '完全权限',
-    title: '跳过沙盒与命令审批（Codex --dangerously-bypass-approvals-and-sandbox / AGY 无 --sandbox / Claude Code 不启用沙箱），允许调用本机 gh / Keychain / 浏览器等；规划类调用仍保持只读',
+    title: '跳过沙盒与命令审批（Codex --dangerously-bypass-approvals-and-sandbox / AGY 无 --sandbox / Claude Code 不启用沙箱 / DSH danger-full-access），允许调用本机 gh / Keychain / 浏览器等；规划类调用仍保持只读',
   },
 };
 
@@ -194,7 +195,7 @@ export function SettingsModal({
       className="tf-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="设置"
+      aria-label={tr('设置')}
       onClick={(e) => {
         if (e.target === e.currentTarget) handleClose();
       }}
@@ -211,13 +212,13 @@ export function SettingsModal({
           }}
         >
           <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
-            设置
+            {tr('设置')}
           </h2>
           <button
             type="button"
             className="tf-icon-btn"
             onClick={handleClose}
-            aria-label="关闭窗口"
+            aria-label={tr('关闭窗口')}
           >
             <X size={16} />
           </button>
@@ -233,8 +234,8 @@ export function SettingsModal({
             overflowY: 'auto',
           }}
         >
-          <div className="tf-segmented" role="tablist" aria-label="设置分类" style={{ alignSelf: 'flex-start', flexShrink: 0 }}>
-            {([['run', '运行设置'], ['harnesses', `本地执行器 ${harnesses.filter(h => h.info?.available).length}/${harnesses.length}`]] as const).map(([key, label]) => (
+          <div className="tf-segmented" role="tablist" aria-label={tr('设置分类')} style={{ alignSelf: 'flex-start', flexShrink: 0 }}>
+            {([['run', tr('运行设置')], ['harnesses', tr('本地执行器 {0}/{1}', harnesses.filter(h => h.info?.available).length, harnesses.length)]] as const).map(([key, label]) => (
               <button key={key} type="button" role="tab" className="tf-segmented-item"
                 data-active={tab === key} aria-selected={tab === key} onClick={() => onTabChange(key)}>
                 {label}
@@ -242,24 +243,24 @@ export function SettingsModal({
             ))}
           </div>
 
-          {tab === 'harnesses' && <section className="tf-settings-section" aria-label="本地执行器" style={{ gap: 8 }}>
+          {tab === 'harnesses' && <section className="tf-settings-section" aria-label={tr('本地执行器')} style={{ gap: 8 }}>
             <div className="tf-settings-label-row">
-              <span className="tf-settings-heading">本地执行器</span>
+              <span className="tf-settings-heading">{tr('本地执行器')}</span>
               <button
                 type="button"
                 className="tf-btn tf-btn-sm"
-                aria-label="重新检测执行器"
+                aria-label={tr('重新检测执行器')}
                 aria-busy={refreshingHealth}
                 disabled={settingsBusy}
                 onClick={() => void onRefreshHealth()}
               >
                 <RefreshCw size={13} className={refreshingHealth ? 'animate-spin' : ''} />
-                重新检测
+                {tr('重新检测')}
               </button>
             </div>
             {healthError && (
               <div role="alert" title={healthError} style={{ fontSize: 'var(--text-caption)' }}>
-                {health ? '检测失败，以下为上次结果。' : '检测失败，请检查后端连接后重试。'}
+                {health ? tr('检测失败，以下为上次结果。') : tr('检测失败，请检查后端连接后重试。')}
               </div>
             )}
             {harnesses.map(({ kind, label, info }) => (
@@ -268,12 +269,12 @@ export function SettingsModal({
                 style={{ fontSize: 'var(--text-caption)', lineHeight: 'var(--leading-caption)', color: 'var(--color-muted)' }}
               >
                 <div className="tf-settings-label-row">
-                  <span className="tf-settings-label">{label}</span>
+                  <span className="tf-settings-label">{kind === 'dsh' ? 'DeepSeek Harness' : label}</span>
                   <span className="tf-mono tf-clamp-1" title={info?.version ?? undefined} style={{ marginRight: 'auto' }}>
                     {info?.version}
                   </span>
                   <span style={{ flexShrink: 0, color: info?.available ? 'var(--color-ink)' : undefined }}>
-                    {info ? (info.available ? '就绪' : '离线') : refreshingHealth ? '检测中' : '未知'}
+                    {info ? (info.available ? tr('就绪') : tr('离线')) : refreshingHealth ? tr('检测中') : tr('未知')}
                   </span>
                 </div>
                 {info?.available ? (
@@ -282,7 +283,7 @@ export function SettingsModal({
                   </div>
                 ) : info && (
                   <div title={info.detail}>
-                    安装 {label} CLI，或设置 <code>TRIFOLD_{kind.toUpperCase()}_BIN</code>
+                    {kind === 'dsh' ? tr('安装 @deepseek-ai/dsh（推荐 {0}）', '0.3.0-rc.2') : tr('安装 {0} CLI', label)}{tr('，或设置')} <code>TRIFOLD_{kind.toUpperCase()}_BIN</code>
                   </div>
                 )}
               </div>
@@ -292,11 +293,11 @@ export function SettingsModal({
           {tab === 'run' && <section
             className="tf-settings-section"
             style={{ gap: 10 }}
-            aria-label="全局默认配置"
+            aria-label={tr('全局默认配置')}
           >
             <div className="tf-settings-field">
               <div className="tf-settings-label-row">
-                <span className="tf-settings-label">默认思考强度</span>
+                <span className="tf-settings-label">{tr('默认思考强度')}</span>
                 <span className="tf-mono" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
                   {defaultEffort}
                 </span>
@@ -308,7 +309,7 @@ export function SettingsModal({
                   gap: 6,
                 }}
                 role="group"
-                aria-label="默认思考强度"
+                aria-label={tr('默认思考强度')}
               >
                 {effortLevels.map((level) => {
                   const active = defaultEffort === level;
@@ -331,7 +332,7 @@ export function SettingsModal({
 
             <div className="tf-settings-field">
               <div className="tf-settings-label-row">
-                <span className="tf-settings-label">执行权限</span>
+                <span className="tf-settings-label">{tr('执行权限')}</span>
                 <span className="tf-mono" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
                   {permissionMode}
                 </span>
@@ -343,7 +344,7 @@ export function SettingsModal({
                   gap: 6,
                 }}
                 role="group"
-                aria-label="执行权限"
+                aria-label={tr('执行权限')}
               >
                 {PERMISSION_MODES.map((mode) => {
                   const active = permissionMode === mode;
@@ -354,12 +355,12 @@ export function SettingsModal({
                       type="button"
                       disabled={settingsBusy}
                       aria-pressed={active}
-                      title={meta.title}
+                      title={tr(meta.title)}
                       onClick={() => void handleSaveSettings({ permissionMode: mode })}
                       className={active ? 'tf-btn tf-btn-sm tf-btn-primary' : 'tf-btn tf-btn-sm'}
                       style={{ width: '100%' }}
                     >
-                      {meta.label}
+                      {tr(meta.label)}
                     </button>
                   );
                 })}
@@ -368,8 +369,8 @@ export function SettingsModal({
 
             <div className="tf-settings-field">
               <div className="tf-settings-label-row">
-                <span className="tf-settings-label">默认模型</span>
-                <span style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>实际强度</span>
+                <span className="tf-settings-label">{tr('默认模型')}</span>
+                <span style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>{tr('实际强度')}</span>
               </div>
               {harnesses.map(({ kind, label, info }) => {
                 const models = info?.models ?? [];
@@ -379,12 +380,12 @@ export function SettingsModal({
                     <span className="tf-clamp-1" title={label}>{label}</span>
                     <select
                       className="tf-select tf-mono"
-                      aria-label={`${label} 默认模型`}
+                      aria-label={tr('{0} 默认模型', label)}
                       disabled={settingsBusy || (!models.length && !current)}
                       value={current}
                       onChange={(e) => void handleSaveSettings({ defaultModels: { [kind]: e.target.value || null } })}
                     >
-                      <option value="">自动（CLI 默认）</option>
+                      <option value="">{kind === 'dsh' ? tr('由 dsh 配置') : tr('自动（CLI 默认）')}</option>
                       {models.map((m) => (
                         <option key={m} value={m}>
                           {info?.modelLabels?.[m] ?? m}
@@ -395,11 +396,11 @@ export function SettingsModal({
                       )}
                     </select>
                     {info && !info.available ? (
-                      <button type="button" className="tf-btn tf-btn-sm" aria-label={`${label} 离线，查看原因`} onClick={() => onTabChange('harnesses')}>
-                        离线
+                      <button type="button" className="tf-btn tf-btn-sm" aria-label={tr('{0} 离线，查看原因', label)} onClick={() => onTabChange('harnesses')}>
+                        {tr('离线')}
                       </button>
                     ) : (
-                      <span className="tf-mono">{info?.defaultEffort ?? '—'}</span>
+                      <span className="tf-mono">{kind === 'dsh' ? tr('随配置') : info?.defaultEffort ?? '—'}</span>
                     )}
                   </div>
                 );
@@ -411,10 +412,10 @@ export function SettingsModal({
             <section
               className="tf-settings-section"
               style={{ gap: 8, paddingTop: 10, borderTop: '1px solid var(--color-border)' }}
-              aria-label="当前目标配置"
+              aria-label={tr('当前目标配置')}
             >
               <div className="tf-settings-label-row">
-                <span className="tf-settings-heading">当前目标</span>
+                <span className="tf-settings-heading">{tr('当前目标')}</span>
                 <span
                   className="tf-clamp-1"
                   title={goal.title}
@@ -427,13 +428,13 @@ export function SettingsModal({
               <div className="tf-settings-field">
                 <div className="tf-settings-label-row">
                   <label htmlFor="settings-max-auto-spawns" className="tf-settings-label">
-                    Agent 自动派生上限
+                    {tr('Agent 自动派生上限')}
                   </label>
                   <span
                     className="tf-mono tf-tabular"
                     style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}
                   >
-                    已派生 {autoSpawnedCount} / {goal.maxAutoSpawns}
+                    {tr('已派生')} {autoSpawnedCount} / {goal.maxAutoSpawns}
                   </span>
                 </div>
 
@@ -443,7 +444,7 @@ export function SettingsModal({
                     className="tf-btn tf-btn-sm"
                     disabled={goalDisabled || currentNumeric <= AUTO_SPAWNS.min}
                     onClick={() => handleStep(-1)}
-                    aria-label="减少自动派生上限"
+                    aria-label={tr('减少自动派生上限')}
                   >
                     <Minus size={13} />
                   </button>
@@ -457,7 +458,7 @@ export function SettingsModal({
                     step={1}
                     disabled={goalDisabled}
                     className="tf-input tf-mono tf-tabular tf-stepper-input"
-                    aria-label="Agent 自动派生上限"
+                    aria-label={tr('Agent 自动派生上限')}
                     value={draftLimit}
                     onChange={(e) => setDraftLimit(e.target.value)}
                     onBlur={handleCommitDraft}
@@ -473,7 +474,7 @@ export function SettingsModal({
                     className="tf-btn tf-btn-sm"
                     disabled={goalDisabled || currentNumeric >= AUTO_SPAWNS.max}
                     onClick={() => handleStep(1)}
-                    aria-label="增加自动派生上限"
+                    aria-label={tr('增加自动派生上限')}
                   >
                     <Plus size={13} />
                   </button>
@@ -487,8 +488,8 @@ export function SettingsModal({
 
                 <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
                   {goal.archived
-                    ? '已归档目标不可修改，取消归档后可调整。'
-                    : '已完成的派生节点也计入额度。可直接输入或滚轮调整，设为 0 则禁止自动派生。'}
+                    ? tr('已归档目标不可修改，取消归档后可调整。')
+                    : tr('已完成的派生节点也计入额度。可直接输入或滚轮调整，设为 0 则禁止自动派生。')}
                 </div>
               </div>
             </section>
@@ -514,7 +515,7 @@ export function SettingsModal({
             {health?.dataDir ?? ''}
           </span>
           <button type="button" className="tf-btn tf-btn-sm" onClick={handleClose}>
-            完成
+            {tr('完成')}
           </button>
         </div>
       </div>

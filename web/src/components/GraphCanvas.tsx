@@ -1,3 +1,5 @@
+import { diagnostic } from '../lib/diagnostics.ts';
+import { language, tr } from '../lib/i18n.ts';
 import {
   useCallback,
   useEffect,
@@ -84,7 +86,7 @@ export function GraphCanvas({
 
   const layout = useMemo(
     () => computeGraphLayout(tasks, points, edges, crossReads),
-    [tasks, points, edges, crossReads],
+    [tasks, points, edges, crossReads, language()],
   );
 
   // Map callerPointId -> count of distinct target points read
@@ -334,10 +336,10 @@ export function GraphCanvas({
               color: 'var(--color-ink)',
             }}
           >
-            当前目标还没有探索点
+            {tr('你想先完成什么？')}
           </p>
           <p style={{ margin: 0, color: 'var(--color-body)', lineHeight: 'var(--leading-prose)' }}>
-            可在上方输入自然语言指令让 Codex / AGY 自动拆解图谱，或直接手动创建第一个探索点。
+            {tr('在上方输入「帮我把这个目标拆成三步」，点「生成改动预览」。满意再点「应用改动」，不会立即运行。')}
           </p>
           <button
             type="button"
@@ -345,7 +347,7 @@ export function GraphCanvas({
             onClick={() => onOpenCreatePoint()}
           >
             <Plus size={14} />
-            <span>创建第一个探索点</span>
+            <span>{tr('自己写第一步（新建点）')}</span>
           </button>
         </div>
       </div>
@@ -361,7 +363,7 @@ export function GraphCanvas({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
-      aria-label="探索点关系图谱画布"
+      aria-label={tr('探索点关系图谱画布')}
     >
       {/* Transformed World Plane */}
       <div
@@ -530,8 +532,8 @@ export function GraphCanvas({
                       e.stopPropagation();
                       onOpenCreatePoint(lane.taskId);
                     }}
-                    aria-label={`在 ${lane.title} 中新增探索点`}
-                    title="在此任务下新建探索点"
+                    aria-label={tr('在 {0} 中新增探索点', lane.title)}
+                    title={tr('在此任务下新建探索点')}
                   >
                     <Plus size={13} />
                   </button>
@@ -549,7 +551,7 @@ export function GraphCanvas({
                     color: 'var(--color-muted)',
                   }}
                 >
-                  该任务下暂无探索点
+                  {tr('点右上角的「+」写下第一步')}
                 </div>
               )}
             </div>
@@ -676,7 +678,7 @@ export function GraphCanvas({
             previewText = point.pendingQuestion.question;
             previewTone = 'warning';
           } else if (point.status === 'stale' && point.staleReason) {
-            previewText = point.staleReason;
+            previewText = diagnostic(point.staleReason);
             previewTone = 'stale';
           } else if (point.conclusion?.summary) {
             previewText = markdownPreview(point.conclusion.summary);
@@ -773,7 +775,7 @@ export function GraphCanvas({
                     }}
                   >
                     {point.spawnedByRunId && (
-                      <span className="tf-badge tf-badge-spawned">自动派生</span>
+                      <span className="tf-badge tf-badge-spawned">{tr('自动派生')}</span>
                     )}
                     {point.lockedByHuman && (
                       <span
@@ -784,8 +786,8 @@ export function GraphCanvas({
                           color: 'var(--color-muted)',
                           padding: '0 2px',
                         }}
-                        title="人工已锁定"
-                        aria-label="人工已锁定"
+                        title={tr('人工已锁定')}
+                        aria-label={tr('人工已锁定')}
                       >
                         <Lock size={12} />
                       </span>
@@ -794,7 +796,7 @@ export function GraphCanvas({
                       <span
                         className="tf-badge tf-badge-xread tf-mono"
                         style={{ height: 20, padding: '0 5px' }}
-                        title={`已读取 ${xReadCount} 个上游 Session`}
+                        title={tr('已读取 {0} 个上游 Session', xReadCount)}
                       >
                         <BookOpen size={11} />
                         <span>{xReadCount}</span>
@@ -853,8 +855,8 @@ export function GraphCanvas({
                   left: node.x + node.width - 10,
                   top: node.y + node.height / 2 - 11,
                 }}
-                aria-label={`在「${point.title}」后续接探索点`}
-                title="在此节点后续接新探索点"
+                aria-label={tr('在「{0}」后续接探索点', point.title)}
+                title={tr('在此节点后续接新探索点')}
                 onClick={(e) => {
                   e.stopPropagation();
                   onContinuePoint(point);
@@ -897,8 +899,8 @@ export function GraphCanvas({
           className="tf-icon-btn"
           style={{ width: 28, height: 28 }}
           onClick={() => zoomBy(0.85)}
-          aria-label="缩小画布"
-          title="缩小"
+          aria-label={tr('缩小画布')}
+          title={tr('缩小')}
         >
           <Minus size={14} />
         </button>
@@ -918,8 +920,8 @@ export function GraphCanvas({
           className="tf-icon-btn"
           style={{ width: 28, height: 28 }}
           onClick={() => zoomBy(1.18)}
-          aria-label="放大画布"
-          title="放大"
+          aria-label={tr('放大画布')}
+          title={tr('放大')}
         >
           <Plus size={14} />
         </button>
@@ -936,8 +938,8 @@ export function GraphCanvas({
           className="tf-icon-btn"
           style={{ width: 28, height: 28 }}
           onClick={handleToggleFit}
-          aria-label="切换适读视图与全景概览"
-          title={transform.scale >= READABLE_MIN_SCALE - 0.02 ? '全景概览 / 重置视图' : '回到适读大小 (85%+)'}
+          aria-label={tr('切换适读视图与全景概览')}
+          title={transform.scale >= READABLE_MIN_SCALE - 0.02 ? tr('全景概览 / 重置视图') : tr('回到适读大小 (85%+)')}
         >
           <Maximize2 size={14} />
         </button>

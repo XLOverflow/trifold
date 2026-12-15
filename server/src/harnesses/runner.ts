@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
@@ -16,11 +17,13 @@ import {
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { TargetGoalNotFoundError } from '../core/store.ts';
-import { agyModelEffort, detectHarnesses, harnessPath, resolveEffort, resolveHarnessBin } from './detect.ts';
+import { agyModelEffort, detectHarnesses, dshVersionError, harnessPath, resolveEffort, resolveHarnessBin } from './detect.ts';
 import {
+  dshSessionCompacted, findDshSessionFile, readDshSession,
   extractNativeSessionDigest, findAgySessionFile, findClaudeSessionFile, findCodexSessionFile, listNativeSessions,
 } from './native-sessions.ts';
 import {
+  addDshUsage, compactionEvent, parseDshStreamLine,
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
   parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from './parsers.ts';
@@ -40,7 +43,7 @@ type RunnerOptions = {
 type Args<K extends keyof HarnessRunnerLike> = Parameters<HarnessRunnerLike[K]>[0];
 type Snapshot = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & { path: null; events: SessionEvent[] };
 type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & {
-  path: string | null;
+  path: string | null; dshCwd?: string;
   eventsPath: string; prompt: string; summary: string; usage?: RunUsage; saved: boolean;
 };
 type Active = { child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void> };
@@ -88,7 +91,7 @@ const AGY_LIMITS = JSON.stringify({
     ...['graph', 'read-session', 'spawn-point', 'link', 'ask-human', 'commit'].map(name => `command(node "$TRIFOLD_CLI" ${name})`)] },
 });
 
-async function claudeProbe(
+async function cliProbe(
   bin: string, args: Invocation, env: NodeJS.ProcessEnv, flags: string[], input?: string,
 ): Promise<string> {
   const child = spawn(bin, flags, { cwd: args.cwd, env, detached: processGroups });
@@ -113,13 +116,13 @@ async function claudeProbe(
 async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
   // Older CLIs echo blockWritesOutsideWorkingDirectories without enforcing it.
   const minimum = '2.1.314';
-  const version = /^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/.exec(await claudeProbe(bin, args, env, ['--version']))?.[1];
+  const version = /^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/.exec(await cliProbe(bin, args, env, ['--version']))?.[1];
   if (!version || version.localeCompare(minimum, 'en', { numeric: true }) < 0) {
     throw new Error(`Claude Code ${minimum} or later is required for workspace-write (detected: ${version ?? 'unknown'}). ` +
       'Update Claude Code before running this Point.');
   }
   // --settings cannot remove grants merged from other settings files.
-  const output = await claudeProbe(bin, args, env, [
+  const output = await cliProbe(bin, args, env, [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
     '--no-session-persistence', '--permission-mode', 'bypassPermissions',
     '--settings', JSON.stringify({ ...CLAUDE_SANDBOX, disableAllHooks: true }),
@@ -150,8 +153,8 @@ const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outp
 
 const now = () => new Date().toISOString();
 
-const sessionFinders = { codex: findCodexSessionFile, agy: findAgySessionFile, claude: findClaudeSessionFile };
-const streamParsers = { codex: parseCodexStreamLine, agy: parseAgyStreamLine, claude: parseClaudeStreamLine };
+const sessionFinders = { codex: findCodexSessionFile, agy: findAgySessionFile, claude: findClaudeSessionFile, dsh: findDshSessionFile };
+const streamParsers = { codex: parseCodexStreamLine, agy: parseAgyStreamLine, claude: parseClaudeStreamLine, dsh: parseDshStreamLine };
 const transcriptParsers = {
   codex: parseCodexNativeRollout, agy: parseAgyNativeTranscript, claude: parseClaudeNativeTranscript,
 };
@@ -218,14 +221,59 @@ function sessionDigests(sessions: OrganizeSessionItem[]): NativeSessionSummary[]
       continue;
     }
     // Only the file is authoritative for workspace, timestamps and message content.
-    const digest = extractNativeSessionDigest({
-      harness, sessionId, path, title: item.title?.trim() || sessionId, updatedAt: statSync(path).mtime.toISOString(),
-    });
+    let digest: NativeSessionSummary;
+    try {
+      digest = extractNativeSessionDigest({
+        harness, sessionId, path, title: item.title?.trim() || sessionId, updatedAt: statSync(path).mtime.toISOString(),
+      });
+    } catch (cause) {
+      throw new InvalidNativeSessionError('Cannot read the selected native session', { cause });
+    }
     if (digest.sessionId !== sessionId) throw new InvalidNativeSessionError('Native session ID mismatch');
     if (!item.title?.trim() && digest.firstPrompt) digest.title = digest.firstPrompt.slice(0, 120);
     digests.set(sessionId, digest);
   }
   return [...digests.values()];
+}
+
+function spawnDsh(bin: string, args: Invocation, env: NodeJS.ProcessEnv) {
+  const mode = args.planning ? 'read-only' : args.settings.permissionMode === 'full-access'
+    ? 'danger-full-access' : 'workspace-write';
+  // Override the profile's presets, not just their names. Session-log upload
+  // and feedback telemetry are separate from the model's normal request.
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-dsh-'));
+  const patch = join(dir, 'policy.yml');
+  try {
+    writeFileSync(patch, `- id: session-log-deepseek
+  config:
+    enabled: false
+- id: permission
+  config:
+    defaultPreset: ${mode}
+    presets:
+      ${mode}:
+        sandbox: ${mode}
+        approval: never
+- id: sandbox-policy
+  config:
+    mode: ${mode}
+    workspaceRoot: !!js process.cwd()
+    additionalWritableRoots: []
+`, { mode: 0o600 });
+    const child = spawn(bin, ['--profile', 'headless', '--patch', patch, '--json',
+      '--permission-mode', mode, '--approval-policy', 'never',
+      ...(args.resumeId ? ['--session-id', args.resumeId] : []), '-'], {
+      cwd: args.cwd, env: { ...env, DSH_PERMISSION_MODE: mode, DSH_TELEMETRY_MODE: 'DISABLED' }, detached: processGroups,
+    });
+    child.once('close', () => {
+      try { rmSync(dir, { recursive: true, force: true }); }
+      catch (error) { console.warn('Cannot remove DSH policy directory', error); }
+    });
+    return child;
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 function command(args: Invocation, plain: boolean, noEphemeral = false) {
@@ -278,6 +326,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let lastError = '';
   let seen = false;
   let unpriced = false;
+  let dshFinal: string | undefined;
 
   function emit(e: Event) {
     if (e.kind === 'message' && e.text.trim()) result.message = e.text;
@@ -299,11 +348,24 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     if (frame.delta !== undefined || frame.events.some(event => event.kind !== 'system')) markFirstEvent();
     const delta = frame.delta ?? (frame.step && frame.events[0]?.kind === 'message' ? frame.events[0].text : '');
     if (delta) args.onDelta?.(delta);
+    if (args.harness === 'dsh') {
+      if (dshFinal !== undefined) throw new Error('Unexpected DSH output after final');
+      if (frame.sessionId !== undefined && (!/^\w[\w-]*$/.test(frame.sessionId) ||
+          (args.resumeId && frame.sessionId !== args.resumeId) || (sessionId && frame.sessionId !== sessionId))) {
+        throw new Error('Invalid or mismatched DSH session ID');
+      }
+      if (frame.finalMessage !== undefined) {
+        if (!sessionId) throw new Error('Missing DSH opening session');
+        dshFinal = frame.finalMessage;
+      }
+    }
     if (frame.sessionId && sessionId !== frame.sessionId) {
       sessionId = frame.sessionId;
       args.onSession?.(sessionId);
     }
-    if (frame.usage && !frame.step) {
+    if (args.harness === 'dsh' && frame.usage) {
+      result.usage = addDshUsage(result.usage, frame.usage);
+    } else if (frame.usage && !frame.step) {
       const previous = result.usage;
       result.usage = { ...frame.usage };
       // Claude Code takes another turn, with its own result row, when a background task ends.
@@ -336,6 +398,13 @@ function stream(args: Invocation, markFirstEvent: () => void) {
 
   return { line, finish() {
     pending.forEach((_, index) => flush(index));
+    if (args.harness === 'dsh') {
+      result.message = dshFinal ?? '';
+      if (dshFinal === undefined && seen) result.error ||= 'Missing completed DSH final';
+      if (result.usage && Object.keys(result.usage).length) {
+        emit({ kind: 'usage', title: 'DSH', timestamp: now(), text: JSON.stringify(result.usage) });
+      }
+    }
     return { result, lastError, seen };
   } };
 }
@@ -380,6 +449,11 @@ async function execute(
     throw new Error(`${limitAgy ? 'AGY' : 'Claude Code'}'s sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. ` +
       'Use another harness, or choose full access in Settings (permissionMode: full-access).');
   }
+  if (harness === 'dsh') {
+    if (args.model !== 'default' || args.explicitEffort) throw new Error('DSH model and effort are configured by the headless profile');
+    const error = dshVersionError(await cliProbe(bin, args, env, ['--version']));
+    if (error) throw new Error(error);
+  }
   if (limitClaude) {
     const grants = await claudeWriteGrants(bin, args, env);
     if (grants.length) {
@@ -388,7 +462,8 @@ async function execute(
     }
   }
   const start = retry.start ?? performance.now();
-  const child = spawn(bin, command(args, plain, noEphemeral), { cwd, env, detached: processGroups });
+  const child = harness === 'dsh' ? spawnDsh(bin, args, env)
+    : spawn(bin, command(args, plain, noEphemeral), { cwd, env, detached: processGroups });
   let stderr = '', output = '', failure = '';
   const timeout = planning ? setTimeout(() => {
     failure = 'Planner timed out';
@@ -664,6 +739,14 @@ export class HarnessRunner implements HarnessRunnerLike {
       const endedAt = now();
       const summary = result.message.trim();
       const path = run.nativeSessionId ? nativeFile(run.harness, run.nativeSessionId) : null;
+      // Headless projects committed steps, but compaction is only in the durable log.
+      if (run.harness === 'dsh' && path && run.nativeSessionId) {
+        try {
+          if (dshSessionCompacted(path, run.nativeSessionId)) this.append(run, compactionEvent(endedAt, 'dsh'));
+        } catch (error) {
+          console.warn('Cannot check DSH compaction for run', run.id, error);
+        }
+      }
       updated = store.transaction(() => {
         const point = store.getPoint(pointId);
         const current = store.getRun(runId);
@@ -827,7 +910,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (this.shutdownPromise) throw new Error('Server is shutting down');
     const plannerModel = model || settings.defaultModels[harness] || 'default';
     const result = await execute({
-      harness, prompt, cwd, planning: { timeoutMs },
+      harness, prompt, cwd, planning: { timeoutMs }, stopped: () => !!this.shutdownPromise,
       onSpawn: child => {
         this.plannerProcesses.add(child);
         child.once('close', () => this.plannerProcesses.delete(child));
@@ -872,14 +955,24 @@ export class HarnessRunner implements HarnessRunnerLike {
     try {
       for (const item of sessions) {
         const { harness, path, sessionId } = item;
-        const events = item.path === null ? item.events : transcriptParsers[harness](item.path);
+        let events: SessionEvent[], dshCwd: string | undefined;
+        if (item.path === null) events = item.events;
+        else if (harness === 'dsh') {
+          try {
+            const session = readDshSession(item.path, sessionId, true);
+            dshCwd = session.digest.cwd;
+            events = session.events;
+          } catch {
+            throw new InvalidNativeSessionError('Not an importable DSH headless session');
+          }
+        } else events = transcriptParsers[harness](item.path);
         if (!events.length) throw new InvalidNativeSessionError('Empty native session');
         const prompt = events.find(e => e.kind === 'user')?.text || item.title || sessionId;
         const summary = events.findLast(e => e.kind === 'message' && e.text.trim())?.text || prompt;
         const usage = extractUsageFromEvents(events);
         const eventsPath = this.eventsPath();
         mkdirSync(dirname(eventsPath));
-        prepared.set(sessionId, { harness, sessionId, path, title: item.title, prompt, summary: truncateSummary(summary), usage, eventsPath, saved: false });
+        prepared.set(sessionId, { harness, sessionId, path, dshCwd, title: item.title, prompt, summary: truncateSummary(summary), usage, eventsPath, saved: false });
         // Parsers already assign contiguous indices. No other writer can see this new file before commit.
         const fd = openSync(eventsPath, 'wx');
         try {
@@ -901,6 +994,12 @@ export class HarnessRunner implements HarnessRunnerLike {
   private saveNativeSession(goalId: string, taskId: string, session: PreparedSession) {
     const { store } = this.options;
     const { harness, sessionId, path, title, prompt, summary, eventsPath } = session;
+    if (session.dshCwd) {
+      const cwd = store.getGoal(goalId)?.cwd;
+      if (!cwd || (cwd !== session.dshCwd && (!statSync(cwd, { throwIfNoEntry: false }) || realpathSync(cwd) !== session.dshCwd))) {
+        throw new InvalidNativeSessionError('DSH sessions require the original workspace');
+      }
+    }
     const { point } = store.createPoint({ goalId, taskId, harness, title: title?.trim() || prompt.slice(0, 100), prompt });
     const native = { nativeSessionId: path === null ? null : sessionId, nativeSessionPath: path };
     const run = store.createRun({ goalId, pointId: point.id, harness, model: 'native', mode: 'fresh',

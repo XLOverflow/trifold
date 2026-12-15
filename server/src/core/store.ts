@@ -14,6 +14,7 @@ import {
   type PermissionMode, type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings,
 } from '../../../shared/types.ts';
 import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
+import { hasCompactionEvent } from './events.ts';
 import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, wouldCreateCycle } from './graph.ts';
 
 export { InvalidRemoteConfigError };
@@ -338,10 +339,13 @@ export class TrifoldStore implements StoreLike {
         values.push(Number(value));
         continue;
       }
-      // A replacement session cannot inherit the previous session's synchronization marker.
-      if (table === 'points' && name === 'nativeSessionId' && !('sessionVersion' in input && input.sessionVersion !== undefined)) {
-        fields.push('sessionVersion = CASE WHEN nativeSessionId IS ? THEN sessionVersion END');
-        values.push(value as SQLInputValue);
+      // Neither synchronization nor transcript evidence belongs to a replacement session.
+      if (table === 'points' && name === 'nativeSessionId') {
+        for (const field of ['sessionVersion', 'nativeSessionPath'] as const) {
+          if ((input as Partial<Point>)[field] !== undefined) continue;
+          fields.push(`${field} = CASE WHEN nativeSessionId IS ? THEN ${field} END`);
+          values.push(value as SQLInputValue);
+        }
       }
       fields.push(name + ' = ?');
       values.push(value !== null && jsonColumns.has(name) ? JSON.stringify(value) : value as SQLInputValue);
@@ -490,7 +494,18 @@ export class TrifoldStore implements StoreLike {
   }
 
   listPoints(goalId: string): Point[] {
-    return this.all('SELECT * FROM points WHERE goalId = ? ORDER BY rowid', goalId);
+    const points = this.all<Point>('SELECT * FROM points WHERE goalId = ? ORDER BY rowid', goalId);
+    // Only the selected candidate needs a history lookup. Keep it off the wire
+    // so serializing a graph never scans every Point's JSONL files.
+    for (const point of points) {
+      const { harness, nativeSessionId } = point;
+      if (!nativeSessionId) continue;
+      Object.defineProperty(point, 'sessionCompacted', {
+        get: () => this.db.prepare('SELECT eventsPath FROM runs WHERE harness = ? AND nativeSessionId = ?')
+          .all(harness, nativeSessionId).some(row => hasCompactionEvent(String(row.eventsPath))),
+      });
+    }
+    return points;
   }
 
   countAutoSpawnedPoints(goalId: string): number {

@@ -1,4 +1,5 @@
 import { createInterface } from 'node:readline';
+import pkg from '../../../package.json' with { type: 'json' };
 
 type Request = {
   jsonrpc?: string;
@@ -35,7 +36,7 @@ export async function serveMcp({ tools, callTool }: {
         const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
         reply(id, {
           protocolVersion: versions.find(v => v === params?.protocolVersion) ?? versions[0],
-          capabilities: { tools: {} }, serverInfo: { name: 'trifold', version: '0.2.0' },
+          capabilities: { tools: {} }, serverInfo: { name: 'trifold', version: pkg.version },
         });
         break;
       }

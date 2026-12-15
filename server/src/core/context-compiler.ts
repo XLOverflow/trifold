@@ -14,6 +14,8 @@ import type {
   UpstreamContextItem,
 } from '../../../shared/types.ts';
 import { formatSshExample } from '../harnesses/ssh.ts';
+import { dshSessionCompacted } from '../harnesses/native-sessions.ts';
+import { nativeSessionCompacted } from './events.ts';
 import { GOAL_CWD_CHANGED, GOAL_DESCRIPTION_CHANGED, GOAL_REMOTE_CHANGED, TASK_DESCRIPTION_CHANGED } from './graph.ts';
 
 function hasContextReason(reason: string | null | undefined, token: string): boolean {
@@ -26,10 +28,18 @@ function hasContextReason(reason: string | null | undefined, token: string): boo
 export function isTrifoldSkillInstalled(
   cwd = process.cwd(), homeDir: string | null = homedir(), harness: HarnessKind = 'codex',
 ): boolean {
-  // Claude Code loads skills only from .claude directories.
-  const roots = harness === 'claude'
-    ? [homeDir && join(homeDir, '.claude'), join(cwd, '.claude')]
-    : [homeDir && join(homeDir, '.agents'), join(cwd, '.agents'), cwd];
+  let roots: (string | null)[];
+  if (harness === 'dsh') {
+    roots = [
+      homeDir && (process.env.DSH_HOME || join(homeDir, '.dsh')),
+      homeDir && (process.env.DSH_AGENTS_HOME || join(homeDir, '.agents')),
+      join(cwd, '.dsh'), join(cwd, '.agents'),
+    ];
+  } else if (harness === 'claude') {
+    roots = [homeDir && join(homeDir, '.claude'), join(cwd, '.claude')];
+  } else {
+    roots = [homeDir && join(homeDir, '.agents'), join(cwd, '.agents'), cwd];
+  }
   return roots.some((root) => {
     if (!root) return false;
     const path = join(root, 'skills', 'trifold', 'SKILL.md');
@@ -40,6 +50,20 @@ export function isTrifoldSkillInstalled(
       return false;
     }
   });
+}
+
+function autoInheritanceBlock(source: Point): string | null {
+  let compacted = source.sessionCompacted;
+  if (!compacted) {
+    try {
+      compacted = source.harness === 'dsh' && source.nativeSessionPath && source.nativeSessionId
+        ? dshSessionCompacted(source.nativeSessionPath, source.nativeSessionId)
+        : nativeSessionCompacted(source);
+    } catch {
+      return `无法验证 ${source.harness.toUpperCase()} 原生会话的压缩状态`;
+    }
+  }
+  return compacted ? `「${source.title}」的原生上下文已发生有损压缩` : null;
 }
 
 function freshToolHint(skillInstalled: boolean, upstreams: UpstreamContextItem[], harness: HarnessKind): string {
@@ -238,6 +262,7 @@ export function planPointContext(args: {
   let sessionStrategy: SessionStrategy = 'fresh';
   let inheritBase: Point | null = null;
   let fallbackReason: string | null = null;
+  let fallbackPointId: string | undefined;
 
   const canReuse = (p: Point) => p.harness === harness && /^\w[\w-]*$/.test(p.nativeSessionId ?? '');
   if (requestedMode === 'resume' && canReuse(point)) {
@@ -264,18 +289,22 @@ export function planPointContext(args: {
         (p) => p.id !== point.id && p.id !== chosen.id && p.nativeSessionId === chosen.nativeSessionId,
       );
       const singleLine = chosen.taskId === point.taskId && upstreamOutDegree === 1;
-      if (sessionAlreadyClaimed) {
+      const blocked = inheritStrategy === 'auto' && autoInheritanceBlock(chosen);
+      if (blocked) {
+        fallbackReason = blocked;
+      } else if (sessionAlreadyClaimed) {
         // Even a fork would inherit turns written by another point.
         fallbackReason = `「${chosen.title}」的会话已被其他节点占用`;
       } else if (inheritStrategy === 'append' || (inheritStrategy === 'auto' && singleLine)) {
         sessionStrategy = 'append_upstream';
         inheritBase = chosen;
-      } else if (harness !== 'agy') {
+      } else if (harness === 'codex' || harness === 'claude') {
         sessionStrategy = 'fork_upstream';
         inheritBase = chosen;
       } else {
-        fallbackReason = 'AGY 不支持分叉继承';
+        fallbackReason = `${harness.toUpperCase()} 不支持分叉继承`;
       }
+      if (fallbackReason) fallbackPointId = chosen.id;
     }
   }
 
@@ -348,7 +377,7 @@ export function planPointContext(args: {
             ? `跨执行器 (${u.harness.toUpperCase()} → ${harness.toUpperCase()})，注入摘要 + 按需 read-session`
             : requestedMode === 'fresh'
               ? '已选洁净新建，注入摘要 + 按需 read-session'
-              : `${fallbackReason ?? '未继承该会话'}，注入摘要 + 按需 read-session`,
+              : `${u.id === fallbackPointId ? fallbackReason : '未继承该会话'}，注入摘要 + 按需 read-session`,
       summaryPreview: summarizePoint(u),
     };
   });
@@ -445,6 +474,7 @@ export function planPointContext(args: {
     harness,
     requestedMode,
     sessionStrategy,
+    fallbackReason,
     inheritFromPointId: inheritBase?.id ?? null,
     inheritFromTitle: inheritBase?.title ?? null,
     inheritNativeSessionId:

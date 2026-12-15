@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
 import type { HarnessKind, NativeSessionSummary } from '../../../shared/types.ts';
 import { codexHome } from './detect.ts';
-import { claudeMessage, isCodexContext, parseClaudeNativeTranscript } from './parsers.ts';
+import { claudeMessage, hasNativeCompaction, isCodexContext, parseClaudeNativeTranscript, parseNativeTranscript } from './parsers.ts';
 
 const codexRoot = () => join(codexHome(), 'sessions');
 const agyRoot = () => join(homedir(), '.gemini/antigravity');
@@ -311,9 +311,85 @@ function readCodexThreadMetadata(threadId?: string): Map<string, CodexThreadMeta
 }
 
 function readCompressedRollout(fd: number): string {
+  if (fstatSync(fd).size > 32 * 1024 * 1024) throw new Error('Compressed session exceeds 32 MiB limit');
   const compressed = readFileSync(fd);
   if (compressed.length > 32 * 1024 * 1024) throw new Error('Compressed session exceeds 32 MiB limit');
   return zstdDecompressSync(compressed, { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8');
+}
+
+export function* compressedRolloutLines(path: string): Generator<string> {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    // Keep the decoded size bounded and avoid building a second array of all lines.
+    for (const [line] of readCompressedRollout(fd).matchAll(/[^\n]+/g)) yield line;
+  } finally { closeSync(fd); }
+}
+
+const dshRoot = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'sessions');
+
+// Only plain headless IDs and the highest canonical generation are eligible.
+// Never fall back to an older generation when a newer one cannot be read.
+function dshFiles(onlyId?: string, deadline = Infinity) {
+  const root = dshRoot();
+  const paths = new Map<string, string | null>();
+  for (const project of names(root)) {
+    if (performance.now() >= deadline) break;
+    const dir = join(root, project);
+    if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const id of onlyId ? [onlyId] : names(dir)) {
+      if (performance.now() >= deadline) break;
+      if (!/^\w[\w-]*$/.test(id)) continue;
+      const session = join(dir, id);
+      if (!lstatSync(session, { throwIfNoEntry: false })?.isDirectory()) continue;
+      const files = names(session).filter(name => {
+        const version = /^session\.v([1-9]\d*)\.jsonl(?:\.zstd)?$/.exec(name)?.[1];
+        return version && Number(version) >= 4;
+      });
+      const path = files.length === 1 && files[0].startsWith('session.v4.') ? join(session, files[0]) : null;
+      paths.set(id, path && !paths.has(id) && safeFile(root, path) ? path : null);
+    }
+  }
+  return paths;
+}
+
+export function findDshSessionFile(id: string): string | null {
+  try { return dshFiles(id).get(id) ?? null; }
+  catch { return null; }
+}
+
+function readDsh(path: string, id: string) {
+  if (!safeFile(dshRoot(), path)) throw new Error('Unsafe DSH session path');
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const size = fstatSync(fd).size;
+    if (size > 64 * 1024 * 1024) throw new Error('DSH session exceeds 64 MiB');
+    const text = path.endsWith('.zstd') ? readCompressedRollout(fd) : readFileSync(fd, 'utf8');
+    const header = parseLine(text.slice(0, HEADER_INITIAL_BYTES).split('\n', 1)[0]);
+    const cwd = localPath(header?.cwd);
+    if (header?.type !== 'session' || header.version !== 4 || header.id !== id || !cwd ||
+        header.origin === 'subagent' || header.delegationDepth !== 0 || header.agentPreset ||
+        typeof header.isSeeded !== 'boolean' ||
+        !Number.isSafeInteger(header.createdAt) || /"type"\s*:\s*"agent-preset\/selected"/.test(text)) {
+      throw new Error('Unsupported DSH session header or agent preset');
+    }
+    return { text, cwd, sizeBytes: size, startedAt: new Date(header.createdAt).toISOString() };
+  } finally { closeSync(fd); }
+}
+
+export function dshSessionCompacted(path: string, id: string) {
+  const { text } = readDsh(path, id);
+  return hasNativeCompaction('dsh', text.split('\n'));
+}
+
+export function readDshSession(path: string, id: string, full = false) {
+  const { text, ...meta } = readDsh(path, id);
+  const excerpt = full || text.length <= HEADER_MAX_BYTES + TAIL_DIGEST_BYTES ? text :
+    text.slice(0, HEADER_MAX_BYTES) + '\n' + text.slice(-TAIL_DIGEST_BYTES).split('\n').slice(1).join('\n');
+  const events = parseNativeTranscript('dsh', excerpt);
+  const prompt = events.find(e => e.kind === 'user')?.text;
+  if (!prompt?.trim() || isInternalPlannerPrompt(prompt)) throw new Error('No importable DSH user prompt');
+  const answer = events.findLast(e => e.kind === 'message')?.text;
+  return { events, digest: { ...meta, firstPrompt: compact(prompt, 300), lastSummary: answer && compact(answer, 400) } };
 }
 
 function readHeader(
@@ -400,6 +476,7 @@ function lastAssistantMessage(lines: string[], limit = 400): string | undefined 
 /** Accept only a discovered, path-verified native session, never a raw request body. */
 export function extractNativeSessionDigest(summary: NativeSessionSummary): NativeSessionSummary {
   if (summary.importable === false || summary.path.endsWith('.db')) return { ...summary, importable: false };
+  if (summary.harness === 'dsh') return { ...summary, ...readDshSession(summary.path, summary.sessionId).digest };
   const agyMeta = summary.harness === 'agy' ? readAgySummaryMetadata(summary.sessionId).get(summary.sessionId) : undefined;
   const codexMeta = summary.harness === 'codex' ? readCodexThreadMetadata(summary.sessionId).get(summary.sessionId) : undefined;
   const fd = openSync(summary.path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -456,7 +533,7 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
       importable: !path.endsWith('.db'),
       updatedAt: meta?.updatedAt ?? stat.mtime.toISOString(),
       sizeBytes: stat.size,
-      title: meta?.title || `${{ codex: 'Codex', agy: 'Antigravity', claude: 'Claude Code' }[harness]} · ${sessionId}${path.endsWith('.db') ? ' (metadata only)' : ''}`,
+      title: meta?.title || `${{ codex: 'Codex', agy: 'Antigravity', claude: 'Claude Code', dsh: 'DSH' }[harness]} · ${sessionId}${path.endsWith('.db') ? ' (metadata only)' : ''}`,
     });
   }
 
@@ -494,10 +571,21 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
       if (path) add('agy', id, path, meta);
     }
   }
+  if (harness === 'all' || harness === 'dsh') {
+    for (const [id, path] of dshFiles(undefined, deadline)) if (path) add('dsh', id, path);
+  }
   const ordered = sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const result: NativeSessionSummary[] = [];
   for (const summary of ordered) {
     if (result.length >= count) break;
+    if (summary.harness === 'dsh') {
+      if (performance.now() >= deadline) continue;
+      try {
+        const digest = extractNativeSessionDigest(summary);
+        result.push({ ...digest, title: digest.firstPrompt!.slice(0, 120) });
+      } catch { /* Unreadable, incompatible or internal session. */ }
+      continue;
+    }
     if (!summary.importable) {
       result.push(summary);
       continue;

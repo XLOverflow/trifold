@@ -1,3 +1,4 @@
+import { tr } from '../lib/i18n.ts';
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ChevronDown, ChevronRight, Download, Folder, Loader2, RefreshCw, Search, Sparkles, X } from 'lucide-react';
 import { HARNESSES, REMOTE_SESSION_MAX_BYTES } from '../../../shared/types.ts';
@@ -55,10 +56,10 @@ function SessionInfo({ session, single }: { session: NativeSessionSummary; singl
         {single && <span className="tf-mono">{sessionId.slice(0, 14)}</span>}
         <span>{formatRelativeTime(updatedAt)}</span>
         {sizeBytes !== undefined && <span>{formatBytes(sizeBytes)}</span>}
-        {!importable(session) && <span className="tf-badge">仅元数据</span>}
+        {!importable(session) && <span className="tf-badge">{tr('仅元数据')}</span>}
         {alreadyImported && (
           <span className="tf-import-pill tf-clamp-1" title={importedGoalTitles?.join('、')}>
-            {importedGoalTitles?.length ? `已在「${importedGoalTitles[0]}」` : '已导入'}
+            {importedGoalTitles?.length ? tr('已在「{0}」', importedGoalTitles[0]) : tr('已导入')}
           </span>
         )}
       </span>
@@ -78,7 +79,7 @@ function SessionGroup({ cwd, sessions, selected, expanded, onToggleExpand, onCha
   const items = sessions.filter(importable);
   const count = items.filter(s => selected.has(s.path)).length;
   const full = selected.size >= selectionLimit;
-  const name = cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd || '未识别工作目录';
+  const name = cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd || tr('未识别工作目录');
 
   function toggle(rows: NativeSessionSummary[], remove: boolean) {
     const next = new Map(selected);
@@ -92,7 +93,7 @@ function SessionGroup({ cwd, sessions, selected, expanded, onToggleExpand, onCha
   return (
     <section className="tf-import-group" data-expanded={expanded}>
       <div className="tf-import-group-head">
-        <input type="checkbox" aria-label={`全选 ${name}`}
+        <input type="checkbox" aria-label={tr('全选 {0}', name)}
           ref={el => { if (el) el.indeterminate = count > 0 && count < items.length; }}
           checked={count > 0 && count === items.length}
           disabled={!items.length || (full && !count)}
@@ -102,8 +103,8 @@ function SessionGroup({ cwd, sessions, selected, expanded, onToggleExpand, onCha
           <Folder size={14} />
           <strong className="tf-clamp-1 tf-import-group-name" title={name}>{name}</strong>
           {cwd && <span className="tf-import-meta tf-mono tf-clamp-1 tf-import-group-path" title={cwd}>{cwd}</span>}
-          {count > 0 && <span className="tf-import-pill">已选 {count}</span>}
-          <span className="tf-import-meta">{sessions.length} 条</span>
+          {count > 0 && <span className="tf-import-pill">{tr('已选')} {count}</span>}
+          <span className="tf-import-meta">{tr('{0} 条', sessions.length)}</span>
         </button>
       </div>
       {expanded && sessions.map(s => (
@@ -135,7 +136,7 @@ export function ImportSessionModal({
   const [scanError, setScanError] = useState('');
   const [error, setError] = useState('');
   const [taskId, setTaskId] = useState(defaultTaskId);
-  const [newTaskTitle, setNewTaskTitle] = useState('导入的原生会话');
+  const [newTaskTitle, setNewTaskTitle] = useState(tr('导入的原生会话'));
   const [planner, setPlanner] = useState<HarnessKind>('codex');
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState<Action | null>(null);
@@ -235,74 +236,74 @@ export function ImportSessionModal({
     return run(`import:${'key' in session ? session.key : session.path}`, async () => {
       await onImport({
         ...('key' in session ? { remoteKey: session.key } : sessionItem(session)), taskId: target?.id,
-        newTaskTitle: target ? undefined : newTaskTitle.trim() || '导入的原生会话',
+        newTaskTitle: target ? undefined : newTaskTitle.trim() || tr('导入的原生会话'),
       });
       onClose();
     });
   }
 
   const canOrganize = !busy && !loading && selected.size > 0;
-  const heading = remote ? '远端会话' : !batch ? '导入本机原生 Session' : editing ? '编辑预览' : '选择历史会话';
+  const heading = remote ? tr('远端会话') : !batch ? tr('导入本机原生 Session') : editing ? tr('编辑预览') : tr('选择历史会话');
   return (
-    <dialog className="tf-modal-backdrop tf-import-dialog" ref={dialog} aria-label="导入 Codex / AGY 原生 Session"
+    <dialog className="tf-modal-backdrop tf-import-dialog" ref={dialog} aria-label={tr('导入原生 Session')}
       onCancel={e => { e.preventDefault(); if (!writing) onClose(); }}
       onClick={e => { if (e.target === e.currentTarget && !writing) onClose(); }}>
       <div className="tf-modal tf-import" aria-busy={!!busy}>
         <header className="tf-import-header">
           <h2>{batch && <span className="tf-mono tf-import-meta">{editing ? '2' : '1'} / 2</span>}{heading}</h2>
-          <div className="tf-segmented" role="tablist" aria-label="导入方式">
+          <div className="tf-segmented" role="tablist" aria-label={tr('导入方式')}>
             {(['organize', 'single', 'remote'] as const).filter(tab => tab !== 'remote' || goal?.remote).map(tab => (
               <button key={tab} type="button" role="tab" className="tf-segmented-item"
                 data-active={mode === tab} aria-selected={mode === tab}
                 disabled={!!busy || (tab === 'single' && !goal)}
-                onClick={() => { onModeChange(tab); setError(''); }}>
-                {tab === 'remote' ? 'SSH 会话' : tab === 'organize' ? '组织成 Goal' : '导入到当前目标'}
+                onClick={() => { if (tab === 'remote') setFilter('all'); onModeChange(tab); setError(''); }}>
+                {tab === 'remote' ? tr('SSH 会话') : tab === 'organize' ? tr('组织成 Goal') : tr('导入到当前目标')}
               </button>
             ))}
           </div>
-          <button className="tf-icon-btn" aria-label="关闭窗口" disabled={writing} onClick={onClose}><X size={16} /></button>
+          <button className="tf-icon-btn" aria-label={tr('关闭窗口')} disabled={writing} onClick={onClose}><X size={16} /></button>
         </header>
 
         {!editing && (
           <>
             <fieldset className="tf-import-filters" disabled={!!busy}>
-              <div className="tf-segmented" role="tablist" aria-label="按执行器筛选">
-                {(['all', ...HARNESSES] as const).map(kind => (
+              <div className="tf-segmented" role="tablist" aria-label={tr('按执行器筛选')}>
+                {(['all', ...HARNESSES] as const).filter(kind => !remote || kind === 'all' || kind === 'codex' || kind === 'agy').map(kind => (
                   <button key={kind} type="button" role="tab" className="tf-segmented-item"
                     aria-selected={filter === kind} data-active={filter === kind}
                     onClick={() => { setFilter(kind); setError(''); }}>
-                    {kind === 'all' ? '全部' : getHarnessShortName(kind)}
+                    {kind === 'all' ? tr('全部') : getHarnessShortName(kind)}
                   </button>
                 ))}
               </div>
               <label className="tf-import-search">
                 <Search size={14} />
-                <input className="tf-input" type="search" value={query} placeholder="搜索标题、摘要或目录"
-                  aria-label="搜索标题、摘要或目录" onChange={e => setQuery(e.target.value)} />
+                <input className="tf-input" type="search" value={query} placeholder={tr('搜索标题、摘要或目录')}
+                  aria-label={tr('搜索标题、摘要或目录')} onChange={e => setQuery(e.target.value)} />
               </label>
               {!remote && <label className="tf-import-line">
                 <input type="checkbox" checked={hideImported} onChange={e => setHideImported(e.target.checked)} />
-                {importedTotal > 0 ? `隐藏已导入 (${importedTotal})` : '隐藏已导入'}
+                {importedTotal > 0 ? tr('隐藏已导入 ({0})', importedTotal) : tr('隐藏已导入')}
               </label>}
               {batch && groupKeys.length > 1 && !search && (
                 <button type="button" className="tf-btn tf-btn-ghost tf-btn-sm" onClick={toggleAllGroups}>
-                  {allExpanded ? '全部折叠' : '全部展开'}
+                  {allExpanded ? tr('全部折叠') : tr('全部展开')}
                 </button>
               )}
               {!batch && (
                 <label className="tf-import-target">
-                  导入到任务
+                  {tr('导入到任务')}
                   {target ? (
                     <select id="import-target-task" className="tf-select" value={target.id} onChange={e => setTaskId(e.target.value)}>
                       {tasks.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}
                     </select>
                   ) : (
                     <input id="import-target-task" className="tf-input" value={newTaskTitle}
-                      onChange={e => setNewTaskTitle(e.target.value)} placeholder="自动新建任务名称" />
+                      onChange={e => setNewTaskTitle(e.target.value)} placeholder={tr('自动新建任务名称')} />
                   )}
                 </label>
               )}
-              <button className="tf-icon-btn" disabled={loading} aria-label={remote ? '刷新远端会话列表' : '刷新本地会话列表'} title="刷新"
+              <button className="tf-icon-btn" disabled={loading} aria-label={remote ? tr('刷新远端会话列表') : tr('刷新本地会话列表')} title={tr('刷新')}
                 onClick={() => { setRefresh(n => n + 1); setError(''); }}>
                 <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
               </button>
@@ -313,16 +314,16 @@ export function ImportSessionModal({
                 busy={busy} run={run} onImport={goal.archived ? undefined : importOne} />
             ) : <fieldset className="tf-import-scroll" key={mode + filter} disabled={!!busy}>
               {loading ? (
-                <div className="tf-import-empty" role="status"><Loader2 size={16} className="animate-spin" />正在扫描本地会话…</div>
+                <div className="tf-import-empty" role="status"><Loader2 size={16} className="animate-spin" />{tr('正在扫描本地会话…')}</div>
               ) : scanError ? (
-                <div className="tf-import-error" role="alert">读取本地会话失败：{scanError}</div>
+                <div className="tf-import-error" role="alert">{tr('读取本地会话失败：')}{scanError}</div>
               ) : !sessions.length ? (
-                <div className="tf-import-empty">未发现可导入的本地原生会话。</div>
+                <div className="tf-import-empty">{tr('未发现可导入的本地原生会话。')}</div>
               ) : !visibleSessions.length ? (
                 <div className="tf-import-empty">
                   {hideImported && importedTotal > 0 && !search
-                    ? `全部 ${importedTotal} 条可导入会话均已在 Trifold 中（可取消勾选「隐藏已导入」查看）。`
-                    : '没有匹配的会话，请调整搜索或筛选条件。'}
+                    ? tr('全部 {0} 条可导入会话均已在 Trifold 中（可取消勾选「隐藏已导入」查看）。', importedTotal)
+                    : tr('没有匹配的会话，请调整搜索或筛选条件。')}
                 </div>
               ) : batch ? (
                 <>
@@ -339,7 +340,7 @@ export function ImportSessionModal({
                   ))}
                   {unimportableCount > 0 && (
                     <p className="tf-import-meta" style={{ padding: '10px 8px' }}>
-                      已自动忽略 {unimportableCount} 条仅含元数据的本地记录（不含对话日志）
+                      {tr('已自动忽略')} {unimportableCount} {tr('条仅含元数据的本地记录（不含对话日志）')}
                     </p>
                   )}
                 </>
@@ -350,13 +351,13 @@ export function ImportSessionModal({
                       <SessionInfo session={s} single />
                       <button className="tf-btn tf-btn-sm" disabled={!importable(s)} onClick={() => importOne(s)}>
                         {busy === 'import:' + s.path ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
-                        导入
+                        {tr('导入')}
                       </button>
                     </div>
                   ))}
                   {unimportableCount > 0 && (
                     <p className="tf-import-meta" style={{ padding: '10px 8px' }}>
-                      已自动忽略 {unimportableCount} 条仅含元数据的本地记录（不含对话日志）
+                      {tr('已自动忽略')} {unimportableCount} {tr('条仅含元数据的本地记录（不含对话日志）')}
                     </p>
                   )}
                 </>
@@ -369,28 +370,28 @@ export function ImportSessionModal({
         {batch && !preview && (
           <footer className="tf-import-footer">
             <div className="tf-import-line">
-              <span className="tf-tabular" aria-live="polite">已选 {selected.size} 条会话</span>
-              {hiddenCount > 0 && <span className="tf-import-meta">含 {hiddenCount} 条隐藏</span>}
+              <span className="tf-tabular" aria-live="polite">{tr('已选 {0} 条会话', selected.size)}</span>
+              {hiddenCount > 0 && <span className="tf-import-meta">{tr('含')} {hiddenCount} {tr('条隐藏')}</span>}
               {selected.size > 0 && <button className="tf-btn tf-btn-sm tf-btn-ghost" disabled={!!busy}
-                onClick={() => { setSelected(new Map()); setError(''); }}>清空</button>}
+                onClick={() => { setSelected(new Map()); setError(''); }}>{tr('清空')}</button>}
             </div>
             {available.length > 1 && (
-              <select className="tf-select" aria-label="AI 执行器" value={harness} disabled={!!busy}
+              <select className="tf-select" aria-label={tr('AI 执行器')} value={harness} disabled={!!busy}
                 onChange={e => setPlanner(e.target.value as HarnessKind)}>
                 {available.map(h => <option key={h.kind} value={h.kind}>{getHarnessShortName(h.kind)}</option>)}
               </select>
             )}
             <div className="tf-import-actions">
               <button className="tf-btn" disabled={!canOrganize} onClick={() => organize('deterministic')}>
-                {busy === 'deterministic' && <Loader2 size={14} className="animate-spin" />}按目录组织（0 Token）
+                {busy === 'deterministic' && <Loader2 size={14} className="animate-spin" />}{tr('按目录组织（0 Token）')}
               </button>
               <button className="tf-btn tf-btn-primary" disabled={!canOrganize || !harness} onClick={() => organize('ai')}>
                 {busy === 'ai' ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
-                {busy === 'ai' ? '整理中…' : 'AI 智能整理'}
+                {busy === 'ai' ? tr('整理中…') : tr('AI 智能整理')}
               </button>
             </div>
             <span className="tf-import-hint tf-import-meta">
-              {selected.size === selectionLimit ? '已达上限' : `每批最多 ${selectionLimit} 条`} · {harness ? `AI 仅向 ${getHarnessShortName(harness)} 发送会话摘要，可能产生费用` : '暂无可用的 AI 执行器'}
+              {selected.size === selectionLimit ? tr('已达上限') : tr('每批最多 {0} 条', selectionLimit)} · {harness ? tr('AI 仅向 {0} 发送会话摘要，可能产生费用', getHarnessShortName(harness)) : tr('暂无可用的 AI 执行器')}
             </span>
           </footer>
         )}
@@ -429,21 +430,21 @@ function RemoteSessions({ goalId, source, sessions, error, filter, search, busy,
     <>
       <div className="tf-import-back">
         {detail && <button className="tf-btn tf-btn-sm" disabled={!!busy} onClick={() => setDetail(undefined)}>
-          <ArrowLeft size={13} />列表
+          <ArrowLeft size={13} />{tr('列表')}
         </button>}
         <span className="tf-import-meta tf-clamp-1" title={source}>{source}{detail && ` · ${detail.session.title}`}</span>
         {busy === 'read' && <Loader2 size={14} className="animate-spin" />}
       </div>
       <fieldset className="tf-import-scroll" disabled={!!busy} key={detail?.before ?? 'list'}>
         {error ? <div className="tf-import-error" role="alert">{error}</div>
-          : !rows ? <div className="tf-import-empty" role="status">正在读取 SSH 会话列表…</div>
+          : !rows ? <div className="tf-import-empty" role="status">{tr('正在读取 SSH 会话列表…')}</div>
           : detail ? (
             <>
               {detail.before > 0 && <button className="tf-btn tf-btn-sm" onClick={() => read(detail.session, detail.before)}>
-                查看更早记录
+                {tr('查看更早记录')}
               </button>}
-              {detail.skippedLongLine && <p className="tf-import-meta">本段包含超长记录，预览已跳过。导入可保留完整记录。</p>}
-              {!detail.events.length && <p className="tf-import-meta">本段没有可显示的消息。</p>}
+              {detail.skippedLongLine && <p className="tf-import-meta">{tr('本段包含超长记录，预览已跳过。导入可保留完整记录。')}</p>}
+              {!detail.events.length && <p className="tf-import-meta">{tr('本段没有可显示的消息。')}</p>}
               {detail.events.map(e => (
                 <div className="tf-import-row" key={e.index}>
                   <div className="tf-import-info" style={{ overflowWrap: 'anywhere' }}>
@@ -453,16 +454,16 @@ function RemoteSessions({ goalId, source, sessions, error, filter, search, busy,
                 </div>
               ))}
             </>
-          ) : !rows.length ? <div className="tf-import-empty">当前工作目录下未找到匹配的 Codex / AGY JSONL 会话。</div>
+          ) : !rows.length ? <div className="tf-import-empty">{tr('当前工作目录下未找到匹配的 Codex / AGY JSONL 会话。')}</div>
           : rows.map(s => (
             <div className="tf-import-row" key={s.key}>
               <span className="tf-import-info">
                 <span className="tf-clamp-1" title={s.title}>{s.title}</span>
                 <span className="tf-import-meta">{getHarnessShortName(s.harness)} · {formatRelativeTime(s.updatedAt)} · {formatBytes(s.sizeBytes)}
-                  {!s.importable && ' · 仅预览'}
+                  {!s.importable && tr('· 仅预览')}
                 </span>
               </span>
-              <button className="tf-btn tf-btn-sm" onClick={() => read(s)}>预览</button>
+              <button className="tf-btn tf-btn-sm" onClick={() => read(s)}>{tr('预览')}</button>
             </div>
           ))}
       </fieldset>
@@ -470,11 +471,11 @@ function RemoteSessions({ goalId, source, sessions, error, filter, search, busy,
         {detail && onImport && <button className="tf-btn tf-btn-primary" disabled={!!busy || !detail.session.importable}
           onClick={() => onImport(detail.session)}>
           {busy?.startsWith('import:') ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-          导入快照 · {formatBytes(detail.session.sizeBytes)}
+          {tr('导入快照 ·')} {formatBytes(detail.session.sizeBytes)}
         </button>}
         <span className="tf-import-hint">{onImport
-          ? `只读预览 · 导入会在本地保存会话，可能包含敏感信息。超过 ${REMOTE_SESSION_MAX_BYTES / 1024 ** 2} MiB 仅可预览，不支持远端续跑。`
-          : '目标已归档，仅可预览。'}</span>
+          ? tr('只读预览 · 导入会在本地保存会话，可能包含敏感信息。超过 {0} MiB 仅可预览，不支持远端续跑。', REMOTE_SESSION_MAX_BYTES / 1024 ** 2)
+          : tr('目标已归档，仅可预览。')}</span>
       </footer>
     </>
   );
@@ -551,9 +552,9 @@ function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
     <>
       <div className="tf-import-back">
         <button className="tf-btn tf-btn-ghost tf-btn-sm" disabled={saving} onClick={onBack}>
-          <ArrowLeft size={14} />返回重选
+          <ArrowLeft size={14} />{tr('返回重选')}
         </button>
-        <span className="tf-import-meta">{plan.mode === 'ai' ? 'AI 智能整理' : '按目录组织'} · {digests.length} 条会话</span>
+        <span className="tf-import-meta">{plan.mode === 'ai' ? tr('AI 智能整理') : tr('按目录组织')} · {tr('{0} 条会话', digests.length)}</span>
       </div>
       <fieldset className="tf-import-scroll tf-import-preview" disabled={saving}>
         {plan.warnings.length > 0 && (
@@ -562,7 +563,7 @@ function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
           </div>
         )}
         {cards.some((card, i) => card.moved || card.output.tasks.length !== draft[i].tasks.length) && (
-          <div className="tf-import-notice">空任务和空目标不会创建，跨目标的依赖会自动移除。</div>
+          <div className="tf-import-notice">{tr('空任务和空目标不会创建，跨目标的依赖会自动移除。')}</div>
         )}
         {draft.map((goal, i) => {
           const { count, edgeCount, validCwd, directories } = cards[i];
@@ -570,13 +571,13 @@ function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
             <section className="tf-import-card" key={i}>
               <div className="tf-import-fields">
                 <div className="tf-import-line">
-                  <input className="tf-input" aria-label="目标标题" placeholder="目标标题" value={goal.title}
+                  <input className="tf-input" aria-label={tr('目标标题')} placeholder={tr('目标标题')} value={goal.title}
                     onChange={e => edit(goals => { goals[i].title = e.target.value; })} />
-                  <span className="tf-badge">{count} 条会话 · 依赖边 {edgeCount} 条</span>
+                  <span className="tf-badge">{tr('{0} 条会话 · 依赖边 {1} 条', count, edgeCount)}</span>
                 </div>
                 <label className="tf-import-line tf-import-meta">
-                  工作目录
-                  <input className="tf-input tf-mono" aria-label="工作目录" list={`import-dirs-${i}`} value={goal.cwd}
+                  {tr('工作目录')}
+                  <input className="tf-input tf-mono" aria-label={tr('工作目录')} list={`import-dirs-${i}`} value={goal.cwd}
                     aria-invalid={!!count && !validCwd} onChange={e => edit(goals => { goals[i].cwd = e.target.value; })} />
                 </label>
                 <datalist id={`import-dirs-${i}`}>
@@ -584,18 +585,18 @@ function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
                 </datalist>
                 {!!count && !validCwd && (
                   <div className="tf-import-line tf-import-meta" role="alert">
-                    请选择本组会话的工作目录
+                    {tr('请选择本组会话的工作目录')}
                     <button className="tf-btn tf-btn-sm" onClick={() => edit(goals => {
                       goals[i].cwd = directories[0];
-                    })}>恢复目录</button>
+                    })}>{tr('恢复目录')}</button>
                   </div>
                 )}
               </div>
               {goal.tasks.map((task, j) => (
                 <div className="tf-import-task" key={j}>
                   <label className="tf-import-line tf-import-meta">
-                    任务
-                    <input className="tf-input" aria-label="任务标题" placeholder="任务标题" value={task.title}
+                    {tr('任务')}
+                    <input className="tf-input" aria-label={tr('任务标题')} placeholder={tr('任务标题')} value={task.title}
                       onChange={e => edit(goals => { goals[i].tasks[j].title = e.target.value; })} />
                   </label>
                   {task.sessionIds.map(id => {
@@ -605,7 +606,7 @@ function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
                         <span className="tf-badge tf-mono">{getHarnessShortName(session.harness)}</span>
                         <span className="tf-clamp-1" title={session.title}>{session.title}</span>
                         {destinations.length > 1 && (
-                          <select className="tf-select" aria-label={`调整会话归属：${session.title}`}
+                          <select className="tf-select" aria-label={tr('调整会话归属：{0}', session.title)}
                             value={`${i}:${j}`} onChange={e => move(id, i, j, e.target.value)}>
                             {destinations.map(d => <option key={d.value} value={d.value}>{d.label}</option>)}
                           </select>
@@ -623,7 +624,7 @@ function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
                           else next.add(key);
                           setUnchecked(next);
                         }} />
-                        <span>待办 · {step.title}<span className="tf-import-meta">{step.prompt}</span></span>
+                        <span>{tr('待办 ·')} {step.title}<span className="tf-import-meta">{step.prompt}</span></span>
                       </label>
                     );
                   })}
@@ -634,11 +635,11 @@ function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
         })}
       </fieldset>
       <footer className="tf-import-footer">
-        <button className="tf-btn" disabled={saving} onClick={onClose}>取消</button>
+        <button className="tf-btn" disabled={saving} onClick={onClose}>{tr('取消')}</button>
         <button className="tf-btn tf-btn-primary" disabled={invalid || saving || !goals.length}
           onClick={() => onCommit({ goals, sessions: digests.map(sessionItem) })}>
           {saving && <Loader2 size={14} className="animate-spin" />}
-          确认创建 {goals.length} 个 Goal（共 {pointCount} 个点）
+          {tr('确认创建 {0} 个 Goal（共 {1} 个点）', goals.length, pointCount)}
         </button>
       </footer>
     </>

@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { HARNESSES } from '../shared/types.ts';
+
+const root = join(import.meta.dirname, '..');
+const cli = join(root, 'bin/trifold.mjs');
+
+function fixture(t: TestContext) {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'trifold package #')));
+  t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 3 }));
+  const env: NodeJS.ProcessEnv = {
+    HOME: cwd, PATH: [cwd, dirname(process.execPath), process.env.PATH].join(delimiter),
+    TRIFOLD_DATA_DIR: join(cwd, 'data'), TRIFOLD_PORT: '0', TRIFOLD_HOST: '127.0.0.1',
+  };
+  const stub = join(cwd, 'probe');
+  writeFileSync(stub, '#!/bin/sh\necho 1.0.0\n', { mode: 0o755 });
+  for (const kind of HARNESSES) env['TRIFOLD_' + kind.toUpperCase() + '_BIN'] = stub;
+  const opened = join(cwd, 'opened');
+  for (const name of ['open', 'xdg-open']) {
+    writeFileSync(join(cwd, name), '#!/bin/sh\necho "$1" > opened\n', { mode: 0o755 });
+  }
+  return { cwd, env, opened };
+}
+
+async function launch(options: ReturnType<typeof fixture>, bin: string, args: string[], opens: boolean,
+  check?: (url: string) => Promise<void>) {
+  const { cwd, env, opened } = options;
+  const child = spawn(bin, args, { cwd, env, timeout: 15000 });
+  const exited = once(child, 'exit');
+  let output = '';
+  child.stderr.on('data', data => { output += data; });
+  try {
+    const listening = new Promise<string>(resolve => {
+      child.stdout.on('data', data => {
+        output += data;
+        const url = output.match(/listening on (http:\/\/[^\s]+)\n/)?.[1];
+        if (url) resolve(url);
+      });
+    });
+    const url = await Promise.race([listening, exited.then(() => assert.fail(output))]);
+    assert.match(url, /^http:\/\/127\.0\.0\.1:[1-9]\d*$/);
+    const response = await fetch(url + '/api/health', { signal: AbortSignal.timeout(5000) });
+    assert.equal(response.status, 200);
+    const health = await response.json();
+    assert.equal(health.ok, true);
+    if (opens) {
+      for (let i = 0; i < 100 && !existsSync(opened); i++) await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(readFileSync(opened, 'utf8').trim(), url);
+    }
+    await check?.(url);
+    return health;
+  } finally {
+    child.kill();
+    await exited;
+    if (!opens) assert.ok(!existsSync(opened));
+  }
+}
+
+test('bare CLI opens the assigned URL; serve remains headless', async t => {
+  await launch(fixture(t), process.execPath, [cli], true);
+  await launch(fixture(t), process.execPath, [cli, 'serve'], false);
+});
+
+test('bad launch options fail before creating the database', t => {
+  const { cwd, env } = fixture(t);
+  for (const args of [['--port', '65536'], ['--host', 'http://localhost'], ['--data-dir', ''], ['serve', '--typo']]) {
+    const result = spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8', timeout: 3000 });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /trifold:/);
+    assert.ok(!existsSync(env.TRIFOLD_DATA_DIR!));
+  }
+});
+
+test('npm tarball installs offline and serves the UI, CLI, MCP and Skill without dependencies', async t => {
+  const options = fixture(t);
+  const { cwd, env } = options;
+  const npm = (dir: string, args: string[]) => execFileSync('npm', [...args, '--offline', '--silent'], {
+    cwd: dir, env, encoding: 'utf8', timeout: 60000,
+  });
+  const [pack] = JSON.parse(npm(root, ['pack', '--json', '--pack-destination', cwd]));
+  const required = new Set([
+    'package.json', 'README.md', 'LICENSE', 'bin/trifold.mjs', 'skills/trifold/SKILL.md',
+    'shared/types.js', 'dist/web/index.html',
+  ]);
+  for (const { path } of pack.files) {
+    if (required.delete(path)) continue;
+    if (/^server\/src\/(?:\w+\/)?[\w-]+\.js$/.test(path)) continue;
+    assert.match(path, /^dist\/web\/assets\/[\w.-]+\.(?:js|css|woff2?|ttf)$/);
+  }
+  assert.deepEqual([...required], []);
+  assert.equal(pack.version, JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version);
+  npm(cwd, ['install', '--ignore-scripts', '--no-audit', '--no-fund', join(cwd, pack.filename)]);
+  const bin = join(cwd, 'node_modules/.bin/trifold');
+  const run = (args: string[], input?: string) => execFileSync(bin, args, { cwd, env, input, encoding: 'utf8', timeout: 10000 });
+  const pkg = JSON.parse(readFileSync(join(cwd, 'node_modules/trifold/package.json'), 'utf8'));
+  assert.deepEqual(pkg.dependencies ?? {}, {});
+  assert.equal(run(['--version']).trim(), pack.version);
+  const init = JSON.parse(run(['mcp'], '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'));
+  assert.equal(init.result.serverInfo.version, pack.version);
+  assert.ok(JSON.parse(run(['doctor', '--json'])).mcp.ok);
+  run(['install-skill']);
+  assert.equal(readFileSync(join(cwd, '.agents/skills/trifold/SKILL.md'), 'utf8'),
+    readFileSync(join(root, 'skills/trifold/SKILL.md'), 'utf8'));
+  env.TRIFOLD_HOST = 'invalid host';
+  env.TRIFOLD_PORT = 'invalid';
+  const health = await launch(options, bin, ['--no-open', '--data-dir', 'local data', '--host', '127.0.0.1', '--port', '0'], false, async url => {
+    const html = await (await fetch(url)).text();
+    const assets = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+\.(?:js|css))"/g)].map(m => m[1]);
+    assert.ok(assets.some(path => path.endsWith('.js')) && assets.some(path => path.endsWith('.css')));
+    for (const path of assets) {
+      const asset = await fetch(url + path);
+      assert.match(asset.headers.get('content-type') ?? '', path.endsWith('.js') ? /javascript/ : /css/);
+      await asset.body?.cancel();
+    }
+    env.TRIFOLD_API_URL = url;
+    const graph = JSON.parse(run(['graph']));
+    assert.ok(graph.points.length);
+    assert.equal(graph.goal.cwd, join(cwd, 'local data', 'starter'));
+    assert.ok(existsSync(graph.goal.cwd));
+  });
+  assert.equal(health.dataDir, join(cwd, 'local data'));
+  assert.ok(!existsSync(env.TRIFOLD_DATA_DIR!));
+});

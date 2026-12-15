@@ -58,8 +58,22 @@ export function resolveClaudeBin(): string | null {
   return executable([process.env.TRIFOLD_CLAUDE_BIN, ...binCandidates('claude')]);
 }
 
+export function resolveDshBin(): string | null {
+  return executable([process.env.TRIFOLD_DSH_BIN, ...binCandidates('dsh')]);
+}
+
+// Earlier headless builds lack explicit sandbox and approval switches.
+export function dshVersionError(version: string): string | undefined {
+  const minimumRelease = '0.2.2', minimumRc = 1;
+  const [, release, rc] = /^(?:dsh )?(\d+\.\d+\.\d+)(?:-rc\.(\d+))?$/.exec(version) ?? [];
+  const order = release?.localeCompare(minimumRelease, 'en', { numeric: true });
+  if (order === undefined || order < 0 || (order === 0 && rc !== undefined && Number(rc) < minimumRc)) {
+    return `DeepSeek Harness requires @deepseek-ai/dsh version ${minimumRelease}-rc.${minimumRc} or later.`;
+  }
+}
+
 const resolvers: Record<HarnessKind, () => string | null> = {
-  codex: resolveCodexBin, agy: resolveAgyBin, claude: resolveClaudeBin,
+  codex: resolveCodexBin, agy: resolveAgyBin, claude: resolveClaudeBin, dsh: resolveDshBin,
 };
 
 export function resolveHarnessBin(kind: HarnessKind): string | null {
@@ -139,6 +153,7 @@ export function agyModelEffort(model: string): ReasoningEffort | 'none' | null {
 }
 
 export function supportedEfforts(harness: HarnessKind, model: string, known?: KnownModels): ReasoningEffort[] {
+  if (harness === 'dsh') return []; // Model and reasoning are selected by the headless profile.
   if (harness === 'agy') {
     const fixed = agyModelEffort(model);
     // AGY does not list efforts for other models, and it refuses a run with an unsupported one.
@@ -279,7 +294,10 @@ async function probeHarness(kind: HarnessKind, bin: string | null): Promise<RawH
     const versionOut = await runCli(bin, ['--version'], 3000);
     raw.version = versionOut.split('\n')[0] || null;
     raw.available = Boolean(raw.version);
-    if (raw.available) {
+    if (kind === 'dsh') {
+      raw.detail = dshVersionError(versionOut);
+      raw.available = !raw.detail;
+    } else if (raw.available) {
       if (kind === 'claude') raw.known = await discoverClaudeModels(bin);
       ({ models: raw.models, labels: raw.labels } = raw.known ?? await discoverAgyModels(bin));
     } else {

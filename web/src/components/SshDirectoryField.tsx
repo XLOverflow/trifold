@@ -1,3 +1,4 @@
+import { tr } from '../lib/i18n.ts';
 import { useId, useState } from 'react';
 import { FolderOpen, X } from 'lucide-react';
 import type { Goal, GoalRemoteConfig, SshDirectoryListing } from '../../../shared/types.ts';
@@ -12,7 +13,7 @@ export function SshDirectoryField({ goals, sshTarget, remoteCwd, onChange }: Dir
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: 4, fontSize: 'var(--text-caption)' }}>
       <input className="tf-input tf-mono" style={{ fontSize: 'inherit' }} required
-        aria-label="远端目录" placeholder="远端目录 (~/repo)" title={remoteCwd}
+        aria-label={tr('远端目录')} placeholder={tr('远端目录 (~/repo)')} title={remoteCwd}
         list={paths.size ? listId : undefined} autoComplete="off"
         value={remoteCwd} onChange={event => onChange(event.target.value)} />
       <datalist id={listId}>
@@ -38,29 +39,29 @@ function DirectoryBrowser({ sshTarget, remoteCwd, onChange }: DirectoryProps) {
 
   return (
     <>
-      <button type="button" className="tf-icon-btn" aria-label="浏览远端目录" aria-expanded={!!view}
-        title={view ? '关闭目录浏览' : '浏览远端目录（留空从主目录开始）'}
+      <button type="button" className="tf-icon-btn" aria-label={tr('浏览远端目录')} aria-expanded={!!view}
+        title={view ? tr('关闭目录浏览') : tr('浏览远端目录（留空从主目录开始）')}
         disabled={!sshTarget || view === 'loading'}
         onClick={() => view ? setView(null) : void browse(remoteCwd || '~')}>
         {view ? <X size={14} /> : <FolderOpen size={14} />}
       </button>
       {view && (
         <div style={{ gridColumn: '1 / -1', overflowWrap: 'anywhere' }}>
-          {view === 'loading' ? <span role="status">读取目录中…</span> : 'error' in view ? (
+          {view === 'loading' ? <span role="status">{tr('读取目录中…')}</span> : 'error' in view ? (
             <>
               <div role="alert" style={{ color: 'var(--color-danger)' }}>{view.error}</div>
-              <button type="button" className="tf-btn tf-btn-sm" onClick={() => void browse('~')}>从主目录开始</button>
+              <button type="button" className="tf-btn tf-btn-sm" onClick={() => void browse('~')}>{tr('从主目录开始')}</button>
             </>
           ) : (
             <>
               <div className="tf-mono">{view.path}</div>
               <div style={{ display: 'flex', gap: 4, marginBlock: 4 }}>
                 <button type="button" className="tf-btn tf-btn-sm" disabled={view.path === '/'}
-                  onClick={() => void browse(view.path.slice(0, view.path.lastIndexOf('/')) || '/')}>上一级</button>
+                  onClick={() => void browse(view.path.slice(0, view.path.lastIndexOf('/')) || '/')}>{tr('上一级')}</button>
                 <button type="button" className="tf-btn tf-btn-sm" onClick={() => {
                   onChange(view.path);
                   setView(null);
-                }}>选择此目录</button>
+                }}>{tr('选择此目录')}</button>
               </div>
               <div style={{ maxHeight: 144, overflowY: 'auto' }}>
                 {view.directories.map(name => (
@@ -70,8 +71,8 @@ function DirectoryBrowser({ sshTarget, remoteCwd, onChange }: DirectoryProps) {
                     <span className="tf-mono tf-clamp-1">{name}/</span>
                   </button>
                 ))}
-                {!view.directories.length && '没有可显示的子目录'}
-                {view.truncated && '仅显示部分子目录，其他路径请手动输入。'}
+                {!view.directories.length && tr('没有可显示的子目录')}
+                {view.truncated && tr('仅显示部分子目录，其他路径请手动输入。')}
               </div>
             </>
           )}

@@ -1,12 +1,14 @@
 import {
-  appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readSync,
+  appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readSync,
 } from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { EventBusLike } from '../../../shared/interfaces.ts';
 import { SESSION_EVENT_KINDS } from '../../../shared/types.ts';
-import type { SessionEvent, SessionEventKind, SessionView, TrifoldSseEvent } from '../../../shared/types.ts';
+import type { Point, Run, SessionEvent, SessionEventKind, SessionView, TrifoldSseEvent } from '../../../shared/types.ts';
+import { compressedRolloutLines } from '../harnesses/native-sessions.ts';
+import { compactionEvent, hasNativeCompaction } from '../harnesses/parsers.ts';
 
 const signals = new Set<SessionEventKind>(['tool_call', 'cross_read', 'graph_op', 'message', 'error', 'usage']);
 const validKinds = new Set<string>(SESSION_EVENT_KINDS);
@@ -40,14 +42,14 @@ function parseEvent(line: string): SessionEvent | null {
 
 function openSession(path: string): number | null {
   try {
-    return openSync(path, 'r');
+    return openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
 }
 
-function* sessionEvents(path: string): Generator<SessionEvent> {
+function* jsonlLines(path: string): Generator<string> {
   const fd = openSession(path);
   if (fd === null) return;
   try {
@@ -60,16 +62,35 @@ function* sessionEvents(path: string): Generator<SessionEvent> {
       const lines = decoder.decode(buffer.subarray(0, bytes), { stream: true }).split('\n');
       lines[0] = pending + lines[0];
       pending = lines.pop()!;
-      for (const line of lines) {
-        const event = parseEvent(line);
-        if (event) yield event;
-      }
+      yield* lines;
     }
-    const last = parseEvent(pending + decoder.decode());
-    if (last) yield last;
+    yield pending + decoder.decode();
   } finally {
     closeSync(fd);
   }
+}
+
+function* sessionEvents(path: string): Generator<SessionEvent> {
+  for (const line of jsonlLines(path)) {
+    const event = parseEvent(line);
+    if (event) yield event;
+  }
+}
+
+export function hasCompactionEvent(path: string): boolean {
+  for (const line of jsonlLines(path)) {
+    if (!line.includes('"contextCompacted"')) continue;
+    const event = parseEvent(line);
+    if (event?.kind === 'system' && event.contextCompacted === true) return true;
+  }
+  return false;
+}
+
+export function nativeSessionCompacted({ harness, nativeSessionPath }: Pick<Point, 'harness' | 'nativeSessionPath'>): boolean {
+  if (harness === 'codex' && nativeSessionPath?.endsWith('.jsonl.zst')) {
+    return hasNativeCompaction(harness, compressedRolloutLines(nativeSessionPath));
+  }
+  return !!nativeSessionPath?.endsWith('.jsonl') && hasNativeCompaction(harness, jsonlLines(nativeSessionPath));
 }
 
 // Scan only the tail in the normal case. A torn record must not consume an index
@@ -124,6 +145,9 @@ export class TrifoldEventBus implements EventBusLike {
   }
 
   publish(event: Omit<TrifoldSseEvent, 'timestamp'> & { timestamp?: string }): void {
+    if (event.type === 'run.completed' && event.payload) {
+      this.checkCodexRollout(event.payload as Run);
+    }
     const frame = 'data: ' + JSON.stringify({ ...event, timestamp: event.timestamp ?? new Date().toISOString() }) + '\n\n';
     for (const { goalId, res, unsubscribe } of this.subscribers) {
       if (goalId && event.goalId && event.goalId !== goalId) continue;
@@ -136,6 +160,19 @@ export class TrifoldEventBus implements EventBusLike {
       } catch {
         unsubscribe();
       }
+    }
+  }
+
+  // Some versions of codex exec --json omit compaction items. Check the finalized
+  // rollout before notifying clients, without materializing the conversation.
+  private checkCodexRollout(run: Run) {
+    if (run.harness !== 'codex' || !run.endedAt) return;
+    try {
+      if (!nativeSessionCompacted(run) || hasCompactionEvent(run.eventsPath)) return;
+      const payload = this.appendSessionEvent(run.eventsPath, compactionEvent(run.endedAt, run.harness));
+      this.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
+    } catch (error) {
+      console.warn('Failed to check Codex compaction for run', run.id, error);
     }
   }
 
@@ -201,7 +238,7 @@ export class TrifoldEventBus implements EventBusLike {
     const kinds = exact || !args.kinds?.length ? undefined : new Set<SessionEventKind>(args.kinds);
     for (const event of sessionEvents(run.eventsPath)) {
       if (exact && event.index !== eventIndex) continue;
-      if (level === 'index' && !signals.has(event.kind)) continue;
+      if (level === 'index' && !signals.has(event.kind) && !event.contextCompacted) continue;
       if (kinds && !kinds.has(event.kind)) continue;
       if (query && ![event.title, event.text, event.toolName].some(field => field?.toLowerCase().includes(query))) continue;
       const position = view.totalEvents++;

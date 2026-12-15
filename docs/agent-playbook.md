@@ -3,6 +3,37 @@
 Operational specification for AI agents controlling Trifold as a Steward/Operator, executing inside a Point as a Worker, and performing Recursive Self-Improvement (RSI) on the Trifold repository itself.
 Root architecture & invariants: `AGENTS.md`.
 
+## Cold start and handoff
+
+**Already running a Point?** Use the [injected worker environment](#21-worker-skill-and-injected-environment-variables). Do not start another server, install files or replace the caller IDs.
+
+**Setting up as an operator?** Run from the intended local workspace with the server's environment. Use Node 24+. For the npm release, prefix commands with `npx` (for example, `npx trifold doctor --json`) or install once with `npm install -g trifold`. For an unreleased checkout, use `node bin/trifold.mjs` instead of `trifold`; build the UI with `npm ci` and `npm run build:web` before serving.
+
+```bash
+trifold doctor                         # human-readable
+trifold doctor --json                  # one report on stdout, even if prerequisites fail
+trifold doctor --json --ssh "$target" --remote-cwd "$directory"  # authorized SSH only
+```
+
+The default check needs no running server. It does not open the Trifold store, install anything, list models or start a worker. It executes local binaries, so use trusted PATH entries and overrides.
+
+- **Exit status:** `0` / `ok: true` requires Node 24+, at least one `eligible` harness for the default `workspace-write` mode, and a successful SSH directory check if requested. Otherwise expect `1`. On an unsupported Node version only `ok`, `node` and `detail` are returned. Invalid arguments produce a CLI error on stderr, not a report.
+- **Choose a harness:** inspect `harnesses[]` by `kind`. Check `version` and `sandbox`: `eligible` means the local prerequisites passed, `blocked` means a prerequisite failed, and `unknown` means CLI help did not confirm sandbox support. Follow `detail` rather than automatically relaxing permissions. Probes use `--version`, Codex and AGY sandbox flags in help, Claude Code platform and version, and the DSH version gate. They do **not** verify login, credits, profiles, Claude Code's merged write grants or actual sandbox execution. The [runner](#12-context-compilation--kv-cache-reuse-get-apipointsidcontext) makes the final launch checks.
+- **Optional integrations:** `skillInstalled` uses the [compiler's lookup](#21-worker-skill-and-injected-environment-variables) for each harness, not proof of loading. `mcp.ok` verifies local stdio initialization and tool discovery, not client registration or API access. To use MCP, configure the client to launch `trifold mcp` with the right environment (see [MCP contract](#24-mcp-stdio-server-contract)). Doctor is CLI-only.
+- **SSH:** `ssh` is `null` unless `--ssh` names a trusted host. This makes a real BatchMode connection, checks the directory (default `~`) and reports `ok`, `latencyMs` and, on success, [reuse](#ssh-connection-reuse). The check can create a master. Disabled or unknown reuse does not fail connectivity. AGY and Claude Code are blocked for SSH under `workspace-write`.
+
+**Take over read-only first.** Check `GET /api/health` on the intended server and compare its harnesses and permission mode with the local report. If no server is running, start `trifold serve` only when authorized. Select the Goal by ID from `GET /api/goals`, then run `trifold graph --goal <goalId>` against the same `TRIFOLD_API_URL`. Verify the workspace, human gates, `autoAdvance` and `liveRunIds` before changing anything. [Preview context](#12-context-compilation--kv-cache-reuse-get-apipointsidcontext) and obtain authorization before launching billable work.
+
+### Starting the app
+
+`npx trifold` (or the installed `trifold` with no arguments) starts the server, prints the URL and requests a browser window after binding. If the opener fails, open the printed URL manually. Use `trifold serve` or `trifold --no-open` for automation. Both accept the same options:
+
+```bash
+trifold serve --host 127.0.0.1 --port 0 --data-dir ./demo-data
+```
+
+Flags override `TRIFOLD_HOST`, `TRIFOLD_PORT` (then `PORT`) and `TRIFOLD_DATA_DIR`. Defaults are `127.0.0.1`, `4319` and `~/.trifold`. Port 0 requests an OS-assigned port; set `TRIFOLD_API_URL` to the printed URL for external CLI/MCP clients. Workers receive it automatically. Keep this unauthenticated control plane on loopback. Use a distinct store per server. On first launch the example uses the `starter` directory inside the store, not the npm cache. Stop with Ctrl+C.
+
 ---
 
 ## 1. Steward / Operator Protocol (HTTP API)
@@ -17,11 +48,11 @@ All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), 
 #### Health, Events & Native Sessions
 | Method & Path | Query / Body | Response & Semantics |
 | --- | --- | --- |
-| `GET /api/health` | — | `200 { ok: true, harnesses: HarnessStatus[], settings: TrifoldSettings, dataDir, activeRunCount: number, activeRunGoalIds: string[] }` — live binary detection (`codex`, `agy`, `claude`), discovered local models, and persisted settings (`defaultEffort` defaults to `'high'`, `permissionMode` defaults to `'workspace-write'`). The count includes all live runs across Goals, even if a Run record is missing. The list contains sorted, distinct Goal IDs from available records. |
-| `GET /api/settings` | — | `200 { settings: TrifoldSettings }` (`defaultEffort: "low"\|"medium"\|"high"\|"xhigh"\|"max"`, `permissionMode: "workspace-write"\|"full-access"`, `defaultModels: { codex?, agy?, claude? }`). |
-| `PATCH /api/settings` | `{ defaultEffort?, permissionMode?, defaultModels?: { codex?: string\|null, agy?: string\|null, claude?: string\|null } }` | `200 { settings, harnesses }`. Persists runtime defaults in SQLite (`null` clears a harness default model back to CLI auto-default). |
+| `GET /api/health` | — | `200 { ok: true, harnesses: HarnessStatus[], settings: TrifoldSettings, dataDir, activeRunCount: number, activeRunGoalIds: string[] }` — live binary detection (`codex`, `agy`, `claude`, `dsh`), discovered local models, and persisted settings (`defaultEffort` defaults to `'high'`, `permissionMode` defaults to `'workspace-write'`). The count includes all live runs across Goals, even if a Run record is missing. The list contains sorted, distinct Goal IDs from available records. |
+| `GET /api/settings` | — | `200 { settings: TrifoldSettings }` (`defaultEffort: "low"\|"medium"\|"high"\|"xhigh"\|"max"`, `permissionMode: "workspace-write"\|"full-access"`, `defaultModels: { codex?, agy?, claude?, dsh? }`). |
+| `PATCH /api/settings` | `{ defaultEffort?, permissionMode?, defaultModels?: { codex?: string\|null, agy?: string\|null, claude?: string\|null, dsh?: string\|null } }` | `200 { settings, harnesses }`. Persists runtime defaults in SQLite (`null` clears a harness default model back to CLI auto-default). Leave `dsh` unset: the headless profile selects the model. |
 | `GET /api/events` | `?goalId=<id>` (optional) | `text/event-stream` SSE. Immediate `heartbeat` frame, then 15s keepalive. Event `type`: `graph.changed`, `run.started`, `run.event`, `run.delta`, `run.completed`, `session.cross_read`, `heartbeat`. `run.delta` carries a chunk of live answer text (AGY and Claude Code) and is not stored; the next `run.event` replaces it. |
-| `GET /api/native-sessions` | `?harness=all\|codex\|agy\|claude&limit=50` (defaults: `all`, `50`; limit clamped to `1..1000`) | `200 { sessions: NativeSessionSummary[] }` with import eligibility, Codex `.jsonl`/`.jsonl.zst` and `state_*.sqlite` metadata, Antigravity `conversation_summaries.db` workspace metadata, top-level Claude Code transcripts, and existing Goal bindings (skips internal subagents and Trifold internal planner runs). |
+| `GET /api/native-sessions` | `?harness=all\|codex\|agy\|claude\|dsh&limit=50` (defaults: `all`, `50`; limit clamped to `1..1000`) | `200 { sessions: NativeSessionSummary[] }` with import eligibility, Codex `.jsonl`/`.jsonl.zst` and `state_*.sqlite` metadata, Antigravity `conversation_summaries.db` workspace metadata, top-level Claude Code and [DSH V4](#deepseek-harness-dsh) transcripts, and existing Goal bindings (skips internal subagents and Trifold internal planner runs). |
 | `POST /api/native-sessions/organize` | `{ sessions: OrganizeSessionItem[], mode?, harness?, model? }` | `200 { plan: OrganizeSessionsPlan, digests: NativeSessionSummary[] }` — preview only. |
 | `POST /api/native-sessions/commit-goals` | `{ goals: OrganizedGoalDraft[], sessions: OrganizeSessionItem[] }` | `201 CommitOrganizedGoalsResult` — one transaction for the entire batch. |
 | `POST /api/system/pick-directory` | `{ initialPath? }` | `200 { path, cancelled }` via native OS folder picker (`501` if unavailable in headless/unsupported environment). |
@@ -75,7 +106,7 @@ For both POST requests, send **1–50** items as `{ harness, sessionId, path, ti
 **Preview.** Each digest reads at most the first 32 KiB and last 64 KiB of a transcript. Inspect `plan.goals` and `plan.warnings` before writing anything.
 
 - `mode: "deterministic"` (default) uses no model. Each normalized directory becomes a Goal with one Task ordered by `startedAt` or, if unavailable, `updatedAt`. Unknown directories form a separate group using the server working directory. Chronology alone creates no edges.
-- `mode: "ai"` invokes a read-only planner (potentially billable; `harness` defaults to `codex`, or choose `agy` or `claude`; optional `model`). Only L0 fields enter the prompt: `sessionId`, `harness`, `cwd`, `startedAt`, `updatedAt`, `title` (120 characters), `firstPrompt` (300) and `lastSummary` (400). These excerpts can contain sensitive text. The planner receives neither the transcript file path nor the full event log. It can suggest up to two follow-ups per Task but cannot select an existing target Goal. On planner failure, timeout (90 seconds) or invalid JSON, expect `502` and retry the preview in deterministic mode.
+- `mode: "ai"` invokes a read-only planner (potentially billable; `harness` defaults to `codex`, or choose `agy`, `claude` or `dsh`; optional `model` except for DSH). Only L0 fields enter the prompt: `sessionId`, `harness`, `cwd`, `startedAt`, `updatedAt`, `title` (120 characters), `firstPrompt` (300) and `lastSummary` (400). These excerpts can contain sensitive text. The planner receives neither the transcript file path nor the full event log. It can suggest up to two follow-ups per Task but cannot select an existing target Goal. On planner failure, timeout (90 seconds) or invalid JSON, expect `502` and retry the preview in deterministic mode.
 
 **Review.** A Goal draft contains `title`, `cwd`, optional `description` and `tasks`. Each Task has a `title`, optional `description`, and `sessionIds`. Optional `edges: [{ from, to }]` use session IDs: the destination builds on the source. Optional `followUps: [{ title, prompt, dependsOn? }]` require nonblank text; `dependsOn` lists session IDs in the same Goal. References may cross Tasks, never Goals.
 
@@ -130,7 +161,7 @@ Each affected Goal receives a `graph.changed` event after commit. Moving a Point
 
 Allowed `GraphPatchOp` union (`server/src/core/graph.ts`):
 - `{ op: "create_task", title, tempId?, description? }`
-- `{ op: "create_point", taskId, title, prompt, tempId?, harness?: "codex"|"agy"|"claude", model?, dependsOn?: string[] }`
+- `{ op: "create_point", taskId, title, prompt, tempId?, harness?: "codex"|"agy"|"claude"|"dsh", model?, dependsOn?: string[] }`
 - `{ op: "update_point", pointId, title?, prompt?, harness?, model? }` — **human lock rule**: if `point.lockedByHuman === true`, `title` and `prompt` are silently ignored; `harness`/`model` updates still apply and trigger version bump + stale propagation.
 - `{ op: "add_edge", fromPointId, toPointId }`
 
@@ -139,8 +170,8 @@ Allowed `GraphPatchOp` union (`server/src/core/graph.ts`):
 | --- | --- | --- |
 | `POST /api/goals/:goalId/run-ready` | `{ includeStale?: boolean, maxConcurrency?: number }` | `200 { startedRuns: Run[], skippedPointIds: string[] }`. Defaults: `includeStale: false`, `maxConcurrency: 3`. Starts ready points (`pending`, plus `stale` if `includeStale`) whose direct upstreams are ALL `done`, capped by `maxConcurrency - currentActiveInGoal`. |
 | `POST /api/points/:pointId/fork` | `{ title?, prompt?, harness?, model? }` | `201 { point, edges }`. Copies `taskId`, incoming dependency edges, and `lockedByHuman`. Default title: `<title> (alternative)`. |
-| `GET /api/points/:pointId/context` | `?mode=auto\|fresh\|resume&harness=codex\|agy\|claude&inheritFromPointId=<id>&inheritStrategy=auto\|append\|fork` | `200 PointContextPlan`. Dry-run preview of session inheritance strategy, cache attempt, sync deltas, upstream delivery modes, and exact `compiledPrompt`. Invalid `inheritStrategy` returns 400. |
-| `POST /api/points/:pointId/run` | `{ mode?: "auto"\|"fresh"\|"resume", harness?, model?, effort?, inheritFromPointId?, inheritStrategy?: "auto"\|"append"\|"fork", extraInstruction? }` | `200 { run, point }`. Invalid `inheritStrategy` returns 400 before dispatch. Returns 409 if a Run is active or the Point or workspace changed during SSH pre-flight; refresh and retry. Fails if `mode: "resume"` has no matching `nativeSessionId` for the selected harness. `effort` defaults to `settings.defaultEffort` (`'high'`), lowered to the nearest level the model supports. An AGY model whose name ends in an effort keeps that effort. An explicit `effort` is passed unchanged. |
+| `GET /api/points/:pointId/context` | `?mode=auto\|fresh\|resume&harness=codex\|agy\|claude\|dsh&inheritFromPointId=<id>&inheritStrategy=auto\|append\|fork` | `200 PointContextPlan`. Dry-run preview of session inheritance strategy, cache attempt, sync deltas, upstream delivery modes, and exact `compiledPrompt`. Invalid `inheritStrategy` returns 400. |
+| `POST /api/points/:pointId/run` | `{ mode?: "auto"\|"fresh"\|"resume", harness?, model?, effort?, inheritFromPointId?, inheritStrategy?: "auto"\|"append"\|"fork", extraInstruction? }` | `200 { run, point }`. Invalid `inheritStrategy` returns 400 before dispatch. Returns 409 if a Run is active or the Point or workspace changed during SSH pre-flight; refresh and retry. Fails if `mode: "resume"` has no matching `nativeSessionId` for the selected harness. `effort` defaults to `settings.defaultEffort` (`'high'`), lowered to the nearest level the model supports. An AGY model whose name ends in an effort keeps that effort. An explicit `effort` is passed unchanged except for DSH, which rejects overrides. |
 | `POST /api/points/:pointId/stop` | — | `200 { ok: true, point }`. Sends `SIGTERM` to detached process group (`-pid`), escalates to `SIGKILL` after 3s. Marks run `stopped`; reverts `running` point to prior `stale` or `pending`. |
 | `POST /api/points/:pointId/answer` | `{ answer, rerunPoint?: boolean }` | `200 { point, staledPointIds, run? }`. Appends decision to `prompt` and `conclusion` (`source: "human_edit"`), sets `lockedByHuman: true`, clears `pendingQuestion`/`staleReason`, bumps `version`, propagates `stale` downstream. If `rerunPoint: true`, immediately starts run (`resume` if `nativeSessionId` exists else `fresh`, delivered via updated `prompt` or `[SYNC DELTA]`); else sets status `done`. |
 | `GET /api/points/:pointId/session` | `?level=card\|index\|slice&from=0&limit=60&query=...&runId=...&callerPointId=...&maxChars=N&previewChars=N&eventIndex=I&includeRaw=true` | `200 SessionView`. `limit` clamped `1..200`; invalid budgets or indices return 400. See §2.3. When `callerPointId` is provided and differs from `pointId`, persists a `CrossReadRecord`, appends a `cross_read` event to caller's active run, and emits `session.cross_read` SSE. |
@@ -159,17 +190,18 @@ Always inspect `GET /api/points/:id/context` before triggering sensitive or expe
 
 In auto mode, `planPointContext` considers direct upstreams with the selected harness and a native session. It prefers an eligible `inheritFromPointId`, otherwise the same Task first, then most recently updated. Apply the first matching row to this candidate:
 
-| Condition | Codex / Claude Code `sessionStrategy` | AGY `sessionStrategy` |
+| Condition | Codex / Claude Code `sessionStrategy` | AGY / DSH `sessionStrategy` |
 | --- | --- | --- |
 | No candidate or session already claimed | `fresh` | `fresh` |
 | `inheritStrategy=append` | `append_upstream` | `append_upstream` |
 | `inheritStrategy=fork` | `fork_upstream` | `fresh` |
+| `auto`: detected lossy compaction or unreadable bound DSH log | `fresh` | `fresh` |
 | `auto`: same Task and exactly one outgoing edge from the candidate | `append_upstream` | `append_upstream` |
 | `auto`: multiple outgoing edges or different Task | `fork_upstream` | `fresh` |
 
 **Isolation.** A session is claimed if any other Point in the Goal besides the candidate and current Point has the same native session ID. This includes ancestors: if A and B share a thread after A → B, C cannot inherit B's thread while A retains that ID. Even an explicit fork would copy the additional turns. The planner falls back to `fresh` + `card_and_read` rather than choosing another candidate. Count all outgoing edges, not just ready siblings. Forced append bypasses topology, not the claim check; do not schedule concurrent appends to one thread.
 
-**Execution.** Append uses `codex exec resume <upstreamId> -`, `agy --conversation <upstreamId> ...` or `claude -p --resume <upstreamId> ...` and writes to the same thread, allowing immediate prefix reuse. Fork uses `codex exec fork <upstreamId> -` or `claude -p --resume <upstreamId> --fork-session ...` and leaves the original thread unchanged; reuse in the new thread is measured independently. Self-resume targets the Point's own ID. All three set `kvCacheAttempted: true` and use persisted `Run.mode: "resume"` with valid IDs; `fresh` sets it to false and uses `Run.mode: "fresh"`.
+**Execution.** Append uses `codex exec resume <upstreamId> -`, `agy --conversation <upstreamId> ...`, `claude -p --resume <upstreamId> ...` or `dsh --profile headless ... --session-id <upstreamId> -` and writes to the same thread, allowing immediate prefix reuse. Fork uses `codex exec fork <upstreamId> -` or `claude -p --resume <upstreamId> --fork-session ...` and leaves the original thread unchanged; reuse in the new thread is measured independently. Self-resume targets the Point's own ID. All three set `kvCacheAttempted: true` and use persisted `Run.mode: "resume"` with valid IDs; `fresh` sets it to false and uses `Run.mode: "fresh"`.
 
 **History vs preview.** Read `Run.sessionStrategy` for the strategy used at launch. For legacy runs and native imports it is `null`: report only the coarse `Run.mode` (fresh or inheritance/resume). Never infer history from a new context preview. The drawer's mode selector applies to the next manual run only.
 
@@ -196,8 +228,17 @@ Harness invocation flags (`server/src/harnesses/runner.ts`):
 - **Codex worker**: fresh, fork and resume pass `-m <model>` for a non-default model, `--json`, `-c model_reasoning_effort="<effort>"`, and `--skip-git-repo-check` (fresh also passes `-C <cwd>`). Under `permissionMode: "workspace-write"` (default), workers pass `-c approval_policy="never"`, `-c sandbox_mode="workspace-write"`, `-c sandbox_workspace_write.network_access=true`, `-c sandbox_workspace_write.writable_roots=[]` (and `--sandbox workspace-write` on fresh). The empty list drops extra writable folders from the user's `config.toml`. Under `permissionMode: "full-access"`, workers pass `--dangerously-bypass-approvals-and-sandbox` instead. Prompts arrive on stdin. Resume retries without `--json` only when the CLI rejects that flag before producing session output.
 - **AGY worker**: `agy --output-format stream-json [--model <model>] [--effort <effort>] --mode <mode> ... [--conversation <id>] -p=<prompt>`. Under `permissionMode: "workspace-write"` the mode is `accept-edits` with `--sandbox` and session-only `--settings` that allow reads and web reads. AGY's sandbox blocks this machine's ports, so six more rules let only the worker commands of `node "$TRIFOLD_CLI"` run outside it: `graph`, `read-session`, `spawn-point`, `link`, `ask-human` and `commit`. AGY refuses everything else that would need approval, including MCP tools and `install-skill`. Never add `--dangerously-skip-permissions` here: it also approves leaving the sandbox. The sandbox blocks SSH, so AGY needs `"full-access"` for a Goal with `Goal.remote`. Under `"full-access"` the mode is `auto` with `--dangerously-skip-permissions` (`--effort <effort>` is passed by default unless the selected model already encodes a tier suffix and no explicit per-run `effort` override was given).
 - **Claude Code worker**: `claude -p --output-format stream-json --verbose [--model <model>] --effort <effort> --include-partial-messages --permission-mode bypassPermissions [--settings <JSON>] [--resume <id> [--fork-session]]`, with the prompt on stdin. It never asks for permission. Under `permissionMode: "workspace-write"` (default), `--settings` enables the CLI's sandbox, which confines shell commands and the built-in file tools to `goal.cwd`, with network access. Shell commands can also write to the CLI's own temporary folder, and the run fails if the sandbox cannot start. It does not cover hooks or MCP servers. The CLI merges path lists from every settings file, so a user setting could widen the limit. Before each limited run, Trifold verifies the selected binary with `--version` and checks its merged settings without running a model. It requires [Claude Code 2.1.314 or later](https://code.claude.com/docs/en/settings-reference#permissions-blockwritesoutsideworkingdirectories): older versions can echo the file-write restriction without enforcing it. A failed or unrecognized version probe or missing write-limit confirmation blocks launch. It refuses to start, and names the setting, when one of these allows outside writes: `permissions.additionalDirectories`, an `Edit(...)` allow rule with an absolute, home or parent path, `sandbox.filesystem.allowWrite` or `sandbox.excludedCommands`. It also refuses when the CLI does not answer. The sandbox blocks SSH, so Claude Code needs `"full-access"` for a Goal with `Goal.remote`. On Linux the sandbox has its own loopback, so workers could not call the Trifold API from it. Outside macOS the run therefore fails before launch with an explanation, until the user chooses `"full-access"`, which omits the sandbox. The user's own hooks, plugins, MCP servers, instructions and automatic memory load as usual, as they do for Codex and AGY; project settings load if the folder is trusted in Claude Code. Claude Code reports `input_tokens` without cache reads and writes; the parser adds them so `Run.usage.inputTokens` has the same meaning for every harness. Its `total_cost_usd` covers the whole session, so `Run.usage` sums `model_usage_since_last_result`, which includes subagents, over every result row of the run. The cost is omitted if any turn that used tokens did not report one. Without that field, tokens come from `usage` and the cost stays absent. Transcript import keeps only user and assistant messages, tool calls and results; it skips account, hook and subagent records.
-- **Planners**: graph-patch and AI session-organization planners always run read-only and sandboxed (`codex` `read-only` + `--ephemeral`, `agy` `--mode plan --sandbox --disable-slash-commands`, `claude` without tools, hooks or session persistence) regardless of `permissionMode`.
+- **Planners**: graph-patch and AI session-organization planners always run read-only and sandboxed (`codex` `read-only` + `--ephemeral`, `agy` `--mode plan --sandbox --disable-slash-commands`, `claude` without tools, hooks or session persistence, `dsh` with `read-only` and `--approval-policy never`) regardless of `permissionMode`.
 - **Remote SSH Goals (`Goal.remote`)**: when `Goal.remote` (`{ sshTarget, remoteCwd }`) is configured, workers still execute via the local harness CLI in the Goal's local scratch `cwd`, receive a compact remote SSH execution contract in compiled context plus `TRIFOLD_SSH_TARGET` and `TRIFOLD_REMOTE_CWD` env vars, and `startPointRun` verifies non-interactive SSH connectivity and remote directory existence before spawning (returning `502` on pre-flight failure without burning tokens).
+
+#### DeepSeek Harness (dsh)
+
+The minimum is `0.2.2-rc.1`: Trifold needs [explicit permission and approval options](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.1/packages/bundle/headless/README.md) on both new and resumed runs. For new installations we recommend `npm install -g @deepseek-ai/dsh@0.3.0-rc.2`. Configure the [headless profile](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/bundle/headless/README.md) in the server environment, including `DEEPSEEK_API_KEY` for the shipped route. Set `TRIFOLD_DSH_BIN` to an executable or put `dsh` on PATH. Detection checks the CLI version, not credentials. Omit `effort` and use the default model: the profile owns both.
+
+- **Launch:** `dsh --profile headless --patch <policy> --json --permission-mode <mode> --approval-policy never [--session-id <id>] -` reads the prompt from stdin in the Goal workspace. Fresh runs omit the ID. Resume and append require the exact ID. There is no native fork; a fork request starts fresh with cards and on-demand reads.
+- **Permissions:** workers use `workspace-write` or, only for full access, `danger-full-access`. Planners always use `read-only`. Calls requiring approval are denied. A temporary policy sets the workspace root, grants no additional roots and disables the bundled session-log upload; feedback telemetry is disabled separately. DSH may still allow writes to platform temporary directories in `workspace-write` mode. This does not block model requests or isolate arbitrary profile plugins, network services or MCP servers. Use trusted configuration.
+- **Output:** JSON lines report committed text, thinking and tool activity, not token deltas. Only a completed `final` supplies the stream conclusion. Sum per-step usage once, including cache reads and writes in input. Missing counters stay unknown.
+- **Local import:** scan `$DSH_HOME/sessions/<project>/<id>/session.v4.jsonl[.zstd]` (default home: `~/.dsh`). Import only into the original workspace. Skip ambiguous generations, symlink escapes, subagents, preset sessions and internal planner records. Limits: 32 MiB compressed and 64 MiB decoded. A durable `compaction/summary` followed by a successful matching `compaction/end` blocks automatic inheritance, not explicit append or self-resume.
 
 ### 1.3 Operator Execution Pattern (Parallel Waves & Gates)
 
@@ -255,15 +296,16 @@ node scripts/bench-kv-cache.mjs --harness all --trials 1 --effort low --json
 
 ### 2.1 Worker Skill and Injected Environment Variables
 
-[`skills/trifold/SKILL.md`](../skills/trifold/SKILL.md) is the portable worker reference for Codex, Antigravity, Claude Code and Cursor. Install it locally without a running server:
+[`skills/trifold/SKILL.md`](../skills/trifold/SKILL.md) is the portable worker reference for Codex, Antigravity, Claude Code, DSH and Cursor. Install it locally without a running server:
 
 ```bash
-trifold install-skill                           # ~/.agents/skills/trifold/SKILL.md
+npx trifold install-skill                       # one-off npm invocation
+trifold install-skill                           # installed CLI: ~/.agents/skills/trifold/SKILL.md
 node bin/trifold.mjs install-skill --dir .agents/skills/trifold
 node bin/trifold.mjs install-skill --dir .claude/skills/trifold     # Claude Code
 ```
 
-`--dir` names the directory **containing** `SKILL.md`; installation creates the directory and replaces that file. The compiler checks the default home path, `<goal.cwd>/.agents/skills/trifold/SKILL.md` and `<goal.cwd>/skills/trifold/SKILL.md`. For Claude Code Points it checks `~/.claude/skills/trifold/SKILL.md` and `<goal.cwd>/.claude/skills/trifold/SKILL.md` instead. A custom path outside these locations is not detected. File presence does not guarantee that a particular agent loaded the Skill.
+`--dir` names the directory **containing** `SKILL.md`; installation creates the directory and replaces that file. The compiler checks the default home path, `<goal.cwd>/.agents/skills/trifold/SKILL.md` and `<goal.cwd>/skills/trifold/SKILL.md`. For Claude Code Points it checks `~/.claude/skills/trifold/SKILL.md` and `<goal.cwd>/.claude/skills/trifold/SKILL.md` instead. For DSH it checks `skills/trifold/SKILL.md` under `$DSH_HOME` (default `~/.dsh`), `$DSH_AGENTS_HOME` (default `~/.agents`), `<goal.cwd>/.dsh` and `<goal.cwd>/.agents`. A custom path outside these locations is not detected. File presence does not guarantee that a particular agent loaded the Skill.
 
 Only fresh prompts and imported prefixes get tool hints. If the Skill is detected, no CLI syntax is injected; a `card_and_read` input adds just a short Skill reminder. Otherwise a single fallback line explains direct replies, `ask-human` and optional `commit`, adding `read-session` only for `card_and_read`. Tests can set `planPointContext({ ..., skillInstalled: true })` or `false` independently of the host.
 
@@ -276,7 +318,7 @@ Every Point subprocess started by `HarnessRunner` receives:
 
 ### 2.2 `$TRIFOLD_CLI` Command Contract
 
-Invoke every command via `node "$TRIFOLD_CLI" <command> ...`. Output is pretty-printed JSON on stdout; non-zero exit code with `trifold: <error>` on stderr on failure (30s HTTP timeout).
+Invoke worker commands via `node "$TRIFOLD_CLI" <command> ...`. HTTP commands return pretty-printed JSON on stdout; non-zero exit code with `trifold: <error>` on stderr on failure (30s HTTP timeout). For local setup see [doctor](#cold-start-and-handoff).
 
 ```bash
 # 1. Inspect full GoalGraphSnapshot (tasks, points, edges, runsByPoint, crossReads, liveRunIds)
@@ -288,7 +330,7 @@ node "$TRIFOLD_CLI" read-session <pointId> --event-index I [--max-chars N] [--in
 
 # 3. Dynamically spawn a child/follow-up Point in a Task
 #    Add incoming and outgoing edges without removing existing dependencies.
-node "$TRIFOLD_CLI" spawn-point --task <taskId> --title '...' --prompt '...' [--harness codex|agy|claude] [--depends-on id1,id2] [--insert-before id3,id4]
+node "$TRIFOLD_CLI" spawn-point --task <taskId> --title '...' --prompt '...' [--harness codex|agy|claude|dsh] [--depends-on id1,id2] [--insert-before id3,id4]
 
 # 4. Add a directed dependency edge (toPoint builds on fromPoint; fails 409 on cycle/duplicate)
 node "$TRIFOLD_CLI" link <fromPointId> <toPointId>
@@ -338,7 +380,7 @@ MCP shares the exact `tools` registry and `callTool` dispatcher in `bin/trifold.
 | --- | --- | --- | --- |
 | `trifold_graph` | — | `goalId: string` | `TRIFOLD_API_URL` (opt), `TRIFOLD_GOAL_ID` (opt) |
 | `trifold_read_session` | `pointId: string` | `level: "card"\|"index"\|"slice"`, `from: int >= 0`, `limit: int 1..200`, `query: string`, `maxChars: int >= 1`, `eventIndex: int >= 0`, `includeRaw: boolean` | `TRIFOLD_POINT_ID` (opt, records cross-read if set) |
-| `trifold_spawn_point` | `taskId`, `title`, `prompt` | `goalId`, `harness: "codex"\|"agy"\|"claude"`, `dependsOn: string[]`, `insertBefore: string[]` | `TRIFOLD_GOAL_ID` (opt; auto-resolved via `taskId`) |
+| `trifold_spawn_point` | `taskId`, `title`, `prompt` | `goalId`, `harness: "codex"\|"agy"\|"claude"\|"dsh"`, `dependsOn: string[]`, `insertBefore: string[]` | `TRIFOLD_GOAL_ID` (opt; auto-resolved via `taskId`) |
 | `trifold_link_points` | `fromPointId`, `toPointId` | `goalId` | `TRIFOLD_GOAL_ID` (opt; auto-resolved via `fromPointId`) |
 | `trifold_ask_human` | `question: string` | `options: string[]` | `TRIFOLD_POINT_ID`, `TRIFOLD_RUN_ID` (**required**) |
 | `trifold_commit` | `summary: string` | `artifacts: string[]`, `highlights: string[]` | `TRIFOLD_POINT_ID`, `TRIFOLD_RUN_ID` (**required**) |
@@ -359,7 +401,7 @@ When Trifold orchestrates agents that edit Trifold's own repository (`goal.cwd` 
 
 ### 3.1 Strict Disjoint File Ownership for Parallel Points
 
-Parallel Points under one `goal.cwd` share a single git working tree (Codex, AGY and Claude Code alike). Concurrent edits to the same file cause silent overwrites and merge corruption.
+Parallel Points under one `goal.cwd` share a single git working tree (Codex, AGY, Claude Code and DSH alike). Concurrent edits to the same file cause silent overwrites and merge corruption.
 
 1. Partition work across parallel Points by **strictly disjoint file/directory allowlists** (e.g., Point A owns `.github/workflows/**`; Point B owns `AGENTS.md` + `docs/agent-playbook.md`; Point C owns `web/**`).
 2. State `EXCLUSIVE FILE OWNERSHIP: ONLY create/edit <paths> (do NOT touch <other paths>!)` explicitly in every parallel Point's `prompt`, and set `lockedByHuman: true`.
@@ -405,6 +447,12 @@ Run `npm run build:web && npm run verify:ui` for **every change under `web/**`**
 The check serves `dist/web` on ephemeral loopback ports with disposable data and a fresh Chrome profile. It exercises the canvas, sidebar, drawers, session paging, views and dialogs at 1440×900, 1080×760 and 390×844. It verifies quota persistence, the spawned Point badge, parent and event navigation, and the fallback when the parent leaves the Goal. Synthetic sessions in a temporary home exercise import filtering, directory grouping, preview edits and commit. The gate also checks Markdown and math rendering, button and panel geometry, console errors, uncaught exceptions and network failures. No live server, personal native sessions or paid runs are required.
 
 On failure, report the viewport, UI state, selector and measured dimensions. If the execution sandbox blocks Chrome, run the same gate on a capable host before sign-off; a syntax check or unit test cannot substitute for browser verification.
+
+#### Local npm acceptance
+
+Run `npm pack --dry-run --json` after the gates and inspect the file list and sizes. The `prepack` script compiles the server and shared modules to JavaScript because Node cannot strip TypeScript inside `node_modules`. It also builds the UI. Use the [manifest allowlist](../package.json); do not ship source, tests, demo builds, private data or runtime dependencies. npm forces root `README.*` files into packages: keep the Chinese edition in [README-zh-CN.md](../README-zh-CN.md) and the dotted path as a relative symlink.
+
+The [package test](../tests/package.test.ts) runs a real pack, installs the tarball offline without lifecycle scripts, and verifies the CLI, web assets, health, MCP and Skill in a temporary home. For manual checks, use `npm pack --pack-destination <temporary-directory>`, install that exact tarball in an empty directory and use the local binary, not an unqualified registry lookup. Local acceptance does not authorize publication.
 
 ### 3.4 End-to-End Verification & Public-Safety Pre-Push Checklist
 

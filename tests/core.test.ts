@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { ServerResponse, IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -664,12 +664,6 @@ test('Markdown math delimiters preserve code and prices; previews are one clean 
   assert.ok(parsed.html.includes('\\(x\\)'), parsed.html);
 });
 
-test('timeline error count has its own scoped label even without tool calls', () => {
-  // The stdlib suite cannot load React/TSX; check the independent JSX label contract.
-  const drawer = readFileSync(new URL('../web/src/components/PointDrawer.tsx', import.meta.url), 'utf8');
-  assert.ok(/\)\}\s*\{errors > 0 && \(\s*<span title="[^"]*当前已加载的时间线事件[^"]*">\s*报错 <b>\{errors\}<\/b>/.test(drawer));
-});
-
 function event(kind: SessionEvent['kind'], text: string): Omit<SessionEvent, 'index'> {
   return { kind, text, title: kind, timestamp: new Date().toISOString() };
 }
@@ -866,7 +860,7 @@ test('harness constraint migration keeps every row, index and foreign key while 
   const dir = store.dataDir;
   store.close();
 
-  // Recreate the database as released before Claude Code support.
+  // Recreate the database as released before DSH support.
   const path = join(dir, 'trifold.sqlite');
   const db = new DatabaseSync(path, { enableForeignKeyConstraints: false });
   const indexes = () => db.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name").all();
@@ -874,12 +868,12 @@ test('harness constraint migration keeps every row, index and foreign key while 
   for (const table of ['points', 'runs']) {
     const entries = db.prepare('SELECT type, sql FROM sqlite_schema WHERE tbl_name = ? AND sql IS NOT NULL').all(table);
     const sql = String(entries.find(e => e.type === 'table')!.sql);
-    assert.ok(sql.includes(",'claude'"));
-    db.exec(sql.replace(",'claude'", '').replace(/^CREATE TABLE "?\w+"?/, 'CREATE TABLE old'));
+    assert.ok(sql.includes(",'dsh'"));
+    db.exec(sql.replace(",'dsh'", '').replace(/^CREATE TABLE "?\w+"?/, 'CREATE TABLE old'));
     db.exec(`INSERT INTO old SELECT * FROM ${table}; DROP TABLE ${table}; ALTER TABLE old RENAME TO ${table}`);
     for (const e of entries) if (e.type === 'index') db.exec(String(e.sql));
   }
-  assert.throws(() => db.exec("UPDATE points SET harness = 'claude'"), /CHECK/);
+  assert.throws(() => db.exec("UPDATE points SET harness = 'dsh'"), /CHECK/);
 
   const migrated = new TrifoldStore(dir);
   t.after(() => migrated.close());
@@ -887,7 +881,10 @@ test('harness constraint migration keeps every row, index and foreign key while 
   assert.deepEqual(indexes(), originalIndexes);
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
   db.close();
-  assert.equal(migrated.updatePoint(a.id, { harness: 'claude' })?.harness, 'claude');
+  assert.equal(migrated.updatePoint(a.id, { harness: 'dsh' })?.harness, 'dsh');
+  const dshRun = migrated.createRun({ goalId: goal.id, pointId: a.id, harness: 'dsh', model: 'default', mode: 'fresh',
+    eventsPath: join(dir, 'dsh.jsonl'), compiledPrompt: 'Test' });
+  assert.equal(migrated.getRun(dshRun.id)?.harness, 'dsh');
   migrated.deleteGoal(goal.id);
   assert.equal(migrated.getPoint(a.id), null);
   assert.deepEqual(migrated.listRunsForGoal(goal.id), []);
@@ -944,14 +941,52 @@ test('migration rolls back schema and data changes on malformed legacy input', t
   }
 });
 
-test('starter graph has locked briefs and distinct dependencies', t => {
+test('starter waits for a human choice, then runs two independent steps before the invitation', async t => {
+  const { store, goalId, request } = apiFixture(t);
+  store.deleteGoal(goalId);
+  const bus = new TrifoldEventBus();
+  ensureStarterGoal(store, bus, store.dataDir, kind => kind === 'dsh' ? process.execPath : null);
+  const [goal] = store.listGoals();
+  assert.equal(goal.autoAdvance, false);
+  const points = store.listPoints(goal.id);
+  const edges = store.listEdges(goal.id);
+  assert.ok(points.every(p => p.lockedByHuman && p.harness === 'dsh' && !p.conclusion));
+  assert.deepEqual(getReadyPoints(points, edges), []);
+  const choice = points.find(p => p.status === 'needs_human');
+  assert.ok(choice?.pendingQuestion?.options.length);
+  const answer = choice.pendingQuestion.options[0];
+  await request('POST', 'points/' + choice.id + '/answer', { answer, rerunPoint: false });
+  assert.equal(store.listRunsForGoal(goal.id).length, 0);
+  const ready = () => getReadyPoints(store.listPoints(goal.id), edges);
+  const parallel = ready();
+  assert.equal(parallel.length, 2);
+  for (const point of parallel) {
+    const prompt = compilePointPrompt({
+      goal, point, task: store.getTask(point.taskId)!, allPoints: store.listPoints(goal.id), edges,
+      previousRuns: [], cliPath: 'trifold', apiUrl: 'http://localhost', skillInstalled: false,
+    });
+    assert.ok(prompt.includes(answer));
+  }
+  store.updatePoint(parallel[0].id, { status: 'done' });
+  assert.deepEqual(ready(), [parallel[1]]);
+  store.updatePoint(parallel[1].id, { status: 'done' });
+  const last = ready();
+  assert.equal(last.length, 1);
+  assert.deepEqual(new Set(edges.filter(e => e.toPointId === last[0].id).map(e => e.fromPointId)),
+    new Set(parallel.map(p => p.id)));
+});
+
+test('starter is browsable without a CLI and never replaces existing work', t => {
   const { store, goalId } = fixture(t);
   store.deleteGoal(goalId);
-  ensureStarterGoal(store, new TrifoldEventBus(), store.dataDir);
+  const bus = new TrifoldEventBus();
+  ensureStarterGoal(store, bus, store.dataDir, () => null);
   const [goal] = store.listGoals();
   const points = store.listPoints(goal.id);
-  assert.ok(points.length && points.every(p => p.lockedByHuman));
-  assert.equal(store.listEdges(goal.id).length, 3);
+  assert.ok(points.length && points.every(p => p.harness === 'codex'));
+  ensureStarterGoal(store, bus, store.dataDir, () => assert.fail('should not probe again'));
+  assert.deepEqual(store.listGoals(), [goal]);
+  assert.deepEqual(store.listPoints(goal.id), points);
 });
 
 function apiFixture(
@@ -1544,7 +1579,7 @@ test('same-task inheritance and resume send the human decision without replaying
   assert.doesNotMatch(fresh.compiledPrompt, /\[SYNC DELTA/);
 });
 
-for (const harness of ['codex', 'agy'] as const) {
+for (const harness of ['codex', 'agy', 'dsh'] as const) {
   test(`${harness} context isolates fan-out, cross-task dependencies and claimed sessions`, async t => {
     const { store, goalId, task, point, request } = apiFixture(t);
     const other = store.createTask({ goalId, title: 'Other' });

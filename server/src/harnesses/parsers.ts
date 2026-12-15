@@ -41,6 +41,70 @@ function event(timestamp: string, kind: Event['kind'], title: string, body: unkn
   return { timestamp, kind, title, text: text(body), ...(status && { status }) };
 }
 
+export function compactionEvent(now: string, harness: HarnessKind): Event {
+  const source = { codex: 'Codex', agy: 'Antigravity', claude: 'Claude Code', dsh: 'DSH' }[harness];
+  return {
+    ...event(now, 'system', '上下文已压缩 · ' + source,
+      '原生会话可能丢失早期细节。下游自动继承时将改用洁净新会话，注入 L0 卡片并按需跨读。'),
+    contextCompacted: true,
+  };
+}
+
+function isCodexCompaction(row: Row): boolean {
+  if (row.type === 'compacted' || row.type === 'context_compacted') return true;
+  if (row.type === 'event_msg') return object(row.payload).type === 'context_compacted';
+  const item = object(row.item);
+  return row.type === 'item.completed' && item.status !== 'failed' &&
+    (item.type === 'context_compaction' || item.type === 'context_compacted');
+}
+
+function isAgyCompaction(type: unknown): boolean {
+  const name = string(type).toLowerCase();
+  return name === 'context_compacted' || name === 'context_compaction' || name === 'compact_boundary';
+}
+
+function isClaudeCompaction(row: Row): boolean {
+  return row.type === 'system' && row.subtype === 'compact_boundary' && !row.parent_tool_use_id && !row.isSidechain;
+}
+
+function nativeCompactionDetector(harness: HarnessKind) {
+  if (harness === 'codex') return isCodexCompaction;
+  if (harness === 'claude') return isClaudeCompaction;
+  if (harness === 'dsh') {
+    let summaryId = '';
+    return (row: Row) => {
+      const data = object(row.data);
+      if (row.type === 'compaction/summary') summaryId = string(data.compactionId);
+      if (row.type !== 'compaction/end') return false;
+      const completed = !!summaryId && data.compactionId === summaryId && data.error === undefined;
+      summaryId = '';
+      return completed;
+    };
+  }
+  // AGY writes ordinary checkpoints too. Only a completed /compact request
+  // makes a bare CHECKPOINT unambiguous.
+  let manual = false;
+  return (row: Row) => {
+    if (row.type === 'USER_INPUT') {
+      manual = /^\s*(?:<USER_REQUEST>\s*)?\/compact(?:\s|<\/USER_REQUEST>|$)/.test(string(row.content));
+      return false;
+    }
+    if (row.type === 'SYSTEM_MESSAGE') return false;
+    const compacted = isAgyCompaction(row.type) || (manual && row.type === 'CHECKPOINT');
+    manual = false;
+    return compacted;
+  };
+}
+
+export function hasNativeCompaction(harness: HarnessKind, lines: Iterable<string>): boolean {
+  const detect = nativeCompactionDetector(harness);
+  for (const line of lines) {
+    if (harness !== 'agy' && !line.includes('compact')) continue;
+    if (detect(decode(line))) return true;
+  }
+  return false;
+}
+
 function finiteNumber(...candidates: unknown[]): number | undefined {
   for (const value of candidates) {
     if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value;
@@ -213,6 +277,7 @@ export function readCodexCumulativeUsage(filePath: string): CodexTokenCounts | n
 
 export function parseCodexStreamLine(line: string, now = new Date().toISOString()): Frame {
   const row = decode(line);
+  if (isCodexCompaction(row)) return { events: [compactionEvent(now, 'codex')] };
   const item = object(row.item);
   const started = row.type === 'item.started';
   switch (row.type) {
@@ -274,6 +339,10 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
   const row = decode(line);
   const data = object(row[string(row.event)]);
   const sessionId = string(row.conversation_id ?? data.conversation_id) || undefined;
+  if (isAgyCompaction(row.event)) {
+    const complete = data.state === undefined || data.state === 'DONE';
+    return { sessionId, events: complete ? [compactionEvent(now, 'agy')] : [] };
+  }
   switch (row.event) {
     case 'init':
       return { sessionId, events: [event(now, 'system', 'Antigravity', data.model)] };
@@ -281,6 +350,9 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
       if (typeof data.step_index !== 'number') break;
       const done = data.state === 'DONE';
       const type = string(data.step_type);
+      if (isAgyCompaction(type)) {
+        return { sessionId, events: done ? [compactionEvent(now, 'agy')] : [] };
+      }
       const toolInfo = object(data.tool_info);
       const name = string(data.tool_name ?? toolInfo.name ?? object(data.tool_call).name);
       if (type === 'tool') {
@@ -339,6 +411,7 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
   const blocks = object(row.message).content;
   switch (row.type) {
     case 'system':
+      if (isClaudeCompaction(row)) return { events: [compactionEvent(now, 'claude')] };
       // User hooks also emit system rows. Only init describes the session.
       if (row.subtype !== 'init') break;
       return { sessionId: string(row.session_id) || undefined, events: [event(now, 'system', 'Claude Code', row.model)] };
@@ -381,6 +454,69 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
   return { events: [] };
 }
 
+// The official adapter separates uncached input from cache reads and writes.
+function dshUsage(value: unknown): RunUsage {
+  const u = object(value);
+  const input = finiteNumber(u.inputTokens), output = finiteNumber(u.outputTokens);
+  const total = finiteNumber(u.totalTokens);
+  const read = finiteNumber(u.cacheReadTokens), write = finiteNumber(u.cacheWriteTokens);
+  const counts: RunUsage = {};
+  if (input !== undefined) {
+    counts.inputTokens = total !== undefined && output !== undefined && total >= input + output
+      ? total - output : input + (read ?? 0) + (write ?? 0);
+  }
+  if (read !== undefined) counts.cachedInputTokens = read;
+  if (write !== undefined) counts.cacheWriteTokens = write;
+  if (output !== undefined) counts.outputTokens = output;
+  return counts;
+}
+
+// An absent sample (including an entire missing step) makes that total unknown.
+export function addDshUsage(previous: RunUsage | undefined, next: RunUsage): RunUsage {
+  if (!previous) return next;
+  const total: RunUsage = {};
+  for (const key of ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const) {
+    if (previous[key] !== undefined && next[key] !== undefined) total[key] = previous[key] + next[key];
+  }
+  return total;
+}
+
+export function parseDshStreamLine(line: string, now = new Date().toISOString()): Frame {
+  const row = decode(line);
+  const body = string(row.text);
+  const sessionId = string(row.sessionId);
+  const truncated = row.truncated === true ? { truncated: true } : {};
+  switch (row.type) {
+    case 'session':
+      return { events: [], sessionId };
+    case 'status':
+      return row.phase === 'step_end' ? { events: [], usage: dshUsage(row.usage) } : { events: [] };
+    case 'thinking':
+    case 'text':
+      return { events: body ? [{ ...event(now, row.type === 'thinking' ? 'thinking' : 'message', 'DSH', body), ...truncated }] : [] };
+    case 'tool_call': {
+      const name = string(row.tool);
+      return { events: [{ ...event(now, 'tool_call', nativeToolTitle(name, row.input), row.input),
+        toolName: name, raw: row, ...truncated }] };
+    }
+    case 'tool_result':
+      return { events: [{ ...event(now, 'tool_result', 'Tool output', row.result || row.error,
+        row.status === 'error' ? 'error' : 'ok'), raw: row, ...truncated }] };
+    case 'final': {
+      const reason = object(row.reason);
+      if (reason.kind !== 'completed' || typeof row.text !== 'string') {
+        return { events: [], failure: string(object(reason.error).message) || 'DSH incomplete final: ' + (string(reason.kind) || 'unknown') };
+      }
+      return { sessionId, finalMessage: body, events: body ? [event(now, 'message', 'DSH', body, 'ok')] : [] };
+    }
+    case 'error': {
+      const failure = string(row.message) || 'DSH driver error';
+      return { failure, events: [event(now, 'error', 'DSH', failure, 'error')] };
+    }
+    default: return { events: [] };
+  }
+}
+
 function readTranscriptText(filePath: string): string {
   const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
@@ -393,11 +529,20 @@ function readTranscriptText(filePath: string): string {
   }
 }
 
-function nativeEvents(transcript: string, parse: (row: Row, timestamp: string) => Event[]) {
+function nativeEvents(harness: HarnessKind, transcript: string, parse: (row: Row, timestamp: string) => Event[]) {
   const events: SessionEvent[] = [];
+  const detect = nativeCompactionDetector(harness);
   for (const line of transcript.split('\n')) {
     const row = decode(line);
-    const timestamp = string(row.timestamp ?? row.created_at) || new Date().toISOString();
+    const timestamp = harness === 'dsh' && typeof row.time === 'number' && Number.isFinite(new Date(row.time).getTime())
+      ? new Date(row.time).toISOString() : string(row.timestamp ?? row.created_at) || new Date().toISOString();
+    if (detect(row)) {
+      // A Codex rollout can mirror the boundary as both compacted and event_msg.
+      if (!events.at(-1)?.contextCompacted) {
+        events.push({ ...compactionEvent(timestamp, harness), index: events.length });
+      }
+      continue;
+    }
     for (const e of parse(row, timestamp)) {
       events.push({ ...e, index: events.length });
     }
@@ -479,9 +624,47 @@ export function parseCodexNativeRollout(filePath: string): SessionEvent[] {
 }
 
 export function parseNativeTranscript(harness: HarnessKind, transcript: string): SessionEvent[] {
+  if (harness === 'dsh') return parseDshText(transcript);
   if (harness === 'codex') return parseCodexText(transcript);
   if (harness === 'claude') return parseClaudeText(transcript);
   return parseAgyText(transcript);
+}
+
+function parseDshText(transcript: string): SessionEvent[] {
+  let counts: RunUsage | undefined;
+  const events = nativeEvents('dsh', transcript, (row, now) => {
+    const data = object(row.data);
+    const message = row.type === 'user/message' ? data : object(data.message);
+    const blocks = Array.isArray(message.content) ? message.content.map(object) : [];
+    const body = blocks.filter(b => b.type === 'text').map(b => string(b.text)).join('\n');
+    switch (row.type) {
+      case 'user/message':
+        return body && object(data.source).kind === 'user' && row.surfaceOp === 'append'
+          ? [event(now, 'user', 'User', body)] : [];
+      case 'assistant/attempt':
+      case 'assistant/message': {
+        const sample = data.usage ?? (Array.isArray(data.stream)
+          ? data.stream.map(object).findLast(chunk => chunk.type === 'usage')?.usage : undefined);
+        counts = addDshUsage(counts, dshUsage(sample));
+        if (row.type === 'assistant/attempt') return [];
+        const result = blocks.filter(b => b.type === 'reasoning').map(b => event(now, 'thinking', 'DSH', b.text));
+        if (body) result.push(event(now, 'message', 'DSH', body));
+        return result;
+      }
+      case 'tool/call': {
+        const name = string(data.name);
+        return [{ ...event(now, 'tool_call', nativeToolTitle(name, data.arguments), data.arguments), toolName: name }];
+      }
+      case 'tool/result':
+        return row.surfaceOp === 'append'
+          ? [event(now, 'tool_result', 'Tool output', body, message.isError ? 'error' : 'ok')] : [];
+      default: return [];
+    }
+  });
+  if (counts && Object.keys(counts).length && events.length) {
+    events.push({ index: events.length, ...event(events.at(-1)!.timestamp, 'usage', 'DSH', counts) });
+  }
+  return events;
 }
 
 function parseCodexText(transcript: string): SessionEvent[] {
@@ -492,7 +675,7 @@ function parseCodexText(transcript: string): SessionEvent[] {
   let summedUsage: RunUsage | undefined;
   let turnUsage: RunUsage | undefined;
   let usageTimestamp = '';
-  const events = nativeEvents(transcript, (row, now) => {
+  const events = nativeEvents('codex', transcript, (row, now) => {
     const p = object(row.payload);
     if (row.type === 'event_msg' && p.type === 'token_count') {
       const parsed = usage({ usage: object(p.info).total_token_usage });
@@ -553,7 +736,7 @@ export function parseAgyNativeTranscript(filePath: string): SessionEvent[] {
 }
 
 function parseAgyText(transcript: string): SessionEvent[] {
-  return nativeEvents(transcript, (row, now) => {
+  return nativeEvents('agy', transcript, (row, now) => {
     const events: Event[] = [];
     if (row.thinking) events.push(event(now, 'thinking', 'Thinking', row.thinking));
     if (row.content) {
@@ -584,7 +767,7 @@ export function parseClaudeNativeTranscript(filePath: string): SessionEvent[] {
 }
 
 function parseClaudeText(transcript: string): SessionEvent[] {
-  return nativeEvents(transcript, (row, now) => {
+  return nativeEvents('claude', transcript, (row, now) => {
     const message = claudeMessage(row);
     if (!message) return [];
     const blocks = Array.isArray(message.content) ? message.content.map(object) : [{ type: 'text', text: message.content }];
