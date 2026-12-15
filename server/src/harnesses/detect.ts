@@ -144,7 +144,8 @@ type CodexModels = ReturnType<typeof discoverCodexModels>;
 export function supportedEfforts(harness: HarnessKind, model: string, codex?: CodexModels): ReasoningEffort[] {
   if (harness === 'agy') {
     const fixed = agyModelEffort(model);
-    return REASONING_EFFORTS.filter(effort => !fixed || effort === fixed);
+    // AGY does not list efforts for other models, and it refuses a run with an unsupported one.
+    return REASONING_EFFORTS.filter(effort => fixed ? effort === fixed : effort !== 'max');
   }
   // Claude Code has no local list of efforts per model. Its current models take every level, and it lowers the level itself for older ones.
   if (harness === 'claude') return [...REASONING_EFFORTS];
