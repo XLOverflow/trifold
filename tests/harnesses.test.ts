@@ -1754,7 +1754,9 @@ test('the default effort follows what each model supports', async t => {
   assert.equal(resolveEffort('codex', 'model-broken', 'max'), 'xhigh');
   assert.equal(resolveEffort('codex', 'unlisted', 'max'), 'xhigh');
   assert.equal(resolveEffort('agy', 'model-low', 'high'), 'low');
-  assert.equal(resolveEffort('agy', 'custom-agent', 'max'), 'max');
+  assert.equal(resolveEffort('agy', 'model-max', 'high'), 'max');
+  assert.equal(resolveEffort('agy', 'default', 'max'), 'xhigh');
+  assert.equal(resolveEffort('agy', 'custom-agent', 'max'), 'xhigh');
 
   // Health reports what a run will really use.
   writeFileSync(bin, '#!/bin/sh\nif [ "$1" = models ]; then echo model-high; else echo 1.0; fi\n', { mode: 0o755 });
@@ -1769,7 +1771,7 @@ test('the default effort follows what each model supports', async t => {
   assert.deepEqual([agy.defaultEffort, agy.efforts], ['none', []]);
   store.updateSettings({ defaultModels: { agy: null } });
   ({ agy } = await status());
-  assert.deepEqual([agy.defaultEffort, agy.defaultModel], ['max', '']);
+  assert.deepEqual([agy.defaultEffort, agy.defaultModel], ['xhigh', '']);
 
   writeFileSync(bin, `#!/usr/bin/env node
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:process.argv.slice(2).join(' ')}}));
