@@ -2021,6 +2021,42 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   assert.match(store.getPoint(p.id)!.conclusion!.summary, /model_reasoning_effort="medium"/);
 });
 
+test('Claude Code models, names and efforts come from its CLI', async t => {
+  const { store, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  const models = [
+    { value: 'default', displayName: 'Default', supportedEffortLevels: ['low'] },
+    { value: 'alias', displayName: 'Model 2', supportedEffortLevels: ['low', 'high', 'max', 'other'] },
+    { value: 'old', displayName: 'Model 1' },
+    null,
+  ];
+  writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv.includes('--version')) console.log('1.0');
+else process.stdin.once('data', data => {
+  if (JSON.parse(data).request.subtype !== 'initialize' || !process.argv.join(' ').includes('disableAllHooks')) process.exit(1);
+  console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', response: { models: ${JSON.stringify(models)} } } }));
+});
+`, { mode: 0o755 });
+  const claude = async (model: string | null) => {
+    store.updateSettings({ defaultEffort: 'xhigh', defaultModels: { claude: model } });
+    return (await runner.detectHarnesses(store.getSettings())).find(h => h.kind === 'claude')!;
+  };
+  const auto = await claude(null);
+  assert.deepEqual(auto.models, ['alias', 'old']);
+  assert.deepEqual(auto.modelLabels, { alias: 'Model 2', old: 'Model 1' });
+  assert.deepEqual([auto.defaultModel, auto.defaultEffort], ['', 'xhigh']);
+  const alias = await claude('alias');
+  assert.deepEqual([alias.defaultEffort, alias.efforts], ['high', ['low', 'high', 'max']]);
+  const old = await claude('old');
+  assert.deepEqual([old.defaultEffort, old.efforts], ['none', []]);
+  // Runs use the same list.
+  assert.equal(resolveEffort('claude', 'alias', 'xhigh'), 'high');
+
+  writeFileSync(bin, '#!/bin/sh\necho 1.0.1\n', { mode: 0o755 });
+  const silent = await claude(null);
+  assert.deepEqual([silent.available, silent.models, silent.defaultEffort], [true, [], 'xhigh']);
+});
+
 test('a cached Codex probe answers effort questions without reading its files again', async t => {
   const { store, bin, runner } = fixture(t);
   isolateHome(t, store.dataDir);

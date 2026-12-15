@@ -294,13 +294,13 @@ export function CreatePointModal({
                   <option value="">
                     默认 ({harnessInfo?.defaultEffort ?? defaultEffort}
                     {harnessInfo?.defaultModel
-                      ? ` · ${harnessInfo.defaultModel}`
+                      ? ` · ${harnessInfo.modelLabels?.[harnessInfo.defaultModel] ?? harnessInfo.defaultModel}`
                       : ''}
                     )
                   </option>
                   {availableModels.map((m) => (
                     <option key={m} value={m}>
-                      {m}
+                      {harnessInfo?.modelLabels?.[m] ?? m}
                     </option>
                   ))}
                 </select>

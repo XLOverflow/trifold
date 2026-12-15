@@ -209,11 +209,13 @@ export interface HarnessStatus {
   binaryPath: string | null;
   version: string | null;
   defaultModel: string;
-  /** Effort a run with the default model really uses; `none` only comes from an AGY model name. */
+  /** Effort a run with the default model really uses; `none` when the model has no effort setting. */
   defaultEffort: ReasoningEffort | 'none';
-  /** Efforts the default model supports. Empty when its name fixes the effort at `none`. */
+  /** Efforts the default model supports. Empty when it has no effort setting. */
   efforts: ReasoningEffort[];
   models: string[];
+  /** Names to show for models whose ID is not clear by itself, for example a Claude Code alias. */
+  modelLabels?: Record<string, string>;
   detail?: string;
 }
 

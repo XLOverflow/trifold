@@ -605,11 +605,11 @@ export function PointDrawer({
           >
             <option value="">
               默认 ({harnessInfo?.defaultEffort ?? defaultEffort}
-              {harnessInfo?.defaultModel ? ` · ${harnessInfo.defaultModel}` : ''})
+              {harnessInfo?.defaultModel ? ` · ${harnessInfo.modelLabels?.[harnessInfo.defaultModel] ?? harnessInfo.defaultModel}` : ''})
             </option>
             {modelOptions.map((m) => (
               <option key={m} value={m}>
-                {m}
+                {harnessInfo?.modelLabels?.[m] ?? m}
               </option>
             ))}
             {point.model && !modelOptions.includes(point.model) && (
