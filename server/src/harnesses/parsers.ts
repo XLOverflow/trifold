@@ -11,6 +11,8 @@ interface Frame {
   usage?: RunUsage;
   step?: { index: number; done: boolean };
   failure?: string;
+  /** Live answer text. Empty for output that is not answer text, such as thinking. */
+  delta?: string;
 }
 
 function object(value: unknown): Row {
@@ -30,6 +32,8 @@ function text(value: unknown): string {
   if (Array.isArray(value)) return value.map(text).filter(Boolean).join('\n');
   if (typeof value === 'string') return value;
   if (value == null) return '';
+  // Do not store base64 image data as event text.
+  if (object(value).type === 'image') return '[image]';
   return string(object(value).text) || JSON.stringify(value);
 }
 
@@ -247,16 +251,14 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
       const failed = item.status === 'failed' || Boolean(item.error) || Boolean(item.exit_code);
       const body = started ? item.command ?? item.arguments ?? item.changes
         : item.error ?? item.aggregated_output ?? item.result ?? item.changes;
-      const result = event(now, started ? 'tool_call' : 'tool_result', string(item.command) || name,
+      const result = event(now, started ? 'tool_call' : 'tool_result', string(item.command) || (started ? nativeToolTitle(name, body) : name),
         body, started ? 'running' : failed ? 'error' : 'ok');
       return { events: [{ ...result, toolName: name }] };
     }
     case 'error': {
       const msg = text(item.message ?? item.text);
-      if (/is deprecated\.|unrecognized configuration settings/i.test(msg)) {
-        return { events: [event(now, 'system', 'Codex config notice', msg, 'ok')] };
-      }
-      return { events: [event(now, 'error', 'Codex error', msg, 'error')] };
+      // Codex reports only problems that do not stop the turn this way, mostly about the user's own configuration.
+      return { events: [event(now, 'system', 'Codex notice', msg, 'ok')] };
     }
   }
   return { events: [] };
@@ -284,13 +286,13 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
       if (type === 'tool') {
         const kind: Event['kind'] = done ? 'tool_result' : 'tool_call';
         const body = done ? (toolInfo.output ?? toolInfo.result ?? toolInfo.parameters) : (toolInfo.parameters ?? data.tool_call);
-        const e = event(now, kind, name || 'tool', body, done ? 'ok' : 'running');
+        const e = event(now, kind, done ? name || 'tool' : nativeToolTitle(name, body), body, done ? 'ok' : 'running');
         if (name) e.toolName = name;
         return { sessionId, usage: usage(data, row), events: [e] };
       }
       const kind = stepKinds.get(type) ?? 'system';
       const body = data.text_delta || data.text || data.tool_call || data.tool_result;
-      const e = event(now, kind, name || type, body, kind === 'error' ? 'error' : done ? 'ok' : 'running');
+      const e = event(now, kind, name || (kind === 'message' ? 'Antigravity' : type), body, kind === 'error' ? 'error' : done ? 'ok' : 'running');
       if (name) e.toolName = name;
       return { sessionId, step: { index: data.step_index, done }, usage: usage(data, row),
         events: body || kind === 'tool_call' || kind === 'tool_result' ? [e] : [] };
@@ -304,6 +306,76 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
       const finalMessage = string(data.response);
       return { sessionId, finalMessage, usage: usage(data, row),
         events: finalMessage ? [event(now, 'message', 'Antigravity', finalMessage, 'ok')] : [] };
+    }
+  }
+  return { events: [] };
+}
+
+function claudeUsage(row: Row): RunUsage | undefined {
+  const counts = usage(row);
+  if (!counts) return;
+  // total_cost_usd covers the whole session, including the turns before a resume or fork.
+  delete counts.costUsd;
+  if (row.model_usage_since_last_result) {
+    // Unlike usage, this includes subagents. It is empty when an earlier result already counted the turn.
+    for (const key of ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const) delete counts[key];
+    const models = Object.values(object(row.model_usage_since_last_result)).map(object);
+    for (const model of models) {
+      const { ttftMs, durationMs, ...own } = usage({ usage: model, cost_usd: model.costUSD }) ?? {};
+      for (const key of Object.keys(own) as (keyof typeof own)[]) counts[key] = (counts[key] ?? 0) + own[key]!;
+    }
+    // A partial cost would look like the full price.
+    if (models.some(model => finiteNumber(model.costUSD) === undefined)) delete counts.costUsd;
+  }
+  // Input excludes cache reads and writes here, unlike the other harnesses.
+  if (counts.inputTokens !== undefined) {
+    counts.inputTokens += (counts.cachedInputTokens ?? 0) + (counts.cacheWriteTokens ?? 0);
+  }
+  return counts;
+}
+
+export function parseClaudeStreamLine(line: string, now = new Date().toISOString()): Frame {
+  const row = decode(line);
+  const blocks = object(row.message).content;
+  switch (row.type) {
+    case 'system':
+      // User hooks also emit system rows. Only init describes the session.
+      if (row.subtype !== 'init') break;
+      return { sessionId: string(row.session_id) || undefined, events: [event(now, 'system', 'Claude Code', row.model)] };
+    case 'assistant':
+      // The result row reports API errors. Do not also record them as an answer.
+      if (row.is_api_error_message || !Array.isArray(blocks)) break;
+      return { events: blocks.map(object).flatMap((block): Event[] => {
+        const name = string(block.name);
+        switch (block.type) {
+          // A subagent's text is not this Point's answer.
+          case 'text': return string(block.text) && !row.parent_tool_use_id
+            ? [event(now, 'message', 'Claude Code', block.text)] : [];
+          case 'thinking': return string(block.thinking) ? [event(now, 'thinking', 'Thinking', block.thinking)] : [];
+          case 'tool_use': return [{ ...event(now, 'tool_call', nativeToolTitle(name, block.input), block.input, 'running'), toolName: name }];
+        }
+        return [];
+      }) };
+    case 'stream_event': {
+      const { type, delta } = object(row.event);
+      if (type !== 'content_block_delta' || row.parent_tool_use_id) break;
+      return { events: [], delta: string(object(delta).text) };
+    }
+    case 'user':
+      if (!Array.isArray(blocks)) break;
+      return { events: blocks.map(object).filter(block => block.type === 'tool_result')
+        .map(block => event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')) };
+    case 'result': {
+      const counts = claudeUsage(row);
+      if (row.is_error) {
+        const failure = string(row.result) || text(row.errors) || 'Claude Code error';
+        return { usage: counts, failure, events: [event(now, 'error', 'Claude Code error', failure, 'error')] };
+      }
+      const finalMessage = string(row.result);
+      return { finalMessage, usage: counts, events: [
+        ...(finalMessage ? [event(now, 'message', 'Claude Code', finalMessage, 'ok')] : []),
+        event(now, 'usage', 'Turn completed', row.usage, 'ok'),
+      ] };
     }
   }
   return { events: [] };
@@ -350,7 +422,8 @@ function nativeToolTitle(name: string, payload: unknown): string {
     } catch { /* Non-JSON tool input (e.g., Codex desktop exec JS snippets). */ }
   }
   if (obj) {
-    const cmd = string(obj.cmd ?? obj.command ?? obj.task_name ?? obj.agent_type ?? obj.path);
+    const cmd = string(obj.cmd ?? obj.command ?? obj.CommandLine ?? obj.task_name ?? obj.agent_type
+      ?? obj.path ?? obj.file_path ?? obj.Path ?? obj.pattern ?? obj.query ?? obj.url);
     if (cmd) return `${label}: ${clean(cmd)}`;
   }
   if (typeof payload === 'string' && payload.trim()) {
@@ -483,6 +556,36 @@ export function parseAgyNativeTranscript(filePath: string): SessionEvent[] {
       }
     }
     return events;
+  });
+}
+
+/** Claude Code transcripts also hold account, request and hook records. Read only the conversation itself. */
+export function claudeMessage(row: Row): Row | null {
+  if ((row.type !== 'user' && row.type !== 'assistant') || row.isMeta || row.isSidechain || row.isApiErrorMessage) return null;
+  return object(row.message);
+}
+
+export function parseClaudeNativeTranscript(filePath: string): SessionEvent[] {
+  return nativeEvents(filePath, (row, now) => {
+    const message = claudeMessage(row);
+    if (!message) return [];
+    const blocks = Array.isArray(message.content) ? message.content.map(object) : [{ type: 'text', text: message.content }];
+    // One message can hold several text blocks. Keep them together, because a Point takes its brief from one event.
+    const texts = blocks.filter(block => block.type === 'text');
+    let body = texts.map(block => string(block.text)).filter(Boolean).join('\n\n');
+    // The CLI adds its own reminders to user turns.
+    if (row.type === 'user') body = body.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+    return blocks.flatMap((block): Event[] => {
+      const name = string(block.name);
+      switch (block.type) {
+        case 'text': return body && block === texts[0]
+          ? [row.type === 'user' ? event(now, 'user', 'User', body) : event(now, 'message', 'Claude Code', body)] : [];
+        case 'thinking': return string(block.thinking) ? [event(now, 'thinking', 'Thinking', block.thinking)] : [];
+        case 'tool_use': return [{ ...event(now, 'tool_call', nativeToolTitle(name, block.input), block.input), toolName: name }];
+        case 'tool_result': return [event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')];
+      }
+      return [];
+    });
   });
 }
 

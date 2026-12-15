@@ -8,7 +8,7 @@ const usage = `Usage: trifold <command>
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]
-  spawn-point --task <id> --title '...' --prompt '...' [--harness codex|agy] [--depends-on id1,id2]
+  spawn-point --task <id> --title '...' --prompt '...' [--harness codex|agy|claude] [--depends-on id1,id2]
               [--insert-before id1,id2]
   link <fromPointId> <toPointId>
   ask-human --question '...' [--options 'A|B|C']
@@ -34,7 +34,7 @@ export const tools = [
     includeRaw: { type: 'boolean', description: 'Include original raw payloads (off by default).' },
   }, ['pointId']),
   tool('spawn_point', 'Create a point after dependsOn and before insertBefore, preserving existing edges.', {
-    goalId: string, taskId: string, title: string, prompt: string, harness: { ...string, enum: ['codex', 'agy'] },
+    goalId: string, taskId: string, title: string, prompt: string, harness: { ...string, enum: ['codex', 'agy', 'claude'] },
     dependsOn: strings, insertBefore: strings,
   }, ['taskId', 'title', 'prompt']),
   tool('link_points', 'Link points: toPoint builds on fromPoint.', {

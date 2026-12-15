@@ -1,4 +1,5 @@
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
+import { isHarness } from '../../../shared/types.ts';
 import type { Edge, GraphPatchOp, HarnessKind, Point, PointConclusion, Run } from '../../../shared/types.ts';
 
 export class EdgeConflictError extends Error {}
@@ -235,7 +236,7 @@ export function isGraphPatchOp(value: unknown): value is GraphPatchOp {
       return Array.isArray(field) && field.every(v => typeof v === 'string' && v.trim());
     }
     if (typeof field !== 'string') return false;
-    if (key === 'harness') return field === 'codex' || field === 'agy';
+    if (key === 'harness') return isHarness(field);
     return Boolean(field.trim()) || key === 'description';
   });
 }

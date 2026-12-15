@@ -13,18 +13,20 @@ const { values } = parseArgs({ options: {
   harness: { type: 'string', default: 'all' },
   trials: { type: 'string', default: '1' },
   effort: { type: 'string', default: 'low' },
+  model: { type: 'string' },
+  'full-access': { type: 'boolean' },
   json: { type: 'boolean' },
 } });
 const trials = Number(values.trials);
-const { effort } = values;
+const { effort, model } = values;
 const fresh = { strategy: 'fresh', options: { mode: 'fresh' } };
 const fork = { strategy: 'fork_upstream', options: { mode: 'auto', inheritStrategy: 'fork' } };
 const append = { strategy: 'append_upstream', options: { mode: 'auto', inheritStrategy: 'append' } };
 // Append mutates the seed. Fork must always take its snapshot first.
-const arms = { codex: [fresh, fork, append], agy: [fresh, append] };
+const arms = { codex: [fresh, fork, append], agy: [fresh, append], claude: [fresh, fork, append] };
 if (![...Object.keys(arms), 'all'].includes(values.harness) ||
     !['low', 'medium', 'high'].includes(effort) || !Number.isSafeInteger(trials) || trials < 1) {
-  console.error('Usage: node scripts/bench-kv-cache.mjs --harness codex|agy|all --trials N --effort low|medium|high [--json]');
+  console.error('Usage: node scripts/bench-kv-cache.mjs --harness codex|agy|claude|all --trials N --effort low|medium|high [--model ID] [--full-access] [--json]');
   process.exit(2);
 }
 const harnesses = values.harness === 'all' ? Object.keys(arms) : [values.harness];
@@ -84,10 +86,11 @@ async function benchmark(root) {
   const port = await ephemeralPort();
   const dataDir = join(root, 'data');
   for (const key of Object.keys(process.env)) {
-    if (key.startsWith('TRIFOLD_') && !['TRIFOLD_CODEX_BIN', 'TRIFOLD_AGY_BIN'].includes(key)) delete process.env[key];
+    if (key.startsWith('TRIFOLD_') && !['TRIFOLD_CODEX_BIN', 'TRIFOLD_AGY_BIN', 'TRIFOLD_CLAUDE_BIN'].includes(key)) delete process.env[key];
   }
   Object.assign(process.env, { TRIFOLD_PORT: String(port), TRIFOLD_HOST: host, TRIFOLD_DATA_DIR: dataDir });
   const { server, store, runner, apiUrl } = startServer({ host, port, dataDir, seed: false });
+  if (values['full-access']) store.updateSettings({ permissionMode: 'full-access' });
   const warmups = [], samples = [];
   let activePoint;
   const interrupt = new AbortController();
@@ -155,7 +158,7 @@ async function benchmark(root) {
         const { goal } = await api('goals', { title: 'Lookup v1', description, cwd });
         const create = async (title, prompt, dependsOn = []) => {
           const { point } = await api('goals/' + goal.id + '/points', {
-            harness, title, prompt, dependsOn, lockedByHuman: true,
+            harness, model, title, prompt, dependsOn, lockedByHuman: true,
           });
           return point.id;
         };

@@ -1466,7 +1466,7 @@ function HarnessSummaryBar({
   const tooltipLines = harnesses.map((h) => {
     const label = getHarnessShortName(h.kind);
     return h.available
-      ? `${label}：就绪${h.version ? ` (${h.version})` : ''}${h.defaultModel ? ` · 默认 ${h.defaultModel}` : ''}`
+      ? `${label}：就绪${h.version ? ` (${h.version})` : ''}${h.defaultModel ? ` · 默认 ${h.modelLabels?.[h.defaultModel] ?? h.defaultModel}` : ''}`
       : `${label}：离线${h.detail ? `（${h.detail}）` : ''}`;
   });
   const titleText = [
