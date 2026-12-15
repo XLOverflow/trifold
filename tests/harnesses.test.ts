@@ -308,7 +308,7 @@ test('Codex reads single-quoted TOML defaults and double-quoted profile models',
 model = "secondary"
 [profiles.empty]
 model = "" # use "default"`);
-  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'], efforts: {} });
+  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'], efforts: {}, labels: {} });
 });
 
 test('common bin directories resolve both harnesses outside PATH', t => {
@@ -2057,6 +2057,19 @@ else process.stdin.once('data', data => {
   assert.deepEqual([silent.available, silent.models, silent.defaultEffort], [true, [], 'xhigh']);
 });
 
+test('every harness names the command or file in its tool call titles, and Codex notices are not errors', () => {
+  const title = (frame: { events: { title: string }[] }) => frame.events[0].title;
+  assert.equal(title(parseClaudeStreamLine(JSON.stringify({ type: 'assistant', message: { content: [
+    { type: 'tool_use', name: 'Bash', input: { command: 'npm test' } }] } }))), 'Bash: npm test');
+  assert.equal(title(parseAgyStreamLine(JSON.stringify({ event: 'step_update', step_update: {
+    step_index: 1, state: 'ACTIVE', step_type: 'tool', tool_info: { name: 'run_command', parameters: { CommandLine: 'npm test' } } } }))),
+  'run_command: npm test');
+  assert.equal(title(parseCodexStreamLine(JSON.stringify({ type: 'item.started',
+    item: { type: 'mcp_tool_call', tool: 'search', arguments: { query: 'abc' } } }))), 'search: abc');
+  const notice = parseCodexStreamLine(JSON.stringify({ type: 'item.completed', item: { type: 'error', message: 'plugin config skipped' } }));
+  assert.equal(notice.events[0].kind, 'system');
+});
+
 test('a cached Codex probe answers effort questions without reading its files again', async t => {
   const { store, bin, runner } = fixture(t);
   isolateHome(t, store.dataDir);
@@ -2099,7 +2112,7 @@ test('a cached Codex probe answers effort questions without reading its files ag
 test('effort selection defaults to high and honors user settings and overrides', async t => {
   assert.deepEqual(
     parseAgyModelsOutput('\r⠋ Fetching available models...\rmodel-alpha-high   Alpha (High)\nmodel-alpha-low    Alpha (Low)\n'),
-    ['model-alpha-high', 'model-alpha-low'],
+    { models: ['model-alpha-high', 'model-alpha-low'], labels: { 'model-alpha-high': 'Alpha (High)', 'model-alpha-low': 'Alpha (Low)' } },
   );
   assert.equal(
     pickDefaultModelForEffort(['model-alpha-low', 'model-alpha-medium', 'model-alpha-high'], 'high'),
@@ -2269,7 +2282,11 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
     const p1 = store.createPoint({ goalId, taskId, title: 'A1', prompt: 'Hi', harness: 'agy' }).point;
     const sandboxArgs = await runAndRead(p1.id);
     assert.ok(sandboxArgs.includes('--sandbox'));
-    assert.ok(sandboxArgs.includes('--dangerously-skip-permissions'));
+    // This flag would let a worker leave the sandbox and write anywhere.
+    assert.ok(!sandboxArgs.includes('--dangerously-skip-permissions'));
+    const { permissions } = JSON.parse(sandboxArgs[sandboxArgs.indexOf('--settings') + 1]);
+    assert.ok(permissions.allow.includes('command(node "$TRIFOLD_CLI")'));
+    assert.ok(!permissions.allow.some((rule: string) => /^(write_file|command\(\*)/.test(rule)));
 
     store.updateSettings({ permissionMode: 'full-access' });
     const p2 = store.createPoint({ goalId, taskId, title: 'A2', prompt: 'Hi', harness: 'agy' }).point;

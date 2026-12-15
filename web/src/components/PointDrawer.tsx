@@ -1816,7 +1816,7 @@ function SessionPanel({
   const effectiveHarness = run?.harness ?? point.harness;
   const resumeCliCmd = effectiveNativeSessionId
     ? effectiveHarness === 'codex'
-      ? `codex exec resume ${effectiveNativeSessionId}`
+      ? `codex resume ${effectiveNativeSessionId}`
       : `${effectiveHarness} -r ${effectiveNativeSessionId}`
     : null;
 

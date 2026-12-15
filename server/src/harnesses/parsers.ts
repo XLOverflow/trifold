@@ -251,16 +251,14 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
       const failed = item.status === 'failed' || Boolean(item.error) || Boolean(item.exit_code);
       const body = started ? item.command ?? item.arguments ?? item.changes
         : item.error ?? item.aggregated_output ?? item.result ?? item.changes;
-      const result = event(now, started ? 'tool_call' : 'tool_result', string(item.command) || name,
+      const result = event(now, started ? 'tool_call' : 'tool_result', string(item.command) || (started ? nativeToolTitle(name, body) : name),
         body, started ? 'running' : failed ? 'error' : 'ok');
       return { events: [{ ...result, toolName: name }] };
     }
     case 'error': {
       const msg = text(item.message ?? item.text);
-      if (/is deprecated\.|unrecognized configuration settings/i.test(msg)) {
-        return { events: [event(now, 'system', 'Codex config notice', msg, 'ok')] };
-      }
-      return { events: [event(now, 'error', 'Codex error', msg, 'error')] };
+      // Codex reports only problems that do not stop the turn this way, mostly about the user's own configuration.
+      return { events: [event(now, 'system', 'Codex notice', msg, 'ok')] };
     }
   }
   return { events: [] };
@@ -288,13 +286,13 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
       if (type === 'tool') {
         const kind: Event['kind'] = done ? 'tool_result' : 'tool_call';
         const body = done ? (toolInfo.output ?? toolInfo.result ?? toolInfo.parameters) : (toolInfo.parameters ?? data.tool_call);
-        const e = event(now, kind, name || 'tool', body, done ? 'ok' : 'running');
+        const e = event(now, kind, done ? name || 'tool' : nativeToolTitle(name, body), body, done ? 'ok' : 'running');
         if (name) e.toolName = name;
         return { sessionId, usage: usage(data, row), events: [e] };
       }
       const kind = stepKinds.get(type) ?? 'system';
       const body = data.text_delta || data.text || data.tool_call || data.tool_result;
-      const e = event(now, kind, name || type, body, kind === 'error' ? 'error' : done ? 'ok' : 'running');
+      const e = event(now, kind, name || (kind === 'message' ? 'Antigravity' : type), body, kind === 'error' ? 'error' : done ? 'ok' : 'running');
       if (name) e.toolName = name;
       return { sessionId, step: { index: data.step_index, done }, usage: usage(data, row),
         events: body || kind === 'tool_call' || kind === 'tool_result' ? [e] : [] };
@@ -354,7 +352,7 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
           case 'text': return string(block.text) && !row.parent_tool_use_id
             ? [event(now, 'message', 'Claude Code', block.text)] : [];
           case 'thinking': return string(block.thinking) ? [event(now, 'thinking', 'Thinking', block.thinking)] : [];
-          case 'tool_use': return [{ ...event(now, 'tool_call', name, block.input, 'running'), toolName: name }];
+          case 'tool_use': return [{ ...event(now, 'tool_call', nativeToolTitle(name, block.input), block.input, 'running'), toolName: name }];
         }
         return [];
       }) };
@@ -424,7 +422,8 @@ function nativeToolTitle(name: string, payload: unknown): string {
     } catch { /* Non-JSON tool input (e.g., Codex desktop exec JS snippets). */ }
   }
   if (obj) {
-    const cmd = string(obj.cmd ?? obj.command ?? obj.task_name ?? obj.agent_type ?? obj.path);
+    const cmd = string(obj.cmd ?? obj.command ?? obj.CommandLine ?? obj.task_name ?? obj.agent_type
+      ?? obj.path ?? obj.file_path ?? obj.Path ?? obj.pattern ?? obj.query ?? obj.url);
     if (cmd) return `${label}: ${clean(cmd)}`;
   }
   if (typeof payload === 'string' && payload.trim()) {
@@ -582,7 +581,7 @@ export function parseClaudeNativeTranscript(filePath: string): SessionEvent[] {
         case 'text': return body && block === texts[0]
           ? [row.type === 'user' ? event(now, 'user', 'User', body) : event(now, 'message', 'Claude Code', body)] : [];
         case 'thinking': return string(block.thinking) ? [event(now, 'thinking', 'Thinking', block.thinking)] : [];
-        case 'tool_use': return [{ ...event(now, 'tool_call', name, block.input), toolName: name }];
+        case 'tool_use': return [{ ...event(now, 'tool_call', nativeToolTitle(name, block.input), block.input), toolName: name }];
         case 'tool_result': return [event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')];
       }
       return [];

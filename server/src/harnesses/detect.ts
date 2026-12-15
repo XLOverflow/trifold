@@ -66,13 +66,21 @@ export function resolveHarnessBin(kind: HarnessKind): string | null {
   return resolvers[kind]();
 }
 
+interface KnownModels {
+  models: string[];
+  defaultModel: string;
+  efforts: Record<string, ReasoningEffort[]>;
+  labels: Record<string, string>;
+}
+
 export const codexHome = () => process.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
 
 export function discoverCodexModels(
   home = codexHome(),
-): { models: string[]; defaultModel: string; efforts: Record<string, ReasoningEffort[]> } {
+): KnownModels {
   const found: string[] = [];
-  const efforts: Record<string, ReasoningEffort[]> = {};
+  const efforts: KnownModels['efforts'] = {};
+  const labels: KnownModels['labels'] = {};
   const add = (value: unknown) => {
     if (typeof value !== 'string') return;
     const modelId = value.trim();
@@ -116,18 +124,19 @@ export function discoverCodexModels(
           const pb = typeof b.priority === 'number' && Number.isFinite(b.priority) ? b.priority : Number.MAX_SAFE_INTEGER;
           return pa - pb;
         });
-      for (const item of listed) add(item.slug);
+      for (const item of listed) {
+        add(item.slug);
+        if (typeof item.slug === 'string' && typeof item.display_name === 'string' && item.display_name) labels[item.slug] = item.display_name;
+      }
     }
   } catch { /* Missing or unreadable local models_cache.json; keep config.toml models. */ }
-  return { models: found, defaultModel: defaultModel || found[0] || '', efforts };
+  return { models: found, defaultModel: defaultModel || found[0] || '', efforts, labels };
 }
 
 /** AGY puts the effort in most model names, for example `model-low`. */
 export function agyModelEffort(model: string): ReasoningEffort | 'none' | null {
   return (/-(none|low|medium|high|xhigh|max)$/i.exec(model)?.[1].toLowerCase() as ReasoningEffort | 'none') ?? null;
 }
-
-type KnownModels = ReturnType<typeof discoverCodexModels> & { labels?: Record<string, string> };
 
 export function supportedEfforts(harness: HarnessKind, model: string, known?: KnownModels): ReasoningEffort[] {
   if (harness === 'agy') {
@@ -177,6 +186,7 @@ const HARNESS_CACHE_TTL_MS = 10 * 60 * 1000;
 interface RawHarnessProbe {
   kind: HarnessKind;
   models: string[];
+  labels?: Record<string, string>;
   /** Codex and Claude Code models and efforts read with this probe, so cached results need no new reads. */
   known?: KnownModels;
   available: boolean;
@@ -213,30 +223,32 @@ function cacheKey(kind: HarnessKind, bin: string | null): string {
   return parts.join('\0');
 }
 
-export function parseAgyModelsOutput(out: string): string[] {
-  const found: string[] = [];
+export function parseAgyModelsOutput(out: string): Pick<KnownModels, 'models' | 'labels'> {
+  const models: string[] = [];
+  const labels: KnownModels['labels'] = {};
   for (const rawLine of out.split('\n')) {
     const cleaned = (rawLine.split('\r').pop() ?? '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
     if (!cleaned || /^fetching\b/i.test(cleaned)) continue;
-    const token = cleaned.split(/\s+/)[0];
-    if (token && /^[a-z0-9][a-z0-9._-]*$/i.test(token) && !found.includes(token)) {
-      found.push(token);
+    const [token, ...name] = cleaned.split(/\s+/);
+    if (token && /^[a-z0-9][a-z0-9._-]*$/i.test(token) && !models.includes(token)) {
+      models.push(token);
+      if (name.length) labels[token] = name.join(' ');
     }
   }
-  return found;
+  return { models, labels };
 }
 
-async function discoverAgyModels(bin: string): Promise<string[]> {
+async function discoverAgyModels(bin: string): Promise<Pick<KnownModels, 'models' | 'labels'>> {
   try {
     return parseAgyModelsOutput(await runCli(bin, ['models'], 8000));
   } catch {
-    return [];
+    return { models: [], labels: {} };
   }
 }
 
 /** Claude Code lists its models in reply to the `initialize` request of its stream-json protocol. No model runs. */
 async function discoverClaudeModels(bin: string): Promise<KnownModels> {
-  const known = { models: [] as string[], defaultModel: '', efforts: {} as KnownModels['efforts'], labels: {} as Record<string, string> };
+  const known: KnownModels = { models: [], defaultModel: '', efforts: {}, labels: {} };
   try {
     const out = await runCli(bin, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
       '--no-session-persistence', '--settings', '{"disableAllHooks":true}'], 8000,
@@ -269,7 +281,7 @@ async function probeHarness(kind: HarnessKind, bin: string | null): Promise<RawH
     raw.available = Boolean(raw.version);
     if (raw.available) {
       if (kind === 'claude') raw.known = await discoverClaudeModels(bin);
-      raw.models = raw.known ? raw.known.models : await discoverAgyModels(bin);
+      ({ models: raw.models, labels: raw.labels } = raw.known ?? await discoverAgyModels(bin));
     } else {
       raw.detail = 'No output from --version. ' + hint;
     }
@@ -305,7 +317,7 @@ function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): Harnes
     binaryPath: raw.binaryPath,
     version: raw.version,
     models: raw.models,
-    ...(raw.known?.labels ? { modelLabels: raw.known.labels } : {}),
+    ...(raw.labels ? { modelLabels: raw.labels } : {}),
     defaultEffort: (raw.kind === 'agy' && agyModelEffort(configured)) || (efforts.length ? effort : 'none'),
     efforts,
     defaultModel: raw.available ? (settings?.defaultModels?.[raw.kind] || (misleading ? '' : discoveredDefault)) : '',

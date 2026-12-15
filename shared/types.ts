@@ -214,7 +214,7 @@ export interface HarnessStatus {
   /** Efforts the default model supports. Empty when it has no effort setting. */
   efforts: ReasoningEffort[];
   models: string[];
-  /** Names to show for models whose ID is not clear by itself, for example a Claude Code alias. */
+  /** Names to show instead of the IDs, when the CLI gives them. */
   modelLabels?: Record<string, string>;
   detail?: string;
 }

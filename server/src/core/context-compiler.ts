@@ -41,14 +41,17 @@ export function isTrifoldSkillInstalled(
   });
 }
 
-function freshToolHint(skillInstalled: boolean, upstreams: UpstreamContextItem[]): string {
+function freshToolHint(skillInstalled: boolean, upstreams: UpstreamContextItem[], harness: HarnessKind): string {
   const canRead = upstreams.some((item) => item.delivery === 'card_and_read');
-  if (skillInstalled) return canRead ? '\nUse the trifold skill to read upstream sessions as needed.' : '';
+  // AGY's sandbox blocks this machine's ports. The runner lets only these commands leave it.
+  const bypass = harness === 'agy' && 'Run Trifold CLI commands with BypassSandbox, one per call.';
+  if (skillInstalled) return canRead ? ['\nUse the trifold skill to read upstream sessions as needed.', bypass].filter(Boolean).join(' ') : '';
   return [
     '\nReply directly (stream_extract). Trifold CLI (node "$TRIFOLD_CLI"):',
     "ask-human --question '...' [--options 'A|B'] for decisions;",
     "optional commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2'] only for structured results.",
     canRead && 'read-session <upstream pointId> --level card|index|slice [--event-index N] [--query ...] [--max-chars N]',
+    bypass,
   ].filter(Boolean).join(' ');
 }
 
@@ -401,7 +404,7 @@ export function planPointContext(args: {
       (failure.status === 'interrupted'
         ? `\nRecovery: run ${failure.id} interrupted (${failure.error ?? 'process stopped'}). Check prior turns and the current workspace, then continue from where it stopped without redoing completed work.`
         : `\nRecovery: run ${failure.id} failed: ${failure.error ?? 'no error recorded'}. Diagnose the cause before retrying.`),
-    needsTrifoldContext && freshToolHint(args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd, undefined, harness), upstreams),
+    needsTrifoldContext && freshToolHint(args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd, undefined, harness), upstreams, harness),
   ]
     .filter(Boolean)
     .join('\n');

@@ -36,7 +36,7 @@ type PreparedSession = OrganizeSessionItem & {
   eventsPath: string; prompt: string; summary: string; usage?: RunUsage; saved: boolean;
 };
 type Active = { child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void> };
-type Result = { message: string; usage?: RunUsage; error?: string };
+type Result = { message: string; usage?: RunUsage; error?: string; stderr?: string };
 type Invocation = {
   harness: HarnessKind; model: string; effort: ReasoningEffort; explicitEffort?: boolean;
   cwd: string; prompt: string; resumeId?: string; forkId?: string;
@@ -66,6 +66,14 @@ function claudeSettings(planning: boolean, { permissionMode }: TrifoldSettings):
   };
   return Object.keys(settings).length ? ['--settings', JSON.stringify(settings)] : [];
 }
+
+// `--dangerously-skip-permissions` also approves leaving the sandbox, so limited AGY workers must not get it.
+// Nobody can answer a prompt here: AGY refuses whatever these rules do not allow.
+const AGY_LIMITS = JSON.stringify({
+  enableTerminalSandbox: true, toolPermission: 'proceed-in-sandbox',
+  // The sandbox blocks this machine's ports, so only the Trifold CLI may run outside it.
+  permissions: { allow: ['read_file(*)', 'read_url(*)', 'mcp(*)', 'command(node "$TRIFOLD_CLI")'] },
+});
 
 const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const;
 
@@ -159,7 +167,7 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
       ? ['plan', '--sandbox', '--disable-slash-commands']
       : fullAccess
         ? ['auto', '--dangerously-skip-permissions']
-        : ['auto', '--sandbox', '--dangerously-skip-permissions'];
+        : ['accept-edits', '--sandbox', '--settings', AGY_LIMITS];
     return ['--output-format', 'stream-json', ...(useModel ? ['--model', model] : []), ...effortArgs, '--mode',
       ...modeArgs,
       ...(resumeId ? ['--conversation', resumeId] : []), '-p=' + prompt];
@@ -346,6 +354,7 @@ async function execute(
   }
   if (failure || code !== 0) result.error = failure || result.error || stderr.trim() || lastError || `${harness} exited (${code ?? child.signalCode})`;
   if (!result.message && lastError) result.error ||= lastError;
+  result.stderr = stderr.trim();
   result.usage = { ...result.usage, durationMs: Math.round(performance.now() - start) };
   if (ttftMs !== undefined) result.usage.ttftMs = ttftMs;
   return result;
@@ -524,7 +533,8 @@ export class HarnessRunner implements HarnessRunnerLike {
         if (!point || !current) return null;
         const { nativeSessionId } = current;
         const nativeSessionPath = nativeSessionId === run.nativeSessionId ? path ?? current.nativeSessionPath : current.nativeSessionPath;
-        const error = stopped ? null : result.error || (point.status === 'running' && !summary ? 'No final assistant message' : null);
+        const error = stopped ? null : result.error || (point.status === 'running' && !summary
+          ? ['No final assistant message', result.stderr].filter(Boolean).join('\n') : null);
         const finished = store.updateRun(runId, {
           status: stopped ? 'stopped' : error ? 'failed' : 'done', endedAt, error, usage: result.usage, nativeSessionPath,
         });
