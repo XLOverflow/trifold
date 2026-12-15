@@ -1415,6 +1415,7 @@ test('Codex retries only a rejected --json resume and reads the prompt on stdin'
   store.updatePointRuntime(point.id, { nativeSessionId: 'resume-id' });
   writeFileSync(bin, `#!/usr/bin/env node
 if (!process.argv.includes('sandbox_workspace_write.network_access=true')) process.exit(1);
+if (!process.argv.includes('sandbox_workspace_write.writable_roots=[]')) process.exit(4);
 if (!process.argv.includes('--skip-git-repo-check')) process.exit(3);
 if (process.argv.at(-2) !== 'resume-id' || process.argv.at(-1) !== '-') process.exit(1);
 if (process.argv.includes('--json')) {
@@ -2199,6 +2200,7 @@ if (args.includes('--ephemeral')) {
     const p1 = store.createPoint({ goalId, taskId, title: 'C1', prompt: 'Hi', harness: 'codex' }).point;
     const defaultArgs = await runPointAndArgs(p1.id);
     assert.ok(defaultArgs.includes('sandbox_mode="workspace-write"'));
+    assert.ok(defaultArgs.includes('sandbox_workspace_write.writable_roots=[]'), 'user config must not add writable folders');
     assert.ok(defaultArgs.includes('approval_policy="never"'));
     assert.ok(defaultArgs.includes('--sandbox'));
     assert.ok(!defaultArgs.includes('--dangerously-bypass-approvals-and-sandbox'));
