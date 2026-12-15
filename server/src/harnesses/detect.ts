@@ -3,7 +3,7 @@ import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import type { HarnessDetectionOptions } from '../../../shared/interfaces.ts';
-import type { HarnessKind, HarnessStatus, ReasoningEffort, TrifoldSettings } from '../../../shared/types.ts';
+import { HARNESSES, type HarnessKind, type HarnessStatus, type ReasoningEffort, type TrifoldSettings } from '../../../shared/types.ts';
 
 function executable(candidates: (string | undefined)[]): string | null {
   for (const path of candidates) {
@@ -44,6 +44,30 @@ export function resolveCodexBin(): string | null {
 
 export function resolveAgyBin(): string | null {
   return executable([process.env.TRIFOLD_AGY_BIN, ...binCandidates('agy')]);
+}
+
+export function resolveClaudeBin(): string | null {
+  return executable([process.env.TRIFOLD_CLAUDE_BIN, ...binCandidates('claude')]);
+}
+
+const resolvers: Record<HarnessKind, () => string | null> = {
+  codex: resolveCodexBin, agy: resolveAgyBin, claude: resolveClaudeBin,
+};
+
+export function resolveHarnessBin(kind: HarnessKind): string | null {
+  return resolvers[kind]();
+}
+
+// Claude Code has no model listing command. Its public aliases always name the latest models.
+// The CLI also caches the extra models that this account can pick.
+function discoverClaudeModels(): { models: string[]; defaultModel: string } {
+  const models = ['fable', 'opus', 'sonnet', 'haiku'];
+  try {
+    const path = join(process.env.CLAUDE_CONFIG_DIR || homedir(), '.claude.json');
+    const extra: unknown = JSON.parse(readFileSync(path, 'utf8')).additionalModelOptionsCache;
+    if (Array.isArray(extra)) models.push(...extra.map(item => item?.value).filter(value => typeof value === 'string' && value));
+  } catch { /* The aliases work without the cache. */ }
+  return { models: [...new Set(models)], defaultModel: '' };
 }
 
 export const codexHome = () => process.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
@@ -182,8 +206,8 @@ async function probeHarness(kind: HarnessKind, bin: string | null): Promise<RawH
     raw.version = versionOut.split('\n')[0] || null;
     raw.available = Boolean(raw.version);
     if (raw.available) {
-      if (kind === 'codex') {
-        const discovered = discoverCodexModels();
+      if (kind !== 'agy') {
+        const discovered = kind === 'codex' ? discoverCodexModels() : discoverClaudeModels();
         raw.models = discovered.models;
         raw.discoveredDefaultModel = discovered.defaultModel;
       } else {
@@ -211,7 +235,7 @@ function runAndCacheProbe(kind: HarnessKind, bin: string | null, key: string): P
 
 function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): HarnessStatus {
   const effort: ReasoningEffort = settings?.defaultEffort ?? 'high';
-  const discoveredDefault = raw.kind === 'codex'
+  const discoveredDefault = raw.kind !== 'agy'
     ? raw.discoveredDefaultModel
     : pickDefaultModelForEffort(raw.models, effort);
   return {
@@ -226,7 +250,7 @@ function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): Harnes
 }
 
 async function detect(kind: HarnessKind, settings?: TrifoldSettings, opts?: HarnessDetectionOptions): Promise<HarnessStatus> {
-  const bin = kind === 'codex' ? resolveCodexBin() : resolveAgyBin();
+  const bin = resolveHarnessBin(kind);
   const key = cacheKey(kind, bin);
   const cached = detectCache.get(kind);
   const keyMatches = cached?.key === key;
@@ -249,5 +273,5 @@ async function detect(kind: HarnessKind, settings?: TrifoldSettings, opts?: Harn
 }
 
 export function detectHarnesses(settings?: TrifoldSettings, opts?: HarnessDetectionOptions): Promise<HarnessStatus[]> {
-  return Promise.all([detect('codex', settings, opts), detect('agy', settings, opts)]);
+  return Promise.all(HARNESSES.map(kind => detect(kind, settings, opts)));
 }

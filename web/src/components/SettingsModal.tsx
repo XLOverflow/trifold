@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Minus, Plus, RefreshCw, X } from 'lucide-react';
+import type { UpdateSettingsInput } from '../../../shared/interfaces.ts';
 import {
+  HARNESSES,
   REASONING_EFFORTS,
   type Goal,
-  type HarnessKind,
   type ReasoningEffort,
 } from '../../../shared/types.ts';
 import type { HealthResponse } from '../lib/api.ts';
@@ -21,10 +22,7 @@ interface SettingsModalProps {
   onRefreshHealth: () => Promise<void>;
   goal: Goal | null;
   autoSpawnedCount: number;
-  onUpdateSettings: (body: {
-    defaultEffort?: ReasoningEffort;
-    defaultModels?: Partial<Record<HarnessKind, string | null>>;
-  }) => Promise<void>;
+  onUpdateSettings: (body: UpdateSettingsInput) => Promise<void>;
   onUpdateMaxAutoSpawns: (goalId: string, maxAutoSpawns: number) => Promise<void>;
 }
 
@@ -51,7 +49,7 @@ export function SettingsModal({
   const wheelTimerRef = useRef<number | null>(null);
   const pendingWheelValueRef = useRef<number | null>(null);
 
-  const harnesses = (['codex', 'agy'] as const).map(kind => ({
+  const harnesses = HARNESSES.map(kind => ({
     kind, label: getHarnessShortName(kind), info: health?.harnesses.find(h => h.kind === kind),
   }));
   const settingsBusy = savingSettings || refreshingHealth;
@@ -125,10 +123,7 @@ export function SettingsModal({
 
   if (!open) return null;
 
-  const handleSaveSettings = async (body: {
-    defaultEffort?: ReasoningEffort;
-    defaultModels?: Partial<Record<HarnessKind, string | null>>;
-  }) => {
+  const handleSaveSettings = async (body: UpdateSettingsInput) => {
     if (savingSettings) return;
     setSavingSettings(true);
     try {
@@ -307,13 +302,14 @@ export function SettingsModal({
               </div>
             </div>
 
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8 }}>
             {harnesses.map(({ kind, label, info }) => {
               const models = info?.models ?? [];
               const current = defaultModels[kind] ?? '';
               if (!models.length && !current) return null;
               return (
                 <label key={kind} className="tf-settings-field">
-                  <span className="tf-settings-label">{label} 默认模型</span>
+                  <span className="tf-settings-label" style={{ fontSize: 'var(--text-caption)' }}>{label} 默认模型</span>
                   <select
                     className="tf-select tf-mono"
                     disabled={settingsBusy}
@@ -337,6 +333,25 @@ export function SettingsModal({
                 </label>
               );
             })}
+
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 14px', fontSize: 'var(--text-caption)' }}>
+            {([
+              ['claudeSandbox', 'Claude 沙箱：只能改目标目录', '限制 Claude Code 节点只能写目标工作目录，联网不受限。关闭后可写任意位置。'],
+              ['claudeUserConfig', 'Claude 加载个人配置', '加载你自己的 hooks、插件、MCP、全局说明和自动记忆，会增加 Token 用量。项目内的配置始终加载。'],
+            ] as const).map(([key, label, title]) => (
+              <label key={key} title={title} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <input
+                  type="checkbox"
+                  disabled={settingsBusy || !health?.settings}
+                  checked={health?.settings?.[key] ?? false}
+                  onChange={(e) => void handleSaveSettings({ [key]: e.target.checked })}
+                />
+                <span>{label}</span>
+              </label>
+            ))}
+            </div>
           </section>
 
           {goal && (

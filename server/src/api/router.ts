@@ -9,7 +9,7 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  REASONING_EFFORTS, type Edge, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort, type Run, type SessionEvent,
+  isHarness, REASONING_EFFORTS, type Edge, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort, type Run, type SessionEvent,
 } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
 import {
@@ -352,13 +352,16 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             return sendError(res, 400, 'defaultModels must be an object');
           }
           for (const [k, v] of Object.entries(body.defaultModels)) {
-            if (k !== 'codex' && k !== 'agy') {
+            if (!isHarness(k)) {
               return sendError(res, 400, `Invalid harness in defaultModels: ${k}`);
             }
             if (v !== null && v !== undefined && typeof v !== 'string') {
               return sendError(res, 400, `defaultModels.${k} must be a string or null`);
             }
           }
+        }
+        for (const key of ['claudeSandbox', 'claudeUserConfig'] as const) {
+          if (body[key] !== undefined && typeof body[key] !== 'boolean') return sendError(res, 400, `${key} must be a boolean`);
         }
         const settings = store.updateSettings(body);
         const harnesses = await runner.detectHarnesses(settings);
@@ -369,7 +372,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       // GET /api/native-sessions
       if (method === 'GET' && pathname === '/api/native-sessions') {
         const harness = url.searchParams.get('harness') || 'all';
-        if (harness !== 'all' && harness !== 'agy' && harness !== 'codex') return sendError(res, 400, 'Invalid harness');
+        if (harness !== 'all' && !isHarness(harness)) return sendError(res, 400, 'Invalid harness');
         const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || '50')));
         if (!Number.isFinite(limit)) return sendError(res, 400, 'Invalid limit');
         const sessions = await runner.listNativeSessions({ harness, limit });
@@ -568,7 +571,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const taskId = body.taskId || store.listTasks(goalId)[0]?.id || store.createTask({ goalId, title: '主线任务' }).id;
             const created = store.createPoint({
               goalId, taskId, title, prompt,
-              harness: body.harness === 'agy' ? 'agy' : 'codex',
+              harness: isHarness(body.harness) ? body.harness : 'codex',
               model: body.model ?? null, lockedByHuman: body.lockedByHuman,
               dependsOn: body.dependsOn, insertBefore: body.insertBefore, spawnedByRunId: run?.id,
             });
@@ -906,7 +909,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             modeParam === 'fresh' || modeParam === 'resume' ? modeParam : 'auto';
           const harnessParam = url.searchParams.get('harness');
           const harness: HarnessKind =
-            harnessParam === 'codex' || harnessParam === 'agy' ? harnessParam : existing.harness;
+            isHarness(harnessParam) ? harnessParam : existing.harness;
           const inheritFromPointId = url.searchParams.get('inheritFromPointId');
           const inheritStrategy = url.searchParams.get('inheritStrategy') ?? undefined;
           if (!validInheritStrategy(inheritStrategy)) {
@@ -925,6 +928,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             mode,
             inheritFromPointId,
             inheritStrategy,
+            claudeUserConfig: store.getSettings().claudeUserConfig,
           });
           sendJson(res, 200, plan);
           return;

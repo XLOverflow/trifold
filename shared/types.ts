@@ -1,7 +1,12 @@
 // Trifold canonical shared contract — Occam's Razor V0.2:
 // Four primitives (Goal, Task, Point, Edge), one edge relation, one unified Point brief + human lock.
 
-export type HarnessKind = 'codex' | 'agy';
+export const HARNESSES = ['codex', 'agy', 'claude'] as const;
+export type HarnessKind = (typeof HARNESSES)[number];
+
+export function isHarness(value: unknown): value is HarnessKind {
+  return (HARNESSES as readonly unknown[]).includes(value);
+}
 
 export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
@@ -9,6 +14,10 @@ export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 export interface TrifoldSettings {
   defaultEffort: ReasoningEffort;
   defaultModels: Partial<Record<HarnessKind, string>>;
+  /** Confine Claude Code workers to the Goal folder. Codex always is; AGY has no equivalent here. */
+  claudeSandbox: boolean;
+  /** Load the user's own Claude Code hooks, plugins, MCP servers and instructions into workers. */
+  claudeUserConfig: boolean;
 }
 
 export type PointStatus =
@@ -352,6 +361,7 @@ export interface TrifoldSseEvent {
     | 'graph.changed'
     | 'run.started'
     | 'run.event'
+    | 'run.delta'
     | 'run.completed'
     | 'session.cross_read'
     | 'heartbeat';

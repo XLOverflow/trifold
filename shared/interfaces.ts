@@ -138,6 +138,8 @@ export interface EventBusLike {
 export interface UpdateSettingsInput {
   defaultEffort?: ReasoningEffort;
   defaultModels?: Partial<Record<HarnessKind, string | null>>;
+  claudeSandbox?: boolean;
+  claudeUserConfig?: boolean;
 }
 
 export interface StoreLike {

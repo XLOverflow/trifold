@@ -156,12 +156,14 @@ export function getStatusPresentation(
   }
 }
 
+const harnessNames: Record<HarnessKind, string> = { codex: 'Codex', agy: 'AGY', claude: 'Claude' };
+
 export function getHarnessShortName(harness: HarnessKind): string {
-  return harness === 'codex' ? 'Codex' : 'AGY';
+  return harnessNames[harness];
 }
 
 export function getHarnessDisplayName(harness: HarnessKind): string {
-  return harness === 'codex' ? 'Codex' : 'AGY';
+  return harness === 'claude' ? 'Claude Code' : harnessNames[harness];
 }
 
 /**

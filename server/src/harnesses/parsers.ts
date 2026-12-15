@@ -11,6 +11,8 @@ interface Frame {
   usage?: RunUsage;
   step?: { index: number; done: boolean };
   failure?: string;
+  /** Live answer text. Empty for output that is not answer text, such as thinking. */
+  delta?: string;
 }
 
 function object(value: unknown): Row {
@@ -30,6 +32,8 @@ function text(value: unknown): string {
   if (Array.isArray(value)) return value.map(text).filter(Boolean).join('\n');
   if (typeof value === 'string') return value;
   if (value == null) return '';
+  // Do not store base64 image data as event text.
+  if (object(value).type === 'image') return '[image]';
   return string(object(value).text) || JSON.stringify(value);
 }
 
@@ -309,6 +313,76 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
   return { events: [] };
 }
 
+function claudeUsage(row: Row): RunUsage | undefined {
+  const counts = usage(row);
+  if (!counts) return;
+  // total_cost_usd covers the whole session, including the turns before a resume or fork.
+  delete counts.costUsd;
+  if (row.model_usage_since_last_result) {
+    // Unlike usage, this includes subagents. It is empty when an earlier result already counted the turn.
+    for (const key of ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const) delete counts[key];
+    const models = Object.values(object(row.model_usage_since_last_result)).map(object);
+    for (const model of models) {
+      const { ttftMs, durationMs, ...own } = usage({ usage: model, cost_usd: model.costUSD }) ?? {};
+      for (const key of Object.keys(own) as (keyof typeof own)[]) counts[key] = (counts[key] ?? 0) + own[key]!;
+    }
+    // A partial cost would look like the full price.
+    if (models.some(model => finiteNumber(model.costUSD) === undefined)) delete counts.costUsd;
+  }
+  // Input excludes cache reads and writes here, unlike the other harnesses.
+  if (counts.inputTokens !== undefined) {
+    counts.inputTokens += (counts.cachedInputTokens ?? 0) + (counts.cacheWriteTokens ?? 0);
+  }
+  return counts;
+}
+
+export function parseClaudeStreamLine(line: string, now = new Date().toISOString()): Frame {
+  const row = decode(line);
+  const blocks = object(row.message).content;
+  switch (row.type) {
+    case 'system':
+      // User hooks also emit system rows. Only init describes the session.
+      if (row.subtype !== 'init') break;
+      return { sessionId: string(row.session_id) || undefined, events: [event(now, 'system', 'Claude Code', row.model)] };
+    case 'assistant':
+      // The result row reports API errors. Do not also record them as an answer.
+      if (row.is_api_error_message || !Array.isArray(blocks)) break;
+      return { events: blocks.map(object).flatMap((block): Event[] => {
+        const name = string(block.name);
+        switch (block.type) {
+          // A subagent's text is not this Point's answer.
+          case 'text': return string(block.text) && !row.parent_tool_use_id
+            ? [event(now, 'message', 'Claude Code', block.text)] : [];
+          case 'thinking': return string(block.thinking) ? [event(now, 'thinking', 'Thinking', block.thinking)] : [];
+          case 'tool_use': return [{ ...event(now, 'tool_call', name, block.input, 'running'), toolName: name }];
+        }
+        return [];
+      }) };
+    case 'stream_event': {
+      const { type, delta } = object(row.event);
+      if (type !== 'content_block_delta' || row.parent_tool_use_id) break;
+      return { events: [], delta: string(object(delta).text) };
+    }
+    case 'user':
+      if (!Array.isArray(blocks)) break;
+      return { events: blocks.map(object).filter(block => block.type === 'tool_result')
+        .map(block => event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')) };
+    case 'result': {
+      const counts = claudeUsage(row);
+      if (row.is_error) {
+        const failure = string(row.result) || text(row.errors) || 'Claude Code error';
+        return { usage: counts, failure, events: [event(now, 'error', 'Claude Code error', failure, 'error')] };
+      }
+      const finalMessage = string(row.result);
+      return { finalMessage, usage: counts, events: [
+        ...(finalMessage ? [event(now, 'message', 'Claude Code', finalMessage, 'ok')] : []),
+        event(now, 'usage', 'Turn completed', row.usage, 'ok'),
+      ] };
+    }
+  }
+  return { events: [] };
+}
+
 function readTranscriptText(filePath: string): string {
   const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
@@ -483,6 +557,36 @@ export function parseAgyNativeTranscript(filePath: string): SessionEvent[] {
       }
     }
     return events;
+  });
+}
+
+/** Claude Code transcripts also hold account, request and hook records. Read only the conversation itself. */
+export function claudeMessage(row: Row): Row | null {
+  if ((row.type !== 'user' && row.type !== 'assistant') || row.isMeta || row.isSidechain || row.isApiErrorMessage) return null;
+  return object(row.message);
+}
+
+export function parseClaudeNativeTranscript(filePath: string): SessionEvent[] {
+  return nativeEvents(filePath, (row, now) => {
+    const message = claudeMessage(row);
+    if (!message) return [];
+    const blocks = Array.isArray(message.content) ? message.content.map(object) : [{ type: 'text', text: message.content }];
+    // One message can hold several text blocks. Keep them together, because a Point takes its brief from one event.
+    const texts = blocks.filter(block => block.type === 'text');
+    let body = texts.map(block => string(block.text)).filter(Boolean).join('\n\n');
+    // The CLI adds its own reminders to user turns.
+    if (row.type === 'user') body = body.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+    return blocks.flatMap((block): Event[] => {
+      const name = string(block.name);
+      switch (block.type) {
+        case 'text': return body && block === texts[0]
+          ? [row.type === 'user' ? event(now, 'user', 'User', body) : event(now, 'message', 'Claude Code', body)] : [];
+        case 'thinking': return string(block.thinking) ? [event(now, 'thinking', 'Thinking', block.thinking)] : [];
+        case 'tool_use': return [{ ...event(now, 'tool_call', name, block.input), toolName: name }];
+        case 'tool_result': return [event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')];
+      }
+      return [];
+    });
   });
 }
 

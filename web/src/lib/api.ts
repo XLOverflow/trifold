@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { MovePointInput, MovePointResult, UpdateGoalInput } from '../../../shared/interfaces.ts';
+import type { MovePointInput, MovePointResult, UpdateGoalInput, UpdateSettingsInput } from '../../../shared/interfaces.ts';
 import type {
   CommitOrganizedGoalsResult,
   Edge,
@@ -86,10 +86,7 @@ export function fetchHealth(opts?: { refresh?: boolean }): Promise<HealthRespons
   return requestJson<HealthResponse>(opts?.refresh ? '/api/health?refresh=true' : '/api/health');
 }
 
-export function updateSettings(body: {
-  defaultEffort?: ReasoningEffort;
-  defaultModels?: Partial<Record<HarnessKind, string | null>>;
-}): Promise<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }> {
+export function updateSettings(body: UpdateSettingsInput): Promise<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }> {
   return requestJson<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }>(
     '/api/settings',
     {
@@ -481,6 +478,7 @@ const NAMED_SSE_EVENTS: TrifoldSseEvent['type'][] = [
   'graph.changed',
   'run.started',
   'run.event',
+  'run.delta',
   'run.completed',
   'session.cross_read',
   'heartbeat',

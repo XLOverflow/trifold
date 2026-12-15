@@ -22,8 +22,15 @@ function hasContextReason(reason: string | null | undefined, token: string): boo
   }));
 }
 
-export function isTrifoldSkillInstalled(cwd = process.cwd(), homeDir = homedir()): boolean {
-  return [join(homeDir, '.agents'), join(cwd, '.agents'), cwd].some((root) => {
+export function isTrifoldSkillInstalled(
+  cwd = process.cwd(), homeDir: string | null = homedir(), harness: HarnessKind = 'codex',
+): boolean {
+  // Claude Code loads skills only from .claude directories.
+  const roots = harness === 'claude'
+    ? [homeDir && join(homeDir, '.claude'), join(cwd, '.claude')]
+    : [homeDir && join(homeDir, '.agents'), join(cwd, '.agents'), cwd];
+  return roots.some((root) => {
+    if (!root) return false;
     const path = join(root, 'skills', 'trifold', 'SKILL.md');
     try {
       return statSync(path, { throwIfNoEntry: false })?.isFile();
@@ -41,7 +48,7 @@ function freshToolHint(skillInstalled: boolean, upstreams: UpstreamContextItem[]
     '\nReply directly (stream_extract). Trifold CLI (node "$TRIFOLD_CLI"):',
     "ask-human --question '...' [--options 'A|B'] for decisions;",
     "optional commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2'] only for structured results.",
-    canRead && 'read-session <pointId> --level card|index|slice [--event-index N] [--query ...] [--max-chars N]',
+    canRead && 'read-session <upstream pointId> --level card|index|slice [--event-index N] [--query ...] [--max-chars N]',
   ].filter(Boolean).join(' ');
 }
 
@@ -205,6 +212,8 @@ export function planPointContext(args: {
   inheritStrategy?: InheritStrategy;
   extraInstruction?: string;
   skillInstalled?: boolean;
+  /** Without it, Claude Code workers do not load Skills from the home folder. */
+  claudeUserConfig?: boolean;
 }): PointContextPlan {
   const {
     goal,
@@ -259,7 +268,7 @@ export function planPointContext(args: {
       } else if (inheritStrategy === 'append' || (inheritStrategy === 'auto' && singleLine)) {
         sessionStrategy = 'append_upstream';
         inheritBase = chosen;
-      } else if (harness === 'codex') {
+      } else if (harness !== 'agy') {
         sessionStrategy = 'fork_upstream';
         inheritBase = chosen;
       } else {
@@ -394,7 +403,9 @@ export function planPointContext(args: {
       (failure.status === 'interrupted'
         ? `\nRecovery: run ${failure.id} interrupted (${failure.error ?? 'process stopped'}). Check prior turns and the current workspace, then continue from where it stopped without redoing completed work.`
         : `\nRecovery: run ${failure.id} failed: ${failure.error ?? 'no error recorded'}. Diagnose the cause before retrying.`),
-    needsTrifoldContext && freshToolHint(args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd), upstreams),
+    needsTrifoldContext && freshToolHint(args.skillInstalled ?? isTrifoldSkillInstalled(
+      goal.cwd, harness === 'claude' && !args.claudeUserConfig ? null : undefined, harness,
+    ), upstreams),
   ]
     .filter(Boolean)
     .join('\n');

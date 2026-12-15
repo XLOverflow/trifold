@@ -16,11 +16,11 @@ All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), 
 #### Health, Events & Native Sessions
 | Method & Path | Query / Body | Response & Semantics |
 | --- | --- | --- |
-| `GET /api/health` | — | `200 { ok: true, harnesses: HarnessStatus[], settings: TrifoldSettings, dataDir, activeRunCount: number, activeRunGoalIds: string[] }` — live binary detection (`codex`, `agy`), discovered local models, and persisted settings (`defaultEffort` defaults to `'high'`). The count includes all live runs across Goals, even if a Run record is missing. The list contains sorted, distinct Goal IDs from available records. |
-| `GET /api/settings` | — | `200 { settings: TrifoldSettings }` (`defaultEffort: "low"\|"medium"\|"high"\|"xhigh"`, `defaultModels: { codex?, agy? }`). |
-| `PATCH /api/settings` | `{ defaultEffort?, defaultModels?: { codex?: string\|null, agy?: string\|null } }` | `200 { settings, harnesses }`. Persists runtime defaults in SQLite (`null` clears a harness default model back to CLI auto-default). |
-| `GET /api/events` | `?goalId=<id>` (optional) | `text/event-stream` SSE. Immediate `heartbeat` frame, then 15s keepalive. Event `type`: `graph.changed`, `run.started`, `run.event`, `run.completed`, `session.cross_read`, `heartbeat`. |
-| `GET /api/native-sessions` | `?harness=all\|codex\|agy&limit=50` (defaults: `all`, `50`; limit clamped to `1..1000`) | `200 { sessions: NativeSessionSummary[] }` with import eligibility, Codex `.jsonl`/`.jsonl.zst` and `state_*.sqlite` metadata, Antigravity `conversation_summaries.db` workspace metadata, and existing Goal bindings (skips internal subagents and Trifold internal planner runs). |
+| `GET /api/health` | — | `200 { ok: true, harnesses: HarnessStatus[], settings: TrifoldSettings, dataDir, activeRunCount: number, activeRunGoalIds: string[] }` — live binary detection (`codex`, `agy`, `claude`), discovered local models, and persisted settings (`defaultEffort` defaults to `'high'`). The count includes all live runs across Goals, even if a Run record is missing. The list contains sorted, distinct Goal IDs from available records. |
+| `GET /api/settings` | — | `200 { settings: TrifoldSettings }` (`defaultEffort: "low"\|"medium"\|"high"\|"xhigh"`, `defaultModels: { codex?, agy?, claude? }`, `claudeSandbox: boolean`, `claudeUserConfig: boolean`). |
+| `PATCH /api/settings` | `{ defaultEffort?, defaultModels?: { codex?: string\|null, agy?: string\|null, claude?: string\|null }, claudeSandbox?, claudeUserConfig? }` | `200 { settings, harnesses }`. Persists runtime defaults in SQLite (`null` clears a harness default model back to CLI auto-default). |
+| `GET /api/events` | `?goalId=<id>` (optional) | `text/event-stream` SSE. Immediate `heartbeat` frame, then 15s keepalive. Event `type`: `graph.changed`, `run.started`, `run.event`, `run.delta`, `run.completed`, `session.cross_read`, `heartbeat`. `run.delta` carries a chunk of live answer text (AGY and Claude Code) and is not stored; the next `run.event` replaces it. |
+| `GET /api/native-sessions` | `?harness=all\|codex\|agy\|claude&limit=50` (defaults: `all`, `50`; limit clamped to `1..1000`) | `200 { sessions: NativeSessionSummary[] }` with import eligibility, Codex `.jsonl`/`.jsonl.zst` and `state_*.sqlite` metadata, Antigravity `conversation_summaries.db` workspace metadata, top-level Claude Code transcripts, and existing Goal bindings (skips internal subagents and Trifold internal planner runs). |
 | `POST /api/native-sessions/organize` | `{ sessions: OrganizeSessionItem[], mode?, harness?, model? }` | `200 { plan: OrganizeSessionsPlan, digests: NativeSessionSummary[] }` — preview only. |
 | `POST /api/native-sessions/commit-goals` | `{ goals: OrganizedGoalDraft[], sessions: OrganizeSessionItem[] }` | `201 CommitOrganizedGoalsResult` — one transaction for the entire batch. |
 | `POST /api/system/pick-directory` | `{ initialPath? }` | `200 { path, cancelled }` via native OS folder picker (`501` if unavailable in headless/unsupported environment). |
@@ -34,7 +34,7 @@ For both POST requests, send **1–50** items as `{ harness, sessionId, path, ti
 **Preview.** Each digest reads at most the first 32 KiB and last 64 KiB of a transcript. Inspect `plan.goals` and `plan.warnings` before writing anything.
 
 - `mode: "deterministic"` (default) uses no model. Each normalized directory becomes a Goal with one Task ordered by `startedAt` or, if unavailable, `updatedAt`. Unknown directories form a separate group using the server working directory. Chronology alone creates no edges.
-- `mode: "ai"` invokes a read-only planner (potentially billable; `harness` defaults to `codex`, or choose `agy`; optional `model`). Only L0 fields enter the prompt: `sessionId`, `harness`, `cwd`, `startedAt`, `updatedAt`, `title` (120 characters), `firstPrompt` (300) and `lastSummary` (400). These excerpts can contain sensitive text. The planner receives neither the transcript file path nor the full event log. It can suggest up to two follow-ups per Task but cannot select an existing target Goal. On planner failure, timeout (90 seconds) or invalid JSON, expect `502` and retry the preview in deterministic mode.
+- `mode: "ai"` invokes a read-only planner (potentially billable; `harness` defaults to `codex`, or choose `agy` or `claude`; optional `model`). Only L0 fields enter the prompt: `sessionId`, `harness`, `cwd`, `startedAt`, `updatedAt`, `title` (120 characters), `firstPrompt` (300) and `lastSummary` (400). These excerpts can contain sensitive text. The planner receives neither the transcript file path nor the full event log. It can suggest up to two follow-ups per Task but cannot select an existing target Goal. On planner failure, timeout (90 seconds) or invalid JSON, expect `502` and retry the preview in deterministic mode.
 
 **Review.** A Goal draft contains `title`, `cwd`, optional `description` and `tasks`. Each Task has a `title`, optional `description`, and `sessionIds`. Optional `edges: [{ from, to }]` use session IDs: the destination builds on the source. Optional `followUps: [{ title, prompt, dependsOn? }]` require nonblank text; `dependsOn` lists session IDs in the same Goal. References may cross Tasks, never Goals.
 
@@ -87,7 +87,7 @@ Each affected Goal receives a `graph.changed` event after commit. Moving a Point
 
 Allowed `GraphPatchOp` union (`server/src/core/graph.ts`):
 - `{ op: "create_task", title, tempId?, description? }`
-- `{ op: "create_point", taskId, title, prompt, tempId?, harness?: "codex"|"agy", model?, dependsOn?: string[] }`
+- `{ op: "create_point", taskId, title, prompt, tempId?, harness?: "codex"|"agy"|"claude", model?, dependsOn?: string[] }`
 - `{ op: "update_point", pointId, title?, prompt?, harness?, model? }` — **human lock rule**: if `point.lockedByHuman === true`, `title` and `prompt` are silently ignored; `harness`/`model` updates still apply and trigger version bump + stale propagation.
 - `{ op: "add_edge", fromPointId, toPointId }`
 
@@ -96,7 +96,7 @@ Allowed `GraphPatchOp` union (`server/src/core/graph.ts`):
 | --- | --- | --- |
 | `POST /api/goals/:goalId/run-ready` | `{ includeStale?: boolean, maxConcurrency?: number }` | `200 { startedRuns: Run[], skippedPointIds: string[] }`. Defaults: `includeStale: false`, `maxConcurrency: 3`. Starts ready points (`pending`, plus `stale` if `includeStale`) whose direct upstreams are ALL `done`, capped by `maxConcurrency - currentActiveInGoal`. |
 | `POST /api/points/:pointId/fork` | `{ title?, prompt?, harness?, model? }` | `201 { point, edges }`. Copies `taskId`, incoming dependency edges, and `lockedByHuman`. Default title: `<title> (alternative)`. |
-| `GET /api/points/:pointId/context` | `?mode=auto\|fresh\|resume&harness=codex\|agy&inheritFromPointId=<id>&inheritStrategy=auto\|append\|fork` | `200 PointContextPlan`. Dry-run preview of session inheritance strategy, cache attempt, sync deltas, upstream delivery modes, and exact `compiledPrompt`. Invalid `inheritStrategy` returns 400. |
+| `GET /api/points/:pointId/context` | `?mode=auto\|fresh\|resume&harness=codex\|agy\|claude&inheritFromPointId=<id>&inheritStrategy=auto\|append\|fork` | `200 PointContextPlan`. Dry-run preview of session inheritance strategy, cache attempt, sync deltas, upstream delivery modes, and exact `compiledPrompt`. Invalid `inheritStrategy` returns 400. |
 | `POST /api/points/:pointId/run` | `{ mode?: "auto"\|"fresh"\|"resume", harness?, model?, effort?, inheritFromPointId?, inheritStrategy?: "auto"\|"append"\|"fork", extraInstruction? }` | `200 { run, point }`. Invalid `inheritStrategy` returns 400 before dispatch. Fails if point is already running or if `mode: "resume"` has no matching `nativeSessionId` for the selected harness. `effort` defaults to `settings.defaultEffort` (`'high'`). |
 | `POST /api/points/:pointId/stop` | — | `200 { ok: true, point }`. Sends `SIGTERM` to detached process group (`-pid`), escalates to `SIGKILL` after 3s. Marks run `stopped`; reverts `running` point to prior `stale` or `pending`. |
 | `POST /api/points/:pointId/answer` | `{ answer, rerunPoint?: boolean }` | `200 { point, staledPointIds, run? }`. Appends decision to `prompt` and `conclusion` (`source: "human_edit"`), sets `lockedByHuman: true`, clears `pendingQuestion`/`staleReason`, bumps `version`, propagates `stale` downstream. If `rerunPoint: true`, immediately starts run (`resume` if `nativeSessionId` exists else `fresh`, delivered via updated `prompt` or `[SYNC DELTA]`); else sets status `done`. |
@@ -116,7 +116,7 @@ Always inspect `GET /api/points/:id/context` before triggering sensitive or expe
 
 In auto mode, `planPointContext` considers direct upstreams with the selected harness and a native session. It prefers an eligible `inheritFromPointId`, otherwise the same Task first, then most recently updated. Apply the first matching row to this candidate:
 
-| Condition | Codex `sessionStrategy` | AGY `sessionStrategy` |
+| Condition | Codex / Claude Code `sessionStrategy` | AGY `sessionStrategy` |
 | --- | --- | --- |
 | No candidate or session already claimed | `fresh` | `fresh` |
 | `inheritStrategy=append` | `append_upstream` | `append_upstream` |
@@ -126,7 +126,7 @@ In auto mode, `planPointContext` considers direct upstreams with the selected ha
 
 **Isolation.** A session is claimed if any other Point in the Goal besides the candidate and current Point has the same native session ID. This includes ancestors: if A and B share a thread after A → B, C cannot inherit B's thread while A retains that ID. Even an explicit fork would copy the additional turns. The planner falls back to `fresh` + `card_and_read` rather than choosing another candidate. Count all outgoing edges, not just ready siblings. Forced append bypasses topology, not the claim check; do not schedule concurrent appends to one thread.
 
-**Execution.** Append uses `codex exec resume <upstreamId> -` or `agy --conversation <upstreamId> ...` and writes to the same thread, allowing immediate prefix reuse. Fork uses `codex exec fork <upstreamId> -` and leaves the original thread unchanged; reuse in the new thread is measured independently. Self-resume targets the Point's own ID. All three set `kvCacheAttempted: true` and use persisted `Run.mode: "resume"` with valid IDs; `fresh` sets it to false and uses `Run.mode: "fresh"`.
+**Execution.** Append uses `codex exec resume <upstreamId> -`, `agy --conversation <upstreamId> ...` or `claude -p --resume <upstreamId> ...` and writes to the same thread, allowing immediate prefix reuse. Fork uses `codex exec fork <upstreamId> -` or `claude -p --resume <upstreamId> --fork-session ...` and leaves the original thread unchanged; reuse in the new thread is measured independently. Self-resume targets the Point's own ID. All three set `kvCacheAttempted: true` and use persisted `Run.mode: "resume"` with valid IDs; `fresh` sets it to false and uses `Run.mode: "fresh"`.
 
 **History vs preview.** Read `Run.sessionStrategy` for the strategy used at launch. For legacy runs and native imports it is `null`: report only the coarse `Run.mode` (fresh or inheritance/resume). Never infer history from a new context preview. The drawer's mode selector applies to the next manual run only.
 
@@ -152,6 +152,7 @@ Upstream delivery mode (`UpstreamContextItem.delivery`) for each direct upstream
 Harness invocation flags (`server/src/harnesses/runner.ts`):
 - **Codex worker**: fresh, fork and resume pass `-m <model>` for a non-default model, `--json`, and `-c` settings for approval policy (`never`), sandbox (`workspace-write`), network access and reasoning effort. Fresh and fork pass `--skip-git-repo-check`; fresh also passes `-C <cwd>`. Prompts arrive on stdin. Resume retries without `--json` only when the CLI rejects that flag before producing session output.
 - **AGY worker**: `agy --output-format stream-json [--model <model>] [--effort <effort>] --mode auto --dangerously-skip-permissions [--conversation <id>] -p=<prompt>` (passes `--effort <effort>` by default unless the selected model already encodes a tier suffix and no explicit per-run `effort` override was given).
+- **Claude Code worker**: `claude -p --output-format stream-json --verbose [--model <model>] --effort <effort> --include-partial-messages --permission-mode bypassPermissions [--settings <JSON>] [--setting-sources project,local] [--resume <id> [--fork-session]]`, with the prompt on stdin. It never asks for permission. `claudeSandbox` (default on for macOS, off elsewhere) confines shell commands and the built-in file tools to `goal.cwd`, with network access, and fails the run if the sandbox cannot start. It does not cover project hooks or MCP servers. On Linux the sandbox has its own loopback, so workers cannot call the Trifold API from it. `claudeUserConfig` (default off) loads the user's own hooks, plugins, MCP servers, instructions and automatic memory; project ones always load if the folder is trusted in Claude Code. Planning disables all tools, hooks and session persistence. Claude Code reports `input_tokens` without cache reads and writes; the parser adds them so `Run.usage.inputTokens` has the same meaning for every harness. Its `total_cost_usd` covers the whole session, so `Run.usage` sums `model_usage_since_last_result`, which includes subagents, over every result row of the run. Without that field, tokens come from `usage` and the cost stays absent. Transcript import keeps only user and assistant messages, tool calls and results; it skips account, hook and subagent records.
 
 ### 1.3 Operator Execution Pattern (Parallel Waves & Gates)
 
@@ -196,9 +197,9 @@ Use Node 24 on a host where the chosen CLIs are authenticated and can persist an
 node scripts/bench-kv-cache.mjs --harness all --trials 1 --effort low --json
 ```
 
-- Choose `codex`, `agy` or `all`; effort is `low`, `medium` or `high`. Omit `--json` for tables. For an offline wiring check, run `node --experimental-strip-types --test --test-name-pattern="KV benchmark" tests/harnesses.test.ts` (synthetic data only).
+- Choose `codex`, `agy`, `claude` or `all`; effort is `low`, `medium` or `high`. `--model ID` overrides the CLI default, so use it with one harness. Omit `--json` for tables. For an offline wiring check, run `node --experimental-strip-types --test --test-name-pattern="KV benchmark" tests/harnesses.test.ts` (synthetic data only).
 - Each harness starts each trial with one excluded warmup containing a deterministic lookup table. Sibling Points solve the same two-key lookup. Fresh receives the table in the Goal description; inherited runs use the warmup prefix. Each strategy is previewed and requested explicitly. Unexpected strategy or run mode aborts the comparison. When a successful inherited run reports a session ID, the script also checks that fork changed it and append retained it, without printing IDs.
-- **Codex:** `fresh` → `fork_upstream` → `append_upstream`. Fork copies the clean warmup before append mutates it. **AGY:** `fresh` → `append_upstream`. Fresh means a new session, not a cold provider cache. Fixed ordering protects the source thread but does not control for backend cache warming or load.
+- **Codex and Claude Code:** `fresh` → `fork_upstream` → `append_upstream`. Fork copies the clean warmup before append mutates it. **AGY:** `fresh` → `append_upstream`. Fresh means a new session, not a cold provider cache. Fixed ordering protects the source thread but does not control for backend cache warming or load.
 - A failed warmup or missing native session skips that harness's trial. A sample passes only if both Run and Point finish `done` and the trimmed conclusion exactly matches the expected answer. Any missing or failed sample yields exit code 1.
 - `samples` records run IDs, timestamps, answers, status, input and cached token counts, hit rate, TTFT, duration and cost. Only recognized answer formats are printed. `summary` gives pass rate over attempts plus arithmetic means and observation counts for **passed** samples. Missing values remain `null`, not zero. Hit rate is cached/input only for positive input and cached counts in [0, input]. Cost is reported only when provided.
 - Runner TTFT is elapsed time from first spawn to the first non-system event, including a tool, reasoning or error event, **not** necessarily first visible answer text. Duration includes CLI retries and exit. Compare complete successful trials within one harness; do not count failed fast exits as speedups. Repeat with the same model configuration and multiple trials before drawing conclusions.
@@ -214,9 +215,10 @@ node scripts/bench-kv-cache.mjs --harness all --trials 1 --effort low --json
 ```bash
 trifold install-skill                           # ~/.agents/skills/trifold/SKILL.md
 node bin/trifold.mjs install-skill --dir .agents/skills/trifold
+node bin/trifold.mjs install-skill --dir .claude/skills/trifold     # Claude Code
 ```
 
-`--dir` names the directory **containing** `SKILL.md`; installation creates the directory and replaces that file. The compiler checks the default home path, `<goal.cwd>/.agents/skills/trifold/SKILL.md` and `<goal.cwd>/skills/trifold/SKILL.md`. A custom path outside these locations is not detected. File presence does not guarantee that a particular agent loaded the Skill.
+`--dir` names the directory **containing** `SKILL.md`; installation creates the directory and replaces that file. The compiler checks the default home path, `<goal.cwd>/.agents/skills/trifold/SKILL.md` and `<goal.cwd>/skills/trifold/SKILL.md`. For Claude Code Points it checks `<goal.cwd>/.claude/skills/trifold/SKILL.md` instead, plus `~/.claude/skills/trifold/SKILL.md` when `claudeUserConfig` is on. A custom path outside these locations is not detected. File presence does not guarantee that a particular agent loaded the Skill.
 
 Only fresh prompts and imported prefixes get tool hints. If the Skill is detected, no CLI syntax is injected; a `card_and_read` input adds just a short Skill reminder. Otherwise a single fallback line explains direct replies, `ask-human` and optional `commit`, adding `read-session` only for `card_and_read`. Tests can set `planPointContext({ ..., skillInstalled: true })` or `false` independently of the host.
 
@@ -241,7 +243,7 @@ node "$TRIFOLD_CLI" read-session <pointId> --event-index I [--max-chars N] [--in
 
 # 3. Dynamically spawn a child/follow-up Point in a Task
 #    Add incoming and outgoing edges without removing existing dependencies.
-node "$TRIFOLD_CLI" spawn-point --task <taskId> --title '...' --prompt '...' [--harness codex|agy] [--depends-on id1,id2] [--insert-before id3,id4]
+node "$TRIFOLD_CLI" spawn-point --task <taskId> --title '...' --prompt '...' [--harness codex|agy|claude] [--depends-on id1,id2] [--insert-before id3,id4]
 
 # 4. Add a directed dependency edge (toPoint builds on fromPoint; fails 409 on cycle/duplicate)
 node "$TRIFOLD_CLI" link <fromPointId> <toPointId>
@@ -291,7 +293,7 @@ MCP shares the exact `tools` registry and `callTool` dispatcher in `bin/trifold.
 | --- | --- | --- | --- |
 | `trifold_graph` | — | `goalId: string` | `TRIFOLD_API_URL` (opt), `TRIFOLD_GOAL_ID` (opt) |
 | `trifold_read_session` | `pointId: string` | `level: "card"\|"index"\|"slice"`, `from: int >= 0`, `limit: int 1..200`, `query: string`, `maxChars: int >= 1`, `eventIndex: int >= 0`, `includeRaw: boolean` | `TRIFOLD_POINT_ID` (opt, records cross-read if set) |
-| `trifold_spawn_point` | `taskId`, `title`, `prompt` | `goalId`, `harness: "codex"\|"agy"`, `dependsOn: string[]`, `insertBefore: string[]` | `TRIFOLD_GOAL_ID` (opt; auto-resolved via `taskId`) |
+| `trifold_spawn_point` | `taskId`, `title`, `prompt` | `goalId`, `harness: "codex"\|"agy"\|"claude"`, `dependsOn: string[]`, `insertBefore: string[]` | `TRIFOLD_GOAL_ID` (opt; auto-resolved via `taskId`) |
 | `trifold_link_points` | `fromPointId`, `toPointId` | `goalId` | `TRIFOLD_GOAL_ID` (opt; auto-resolved via `fromPointId`) |
 | `trifold_ask_human` | `question: string` | `options: string[]` | `TRIFOLD_POINT_ID`, `TRIFOLD_RUN_ID` (**required**) |
 | `trifold_commit` | `summary: string` | `artifacts: string[]`, `highlights: string[]` | `TRIFOLD_POINT_ID`, `TRIFOLD_RUN_ID` (**required**) |
@@ -312,7 +314,7 @@ When Trifold orchestrates agents that edit Trifold's own repository (`goal.cwd` 
 
 ### 3.1 Strict Disjoint File Ownership for Parallel Points
 
-Parallel Points under one `goal.cwd` share a single git working tree (`codex --sandbox workspace-write` / `agy --dangerously-skip-permissions`). Concurrent edits to the same file cause silent overwrites and merge corruption.
+Parallel Points under one `goal.cwd` share a single git working tree (`codex --sandbox workspace-write` / `agy --dangerously-skip-permissions` / `claude --permission-mode bypassPermissions`). Concurrent edits to the same file cause silent overwrites and merge corruption.
 
 1. Partition work across parallel Points by **strictly disjoint file/directory allowlists** (e.g., Point A owns `.github/workflows/**`; Point B owns `AGENTS.md` + `docs/agent-playbook.md`; Point C owns `web/**`).
 2. State `EXCLUSIVE FILE OWNERSHIP: ONLY create/edit <paths> (do NOT touch <other paths>!)` explicitly in every parallel Point's `prompt`, and set `lockedByHuman: true`.

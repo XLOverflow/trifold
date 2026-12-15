@@ -11,12 +11,13 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import type {
-  Goal,
-  GraphPatchOp,
-  HarnessKind,
-  PlanResult,
-  Point,
+import {
+  HARNESSES,
+  type Goal,
+  type GraphPatchOp,
+  type HarnessKind,
+  type PlanResult,
+  type Point,
 } from '../../../shared/types.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
 
@@ -146,8 +147,9 @@ export function CommandBar({
             disabled={disabled || planning}
             aria-label="规划执行器"
           >
-            <option value="codex">Codex</option>
-            <option value="agy">AGY</option>
+            {HARNESSES.map((kind) => (
+              <option key={kind} value={kind}>{getHarnessShortName(kind)}</option>
+            ))}
           </select>
 
           <button

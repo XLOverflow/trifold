@@ -394,7 +394,7 @@ test('fresh prompt includes the locked brief, compact direct cards, recovery and
   });
   for (const token of [goal.title, goal.cwd, 'No network', task.title, b.id, b.prompt, 'Use UTC',
     '[Human-locked]', failed.id, 'CSV missing', 'Check prices',
-    'read-session <pointId> --level card|index|slice', '--event-index', '--max-chars']) {
+    'read-session <upstream pointId> --level card|index|slice', '--event-index', '--max-chars']) {
     assert.ok(prompt.includes(token), token);
   }
   assert.ok(prompt.split('\n').includes(`upstream | ${a.id} | ${a.title} | ${conclusion.summary} | artifacts: report.csv`));
@@ -416,6 +416,12 @@ test('skill discovery checks only the three supported files under the supplied h
     rmSync(file);
     assert.equal(installed(), false, root);
   }
+  const claude = join(home, '.claude/skills/trifold');
+  mkdirSync(claude, { recursive: true });
+  appendFileSync(join(claude, 'SKILL.md'), '# Trifold');
+  assert.equal(installed(), false);
+  assert.equal(isTrifoldSkillInstalled(cwd, home, 'claude'), true);
+  assert.equal(isTrifoldSkillInstalled(cwd, null, 'claude'), false);
 });
 
 test('fresh tools depend on skill availability and whether an upstream session can be read', t => {
@@ -846,6 +852,42 @@ test('V0.1 migration folds briefs once, deduplicates edges and preserves runs an
   } finally {
     reopened.close();
   }
+});
+
+test('harness constraint migration keeps every row, index and foreign key while allowing a new harness', t => {
+  const { store, point, run, goal } = fixture(t);
+  const a = point('A'), b = point('B', a);
+  run(a);
+  store.recordCrossRead({ callerPointId: b.id, targetPointId: a.id, level: 'card' });
+  const before = store.getGoalGraphSnapshot(goal.id, []);
+  const dir = store.dataDir;
+  store.close();
+
+  // Recreate the database as released before Claude Code support.
+  const path = join(dir, 'trifold.sqlite');
+  const db = new DatabaseSync(path, { enableForeignKeyConstraints: false });
+  const indexes = () => db.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name").all();
+  const originalIndexes = indexes();
+  for (const table of ['points', 'runs']) {
+    const entries = db.prepare('SELECT type, sql FROM sqlite_schema WHERE tbl_name = ? AND sql IS NOT NULL').all(table);
+    const sql = String(entries.find(e => e.type === 'table')!.sql);
+    assert.ok(sql.includes(",'claude'"));
+    db.exec(sql.replace(",'claude'", '').replace(/^CREATE TABLE "?\w+"?/, 'CREATE TABLE old'));
+    db.exec(`INSERT INTO old SELECT * FROM ${table}; DROP TABLE ${table}; ALTER TABLE old RENAME TO ${table}`);
+    for (const e of entries) if (e.type === 'index') db.exec(String(e.sql));
+  }
+  assert.throws(() => db.exec("UPDATE points SET harness = 'claude'"), /CHECK/);
+
+  const migrated = new TrifoldStore(dir);
+  t.after(() => migrated.close());
+  assert.deepEqual(migrated.getGoalGraphSnapshot(goal.id, []), before);
+  assert.deepEqual(indexes(), originalIndexes);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  db.close();
+  assert.equal(migrated.updatePoint(a.id, { harness: 'claude' })?.harness, 'claude');
+  migrated.deleteGoal(goal.id);
+  assert.equal(migrated.getPoint(a.id), null);
+  assert.deepEqual(migrated.listRunsForGoal(goal.id), []);
 });
 
 test('migration rolls back schema and data changes on malformed legacy input', t => {
@@ -1476,6 +1518,11 @@ test('settings default to high effort, persist updates, and validate API inputs'
   const initial = await request('GET', 'settings');
   assert.equal(initial.settings.defaultEffort, 'high');
   assert.deepEqual(initial.settings.defaultModels, {});
+  assert.equal(initial.settings.claudeSandbox, process.platform === 'darwin');
+  assert.equal(initial.settings.claudeUserConfig, false);
+  const flags = await request('PATCH', 'settings', { claudeSandbox: false, claudeUserConfig: true });
+  assert.deepEqual([flags.settings.claudeSandbox, flags.settings.claudeUserConfig], [false, true]);
+  await request('PATCH', 'settings', { claudeSandbox: 'false' }, 400);
 
   const health = await request('GET', 'health');
   assert.equal(health.settings.defaultEffort, 'high');

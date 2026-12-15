@@ -9,7 +9,7 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  REASONING_EFFORTS,
+  HARNESSES, REASONING_EFFORTS,
   type CrossReadRecord, type Edge, type Goal, type GoalGraphSnapshot, type HarnessKind,
   type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings,
 } from '../../../shared/types.ts';
@@ -23,6 +23,7 @@ const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
 const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage', 'upstreamVersions']);
 const goalFlags = ['autoAdvance', 'pinned', 'archived'] as const;
+const harnessCheck = `CHECK(harness IN (${HARNESSES.map(kind => `'${kind}'`).join(',')}))`;
 const defaultMaxAutoSpawns = 4;
 const spawnLimitColumn = `maxAutoSpawns INTEGER NOT NULL DEFAULT ${defaultMaxAutoSpawns} CHECK(maxAutoSpawns BETWEEN 0 AND 20)`;
 const effortSet = new Set<string>(REASONING_EFFORTS);
@@ -65,8 +66,10 @@ export class TrifoldStore implements StoreLike {
     mkdirSync(this.runsDir, { recursive: true });
     this.db = new DatabaseSync(join(dataDir, 'trifold.sqlite'), { timeout: 5000 });
     try {
-      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
+      // Rebuilding a parent table must not cascade. SQLite ignores this pragma inside a transaction.
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF;');
       this.transaction(() => this.initializeSchema());
+      this.db.exec('PRAGMA foreign_keys=ON;');
     } catch (error) {
       this.close();
       throw error;
@@ -106,7 +109,7 @@ export class TrifoldStore implements StoreLike {
       ) STRICT;
       CREATE TABLE IF NOT EXISTS points (
         id TEXT PRIMARY KEY, goalId TEXT NOT NULL, taskId TEXT NOT NULL,
-        title TEXT NOT NULL, prompt TEXT NOT NULL, harness TEXT NOT NULL CHECK(harness IN ('codex','agy')),
+        title TEXT NOT NULL, prompt TEXT NOT NULL, harness TEXT NOT NULL ${harnessCheck},
         model TEXT, status TEXT NOT NULL DEFAULT 'pending'
           CHECK(status IN ('pending','running','needs_human','done','stale','failed')),
         locked_by_human INTEGER NOT NULL DEFAULT 0, conclusion TEXT, pendingQuestion TEXT, staleReason TEXT,
@@ -122,7 +125,7 @@ export class TrifoldStore implements StoreLike {
       ) STRICT;
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY, pointId TEXT NOT NULL, goalId TEXT NOT NULL,
-        harness TEXT NOT NULL CHECK(harness IN ('codex','agy')), model TEXT NOT NULL,
+        harness TEXT NOT NULL ${harnessCheck}, model TEXT NOT NULL,
         mode TEXT NOT NULL CHECK(mode IN ('fresh','resume')),
         status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running','done','failed','stopped','interrupted')),
         pid INTEGER, nativeSessionId TEXT, nativeSessionPath TEXT, eventsPath TEXT NOT NULL,
@@ -168,6 +171,8 @@ export class TrifoldStore implements StoreLike {
     if (!runColumns.has('upstreamVersions')) {
       this.db.exec("ALTER TABLE runs ADD COLUMN upstreamVersions TEXT NOT NULL DEFAULT '{}'");
     }
+    this.updateHarnessCheck('points');
+    this.updateHarnessCheck('runs');
     this.foldBrief('goals', 'constraints', 'description', '核心原则');
     this.foldBrief('points', 'pins', 'prompt', '要求');
 
@@ -189,6 +194,21 @@ export class TrifoldStore implements StoreLike {
         CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_unique_pair ON edges(goal_id, from_point_id, to_point_id);
       `);
     }
+  }
+
+  /** SQLite cannot alter a CHECK, so copy the table when its harness list is out of date. */
+  private updateHarnessCheck(table: 'points' | 'runs') {
+    const schema = this.db.prepare('SELECT type, sql FROM sqlite_schema WHERE tbl_name = ? AND sql IS NOT NULL').all(table);
+    const current = String(schema.find(entry => entry.type === 'table')!.sql);
+    const next = current.replace(/CHECK\s*\(\s*harness\s+IN\s*\([^)]*\)\s*\)/i, harnessCheck);
+    if (next === current) return;
+    this.db.exec(next.replace(/^CREATE TABLE\s+"?\w+"?/i, `CREATE TABLE ${table}_new`));
+    this.db.exec(`
+      INSERT INTO ${table}_new SELECT * FROM ${table} ORDER BY rowid;
+      DROP TABLE ${table};
+      ALTER TABLE ${table}_new RENAME TO ${table};
+    `);
+    for (const entry of schema) if (entry.type === 'index') this.db.exec(String(entry.sql));
   }
 
   private columns(table: string) {
@@ -309,13 +329,19 @@ export class TrifoldStore implements StoreLike {
     if (rawModels) {
       try {
         const parsed = JSON.parse(rawModels) as Record<string, unknown>;
-        for (const harness of ['codex', 'agy'] as const) {
+        for (const harness of HARNESSES) {
           const model = parsed?.[harness];
           if (typeof model === 'string' && model.trim()) defaultModels[harness] = model.trim();
         }
       } catch { /* Ignore corrupted setting JSON and fall back cleanly. */ }
     }
-    return { defaultEffort, defaultModels };
+    const flag = (key: string, fallback: boolean) => map.has(key) ? map.get(key) === 'true' : fallback;
+    return {
+      defaultEffort, defaultModels,
+      // Linux sandboxes have their own loopback, so workers there could not reach the Trifold API.
+      claudeSandbox: flag('claudeSandbox', process.platform === 'darwin'),
+      claudeUserConfig: flag('claudeUserConfig', false),
+    };
   }
 
   updateSettings(input: UpdateSettingsInput): TrifoldSettings {
@@ -333,13 +359,16 @@ export class TrifoldStore implements StoreLike {
       }
       if (input.defaultModels !== undefined) {
         const next: Partial<Record<HarnessKind, string>> = { ...current.defaultModels };
-        for (const harness of ['codex', 'agy'] as const) {
+        for (const harness of HARNESSES) {
           if (!(harness in input.defaultModels)) continue;
           const val = input.defaultModels[harness];
           if (typeof val === 'string' && val.trim()) next[harness] = val.trim();
           else delete next[harness];
         }
         upsert.run('defaultModels', JSON.stringify(next), timestamp);
+      }
+      for (const key of ['claudeSandbox', 'claudeUserConfig'] as const) {
+        if (input[key] !== undefined) upsert.run(key, String(input[key]), timestamp);
       }
       return this.getSettings();
     });

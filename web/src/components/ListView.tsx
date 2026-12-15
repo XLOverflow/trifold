@@ -40,7 +40,12 @@ const compactTokens = new Intl.NumberFormat('en', {
   maximumFractionDigits: 1,
 });
 
+export const COST_NOTE = '执行器按 API 标价估算，订阅账号不按此扣费';
+export const formatCost = (usd: number) => `≈$${usd < 1 ? usd.toFixed(4) : usd.toFixed(2)}`;
+
 export function summarizeTokens(runs: Run[]) {
+  let cost = 0;
+  let costRuns = 0;
   let input: number | undefined;
   let output: number | undefined;
   let reads: number | undefined;
@@ -48,6 +53,10 @@ export function summarizeTokens(runs: Run[]) {
   let hits = 0;
   for (const { usage } of runs) {
     if (!usage) continue;
+    if (usage.costUsd !== undefined) {
+      cost += usage.costUsd;
+      costRuns++;
+    }
     const { inputTokens, outputTokens, cachedInputTokens } = usage;
     if (inputTokens !== undefined) input = (input ?? 0) + inputTokens;
     if (outputTokens !== undefined) output = (output ?? 0) + outputTokens;
@@ -82,6 +91,10 @@ export function summarizeTokens(runs: Run[]) {
     details.push(`有效命中率 ${rate}（可比运行：${hits.toLocaleString()} / ${comparableInput.toLocaleString()}）`);
   } else if (reads) {
     parts.push(`缓存读取 ${compact(reads)}`);
+  }
+  if (costRuns) {
+    parts.push(formatCost(cost));
+    details.push(`费用 ${formatCost(cost)}（仅含报告了费用的 ${costRuns} 次运行；${COST_NOTE}）`);
   }
   return { label: parts.join(' · '), detail: details.join('\n') };
 }
