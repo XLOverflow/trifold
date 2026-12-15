@@ -7,7 +7,7 @@ import fs, {
 import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -25,7 +25,7 @@ import { extractNativeSessionDigest, findCodexSessionFile } from '../server/src/
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin,
+  detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveEffort,
 } from '../server/src/harnesses/detect.ts';
 import {
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
@@ -308,7 +308,7 @@ test('Codex reads single-quoted TOML defaults and double-quoted profile models',
 model = "secondary"
 [profiles.empty]
 model = "" # use "default"`);
-  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'] });
+  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'], efforts: {} });
 });
 
 test('common bin directories resolve both harnesses outside PATH', t => {
@@ -1974,6 +1974,88 @@ test('native batch failure rolls back earlier goals, staged logs and notificatio
     assert.deepEqual(readdirSync(store.runsDir), []);
     assert.equal(publish.mock.callCount(), 0);
   }
+});
+
+test('the default effort follows what each model supports', async t => {
+  const { goalId, taskId, store, bin, runner, completed } = fixture(t);
+  isolateHome(t, store.dataDir);
+  mkdirSync(join(store.dataDir, '.codex'), { recursive: true });
+  const levels = (...efforts: string[]) => efforts.map(effort => ({ effort }));
+  writeFileSync(join(store.dataDir, '.codex/models_cache.json'), JSON.stringify({ models: [
+    { slug: 'model-deep', priority: 1, supported_reasoning_levels: levels('low', 'high', 'max', 'delegate') },
+    { slug: 'model-small', priority: 2, supported_reasoning_levels: levels('low', 'medium') },
+    { slug: 'model-broken', priority: 3, supported_reasoning_levels: [null, {}] },
+  ] }));
+  assert.equal(resolveEffort('codex', 'default', 'max'), 'max');
+  assert.equal(resolveEffort('codex', 'model-deep', 'xhigh'), 'high');
+  assert.equal(resolveEffort('codex', 'model-small', 'max'), 'medium');
+  assert.equal(resolveEffort('codex', 'model-broken', 'max'), 'xhigh');
+  assert.equal(resolveEffort('codex', 'unlisted', 'max'), 'xhigh');
+  assert.equal(resolveEffort('agy', 'model-low', 'high'), 'low');
+  assert.equal(resolveEffort('agy', 'custom-agent', 'max'), 'max');
+  assert.equal(resolveEffort('claude', 'default', 'max'), 'max');
+
+  // Health reports what a run will really use.
+  writeFileSync(bin, '#!/bin/sh\nif [ "$1" = models ]; then echo model-high; else echo 1.0; fi\n', { mode: 0o755 });
+  setEnv(t, 'TRIFOLD_AGY_BIN', bin);
+  const status = async () => Object.fromEntries((await runner.detectHarnesses(store.getSettings())).map(h => [h.kind, h]));
+  store.updateSettings({ defaultEffort: 'max', defaultModels: { codex: 'model-small', agy: 'model-low' } });
+  let { codex, agy } = await status();
+  assert.deepEqual([codex.defaultEffort, codex.efforts], ['medium', ['low', 'medium']]);
+  assert.deepEqual([agy.defaultEffort, agy.defaultModel], ['low', 'model-low']);
+  store.updateSettings({ defaultModels: { agy: 'model-none' } });
+  ({ agy } = await status());
+  assert.deepEqual([agy.defaultEffort, agy.efforts], ['none', []]);
+  store.updateSettings({ defaultModels: { agy: null } });
+  ({ agy } = await status());
+  assert.deepEqual([agy.defaultEffort, agy.defaultModel], ['max', '']);
+
+  writeFileSync(bin, `#!/usr/bin/env node
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:process.argv.slice(2).join(' ')}}));
+`, { mode: 0o755 });
+  const p = store.createPoint({ goalId, taskId, title: 'C', prompt: 'Hi', harness: 'codex' }).point;
+  await runner.startPointRun({ pointId: p.id });
+  await completed;
+  assert.match(store.getPoint(p.id)!.conclusion!.summary, /model_reasoning_effort="medium"/);
+});
+
+test('a cached Codex probe answers effort questions without reading its files again', async t => {
+  const { store, bin, runner } = fixture(t);
+  isolateHome(t, store.dataDir);
+  const home = join(store.dataDir, '.codex');
+  mkdirSync(home);
+  const cache = join(home, 'models_cache.json');
+  const write = (...efforts: string[]) => writeFileSync(cache, JSON.stringify({ models: [
+    { slug: 'model-one', supported_reasoning_levels: efforts.map(effort => ({ effort })) },
+  ] }));
+  writeFileSync(join(home, 'config.toml'), 'model = "model-one"');
+  write('low', 'medium');
+  let reads: string[] = [];
+  const { readFileSync: read } = fs;
+  t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof read>) => {
+    if (String(args[0]).startsWith(home)) reads.push(basename(String(args[0])));
+    return read(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const codex = async () => {
+    reads = [];
+    return (await runner.detectHarnesses(store.getSettings())).find(h => h.kind === 'codex')!;
+  };
+  setEnv(t, 'TRIFOLD_AGY_BIN', bin);
+  for (const available of [false, true]) {
+    writeFileSync(bin, available ? '#!/bin/sh\necho 1.0\n' : '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const cold = await codex();
+    assert.deepEqual([cold.available, cold.defaultEffort], [available, 'medium']);
+    assert.deepEqual(reads, ['config.toml', 'models_cache.json']);
+    store.updateSettings({ defaultEffort: available ? 'low' : 'high' });
+    assert.equal((await codex()).defaultEffort, available ? 'low' : 'medium');
+    assert.deepEqual(reads, []);
+  }
+  // A changed cache file still refreshes the result.
+  store.updateSettings({ defaultEffort: 'max' });
+  write('low', 'medium', 'high', 'max');
+  assert.deepEqual([(await codex()).defaultEffort, reads.length], ['max', 2]);
 });
 
 test('effort selection defaults to high and honors user settings and overrides', async t => {

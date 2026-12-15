@@ -8,7 +8,7 @@ export function isHarness(value: unknown): value is HarnessKind {
   return (HARNESSES as readonly unknown[]).includes(value);
 }
 
-export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
+export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export const PERMISSION_MODES = ['workspace-write', 'full-access'] as const;
@@ -209,6 +209,10 @@ export interface HarnessStatus {
   binaryPath: string | null;
   version: string | null;
   defaultModel: string;
+  /** Effort a run with the default model really uses; `none` only comes from an AGY model name. */
+  defaultEffort: ReasoningEffort | 'none';
+  /** Efforts the default model supports. Empty when its name fixes the effort at `none`. */
+  efforts: ReasoningEffort[];
   models: string[];
   detail?: string;
 }

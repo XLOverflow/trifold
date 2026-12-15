@@ -50,7 +50,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 
 ### Canonical Enums & TypeScript Rules
 - `HarnessKind`: `'codex' | 'agy' | 'claude'` (default `'codex'`). `HARNESSES` in `shared/types.ts` is the single list; changing it makes the store rebuild the `points` and `runs` CHECK constraints on next start.
-- `ReasoningEffort`: `'low' | 'medium' | 'high' | 'xhigh'` (default `'high'`, configurable via `PATCH /api/settings` or `TRIFOLD_DEFAULT_EFFORT`).
+- `ReasoningEffort`: `'low' | 'medium' | 'high' | 'xhigh' | 'max'` (default `'high'`, configurable via `PATCH /api/settings` or `TRIFOLD_DEFAULT_EFFORT`). A default the model does not support falls back to the nearest level it does (`resolveEffort` in `detect.ts`).
 - `PermissionMode`: `'workspace-write' | 'full-access'` (default `'workspace-write'`, configurable via `PATCH /api/settings` or `TRIFOLD_PERMISSION_MODE`; planner calls always remain read-only and sandboxed).
 - Claude Code workers follow `permissionMode` too. `workspace-write` covers shell commands and built-in file tools, not hooks or MCP servers, and is refused outside macOS. Like the other harnesses, they load the user's own configuration. See [worker commands](docs/agent-playbook.md#12-context-compilation--kv-cache-reuse-get-apipointsidcontext).
 - `PointStatus`: `'pending' | 'running' | 'needs_human' | 'done' | 'stale' | 'failed'`.
