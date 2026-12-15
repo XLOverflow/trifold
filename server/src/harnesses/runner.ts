@@ -471,6 +471,8 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (!isHarness(harness)) throw new Error('Invalid harness');
     if (goal.remote) {
       const sshCheck = await testSshWorkspace(goal.remote);
+      // Shutdown may have begun during the check, and it only stops runs that already exist.
+      if (this.shutdownPromise) throw new Error('Server is shutting down');
       if (!sshCheck.ok) {
         throw new SshPrecheckError(sshCheck.error || `SSH check failed for ${goal.remote.sshTarget}`);
       }

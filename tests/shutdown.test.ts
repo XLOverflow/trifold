@@ -249,3 +249,49 @@ test('no new run starts once shutdown begins, including auto-advance and planner
   assert.equal(store.listRunsForPoint(a)[0].status, 'stopped');
   assert.equal(runner.shutdown(), shutdown, 'shutdown is idempotent');
 });
+
+test('a remote run whose SSH check ends during shutdown does not start', { timeout: 30000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-shutdown-ssh-'));
+  const stub = join(dir, 'stub'), ssh = join(dir, 'ssh');
+  writeFileSync(stub, stubSource, { mode: 0o755 });
+  // Holds the check open until the test releases it, then reports success.
+  writeFileSync(ssh, `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(join(dir, 'checking'))}, '');
+setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(join(dir, 'release'))})) return;
+  console.log('/srv/repo');
+  process.exit();
+}, 10);
+`, { mode: 0o755 });
+  const stubs: Record<string, string> = { TRIFOLD_CODEX_BIN: stub, TRIFOLD_SSH_BIN: ssh, STUB_DIR: dir, STUB_MODE: 'stubborn' };
+  const previous = Object.keys(stubs).map(key => [key, process.env[key]] as const);
+  Object.assign(process.env, stubs);
+  const store = new TrifoldStore(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+    for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  });
+  const create = (remote: { sshTarget: string; remoteCwd: string } | null) => {
+    const goalId = store.createGoal({ title: 'G', cwd: dir, remote }).id;
+    const taskId = store.createTask({ goalId, title: 'T' }).id;
+    return store.createPoint({ goalId, taskId, title: 'P', prompt: 'P' }).point.id;
+  };
+  const local = create(null), remote = create({ sshTarget: 'devbox', remoteCwd: '/srv/repo' });
+  const runner = new HarnessRunner({ store, eventBus: new TrifoldEventBus(), apiUrl: 'http://127.0.0.1:1', cliPath: join(root, 'bin/trifold.mjs') });
+  // A worker that ignores SIGTERM keeps the shutdown open while the check finishes.
+  await runner.startPointRun({ pointId: local });
+  await until(() => existsSync(join(dir, `${local}.leader.pid`)), 'stub worker');
+  const refused = assert.rejects(runner.startPointRun({ pointId: remote }), /shutting down/);
+  await until(() => existsSync(join(dir, 'checking')), 'SSH check');
+  const shutdown = runner.shutdown();
+  writeFileSync(join(dir, 'release'), '');
+  await refused;
+  await shutdown;
+  assert.deepEqual(runner.getLiveRunIds(), []);
+  assert.equal(store.listRunsForPoint(remote).length, 0);
+  assert.equal(store.getPoint(remote)!.status, 'pending');
+  assert.equal(existsSync(join(dir, `${remote}.leader.pid`)), false, 'no worker may start');
+  assert.equal(store.listRunsForPoint(local)[0].status, 'stopped');
+});
