@@ -1163,6 +1163,63 @@ console.log(JSON.stringify({type:'result',result:'OK'}));
   assert.doesNotMatch(readFileSync(launched, 'utf8'), /"sandbox"/);
 });
 
+test('a limited Claude Code worker does not start when user settings allow writes outside the workspace', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  setPlatform(t, 'darwin');
+  const userSettings = join(store.dataDir, '.claude/settings.json'), launched = join(store.dataDir, 'launched');
+  mkdirSync(dirname(userSettings), { recursive: true });
+  // Like the real CLI, the stub merges user settings with --settings and reports the result.
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const merge = (a, b) => Array.isArray(a) ? [...a, ...b] : a && typeof a === 'object'
+  ? Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])].map(k => [k, k in a && k in b ? merge(a[k], b[k]) : a[k] ?? b[k]])) : b;
+const args = process.argv.slice(2);
+if (fs.readFileSync(0, 'utf8').includes('get_settings')) {
+  const user = fs.readFileSync(${JSON.stringify(userSettings)}, 'utf8');
+  if (user === 'silent') process.exit();
+  if (user === 'hang') return setInterval(() => {}, 1000);
+  const effective = merge(JSON.parse(user), JSON.parse(args[args.indexOf('--settings') + 1]));
+  console.log(JSON.stringify({type:'control_response',response:{subtype:'success',request_id:'settings',response:{effective}}}));
+  process.exit();
+}
+fs.writeFileSync(${JSON.stringify(launched)}, '');
+console.log(JSON.stringify({type:'result',result:'OK'}));
+`, { mode: 0o755 });
+  const { point } = store.createPoint({ goalId, taskId, title: 'Limited', prompt: 'Test', harness: 'claude' });
+  const run = async (settings: unknown, stop = false) => {
+    writeFileSync(userSettings, typeof settings === 'string' ? settings : JSON.stringify(settings));
+    rmSync(launched, { force: true });
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => { publish(event); if (event.type === 'run.completed') resolve(); };
+    });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    if (stop) await runner.stopPointRun(point.id);
+    await done;
+    return { ...store.getRun(run.id)!, launched: existsSync(launched) };
+  };
+  const outside = join(tmpdir(), 'outside-workspace');
+  for (const [settings, name] of [
+    [{ permissions: { additionalDirectories: [outside] } }, 'permissions.additionalDirectories'],
+    [{ permissions: { allow: [`Edit(/${outside}/**)`] } }, 'permissions.allow: Edit(...)'],
+    [{ sandbox: { filesystem: { allowWrite: [outside] } } }, 'sandbox.filesystem.allowWrite'],
+    [{ sandbox: { excludedCommands: ['touch *'] } }, 'sandbox.excludedCommands'],
+    ['silent', 'did not confirm its write limits'],
+  ] as const) {
+    const refused = await run(settings);
+    assert.deepEqual([refused.status, refused.launched], ['failed', false], name);
+    assert.ok(refused.error!.includes(name) && refused.error!.includes('permissionMode: full-access'), refused.error!);
+  }
+  const stopped = await run('hang', true);
+  assert.deepEqual([stopped.status, stopped.launched], ['stopped', false], 'stopping also ends the check');
+  // Settings that do not widen the limit still load, and Trifold switches these two off itself.
+  const allowed = { permissions: { allow: ['Edit', 'Edit(src/**)'] }, sandbox: { allowAppleEvents: true, filesystem: { disabled: true } } };
+  assert.deepEqual([(await run(allowed)).status, existsSync(launched)], ['done', true]);
+  store.updateSettings({ permissionMode: 'full-access' });
+  assert.equal((await run({ permissions: { additionalDirectories: [outside] } })).status, 'done');
+});
+
 test('Claude Code hides the cost when a turn that used tokens did not report one', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
   isolateHome(t, store.dataDir);
@@ -1201,6 +1258,10 @@ test('Claude Code runs fresh, append and fork with the matching session flags, a
   writeFileSync(bin, `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2), prompt = fs.readFileSync(0, 'utf8');
+if (prompt.includes('get_settings')) {
+  console.log(JSON.stringify({type:'control_response',response:{response:{effective:JSON.parse(args[args.indexOf('--settings') + 1])}}}));
+  process.exit();
+}
 const id = args.includes('--resume') && !args.includes('--fork-session') ? args[args.indexOf('--resume') + 1] : 'sid-' + process.pid;
 const send = row => console.log(JSON.stringify(row));
 send({type:'system',subtype:'init',session_id:id,model:'stub'});
@@ -2266,4 +2327,16 @@ send({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringi
   assert.ok(sshCalls[1].includes('BatchMode=yes'));
   assert.ok(sshCalls[1].includes('--'));
   assert.equal(sshCalls[1][sshCalls[1].indexOf('--') + 1], 'devbox');
+
+  // Claude Code's sandbox blocks SSH, so a limited worker stops before it spends tokens.
+  setPlatform(t, 'darwin');
+  setEnv(t, 'TRIFOLD_CLAUDE_BIN', bin);
+  const claudePoint = store.createPoint({ goalId: okGoal.id, taskId: okTask.id, title: 'C', prompt: 'Check', harness: 'claude' }).point;
+  const refused = new Promise<void>(resolve => {
+    const orig = bus.publish.bind(bus);
+    bus.publish = ev => { orig(ev); if (ev.type === 'run.completed' && ev.pointId === claudePoint.id) resolve(); };
+  });
+  await runner.startPointRun({ pointId: claudePoint.id });
+  await refused;
+  assert.match(store.listRunsForPoint(claudePoint.id)[0].error!, /sandbox blocks SSH.*permissionMode: full-access/);
 });

@@ -56,6 +56,8 @@ const CLAUDE_SANDBOX = {
     enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
     // Workers call the Trifold API on this machine.
     network: { allowLocalBinding: true },
+    filesystem: { disabled: false },
+    allowAppleEvents: false,
   },
   // The sandbox covers shell commands only. This covers the built-in file tools.
   permissions: { blockWritesOutsideWorkingDirectories: true },
@@ -68,6 +70,47 @@ function claudeSettings(planning: boolean, { permissionMode }: TrifoldSettings):
     ...(!planning && permissionMode !== 'full-access' && CLAUDE_SANDBOX),
   };
   return Object.keys(settings).length ? ['--settings', JSON.stringify(settings)] : [];
+}
+
+/**
+ * Names the settings that let a limited worker write outside the workspace. `--settings` cannot remove them, because the
+ * CLI merges these lists from every settings file. So ask the CLI for the merged result. No model runs.
+ */
+async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
+  const child = spawn(bin, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+    '--no-session-persistence', '--permission-mode', 'bypassPermissions',
+    '--settings', JSON.stringify({ ...CLAUDE_SANDBOX, disableAllHooks: true })], { cwd: args.cwd, env, detached: processGroups });
+  const timer = setTimeout(() => terminate(child, 'SIGKILL'), 20_000);
+  let output = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+  child.stderr.resume();
+  child.stdin.on('error', () => { /* The CLI exited before it read the request. */ });
+  const closed = new Promise<void>(resolve => { child.once('close', () => resolve()); child.once('error', () => resolve()); });
+  // Stopping the run must also stop this check.
+  args.onSpawn?.(child);
+  child.stdin.end('{"type":"control_request","request_id":"settings","request":{"subtype":"get_settings"}}\n');
+  await closed;
+  clearTimeout(timer);
+  let effective;
+  try {
+    const reply = output.split('\n').find(line => line.includes('"control_response"'));
+    effective = reply && JSON.parse(reply).response?.response?.effective;
+  } catch { /* Handled below. */ }
+  if (!effective?.sandbox?.enabled) {
+    throw new Error('Claude Code did not confirm its write limits, so this run was not started. Update Claude Code, ' +
+      'or choose full access in Settings (permissionMode: full-access) to run it without write limits.');
+  }
+  const { permissions, sandbox } = effective;
+  return [
+    permissions?.additionalDirectories?.length && 'permissions.additionalDirectories',
+    // The sandbox also lets shell commands write to the paths of these rules.
+    permissions?.allow?.some((rule: unknown) => /^Edit\(\s*(?:[/~]|.*\.\.)/.test(String(rule))) && 'permissions.allow: Edit(...)',
+    sandbox.filesystem?.allowWrite?.length && 'sandbox.filesystem.allowWrite',
+    sandbox.filesystem?.disabled && 'sandbox.filesystem.disabled',
+    sandbox.excludedCommands?.length && 'sandbox.excludedCommands',
+    sandbox.allowUnsandboxedCommands && 'sandbox.allowUnsandboxedCommands',
+    sandbox.allowAppleEvents && 'sandbox.allowAppleEvents',
+  ].filter(name => typeof name === 'string');
 }
 
 const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const;
@@ -285,7 +328,8 @@ async function execute(
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
   // Elsewhere the sandbox has its own loopback, so a worker could not reach the Trifold API. Never drop the limit silently.
-  if (harness === 'claude' && !planning && args.settings.permissionMode !== 'full-access' && process.platform !== 'darwin') {
+  const limitClaude = harness === 'claude' && !planning && args.settings.permissionMode !== 'full-access';
+  if (limitClaude && process.platform !== 'darwin') {
     throw new Error('Trifold can limit Claude Code writes to the workspace only on macOS, so this run was not started. ' +
       'To run it without write limits, choose full access in Settings (permissionMode: full-access).');
   }
@@ -294,6 +338,17 @@ async function execute(
   const env: NodeJS.ProcessEnv = { ...process.env, ...args.env, PATH: harnessPath(bin) };
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
+  }
+  if (limitClaude && args.env?.TRIFOLD_SSH_TARGET) {
+    throw new Error("Claude Code's sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. " +
+      'Use another harness, or choose full access in Settings (permissionMode: full-access).');
+  }
+  if (limitClaude) {
+    const grants = await claudeWriteGrants(bin, args, env);
+    if (grants.length) {
+      throw new Error(`Your Claude Code settings allow writes outside the workspace (${grants.join(', ')}), so this run was not started. ` +
+        'Remove them, or choose full access in Settings (permissionMode: full-access) to run without write limits.');
+    }
   }
   const start = retry.start ?? performance.now();
   const child = spawn(bin, command(args, plain, noEphemeral), { cwd, env, detached: processGroups });
