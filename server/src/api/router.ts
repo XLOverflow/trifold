@@ -282,7 +282,7 @@ function isLoopbackName(hostname: string): boolean {
 }
 
 // The API can launch agents, so other websites must not reach it through the user's browser.
-// CLI/MCP clients send no Origin; the Vite proxy forwards a loopback one.
+// CLI/MCP clients send no Origin; the Vite proxy drops it for its own pages (web/vite.config.ts).
 function isTrustedRequest(headers: http.IncomingHttpHeaders, configuredHostname?: string): boolean {
   const host = headers.host === undefined ? undefined : parseUrl(`http://${headers.host}`);
   if (host === null) return false;
@@ -290,9 +290,8 @@ function isTrustedRequest(headers: http.IncomingHttpHeaders, configuredHostname?
   if (host && !isLoopbackName(host.hostname) && host.hostname !== configuredHostname &&
     !isIP(host.hostname.replace(/^\[|\]$/g, ''))) return false;
 
-  if (headers.origin === undefined) return true;
-  const origin = parseUrl(headers.origin);
-  return origin !== null && (isLoopbackName(origin.hostname) || origin.host === host?.host);
+  // Full origin match: other ports on this machine may serve unrelated apps.
+  return headers.origin === undefined || headers.origin === host?.origin;
 }
 
 export function createRequestHandler(deps: RouterDeps): http.RequestListener {

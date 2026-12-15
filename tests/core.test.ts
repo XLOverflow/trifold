@@ -918,7 +918,9 @@ test('API rejects cross-origin and DNS-rebinding requests but keeps local client
   const host = '127.0.0.1:4319';
   const goalCount = store.listGoals().length;
 
-  for (const origin of ['https://example.com', 'null', 'http://127.0.0.1.example.com', 'http://localhost.example.com', 'http://192.168.1.5:4319']) {
+  for (const origin of ['https://example.com', 'null', 'http://127.0.0.1.example.com', 'http://localhost.example.com', 'http://192.168.1.5:4319',
+    // Unrelated local apps, and same host with another scheme, name or port.
+    'http://localhost:3000', 'http://127.0.0.1:5179', 'http://localhost:4319', 'https://127.0.0.1:4319', 'http://127.0.0.1']) {
     assert.equal(await call({ host, origin }), 403, origin);
     // text/plain is a CORS "simple" request: browsers send it without a preflight.
     assert.equal(await call({ host, origin, 'content-type': 'text/plain' }, 'POST'), 403, origin);
@@ -932,7 +934,8 @@ test('API rejects cross-origin and DNS-rebinding requests but keeps local client
 
   assert.equal(await call({ host }), 200, 'CLI/MCP send no Origin');
   assert.equal(await call({ host, origin: `http://${host}` }, 'POST'), 201, 'same origin');
-  assert.equal(await call({ host, origin: 'http://localhost:5179' }, 'POST'), 201, 'Vite proxy');
+  assert.equal(await call({ host }, 'POST'), 201, 'CLI/MCP and the Vite proxy write without Origin');
+  assert.equal(await call({ host: 'localhost:4319', origin: 'http://localhost:4319' }), 200, 'opened as localhost');
   assert.equal(await call({ host: '[::1]:4319', origin: 'http://[::1]:4319' }), 200, 'IPv6 loopback');
   // TRIFOLD_HOST=0.0.0.0 reached by address, and TRIFOLD_HOST set to a name.
   assert.equal(await call({ host: '192.168.1.5:80', origin: 'http://192.168.1.5' }, 'GET', 'http://0.0.0.0:80'), 200);
