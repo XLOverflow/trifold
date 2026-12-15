@@ -79,7 +79,7 @@ export function GraphCanvas({
   } | null>(null);
   const [hoveredPointId, setHoveredPointId] = useState<string | null>(null);
   const fittedGoalRef = useRef<string | null>(null);
-  const autoFit = useRef(true);
+  const lastFocusedTaskRef = useRef<string | null>(null);
 
   const layout = useMemo(
     () => computeGraphLayout(tasks, points, edges, crossReads),
@@ -162,11 +162,15 @@ export function GraphCanvas({
         y = Math.round(maxY);
       }
 
-      autoFit.current = mode === 'readable';
       setTransform({ x, y, scale });
     },
     [layout.width, layout.height, layout.nodes, layout.nodesById, selectedPointId, liveRunIds],
   );
+
+  const fitViewRef = useRef(fitView);
+  fitViewRef.current = fitView;
+  const lanesRef = useRef(layout.lanes);
+  lanesRef.current = layout.lanes;
 
   const handleToggleFit = () => {
     const el = containerRef.current;
@@ -184,42 +188,33 @@ export function GraphCanvas({
     fitView(canZoomOutToOverview && atReadableZoom ? 'overview' : 'readable');
   };
 
-  // Keep fitted graphs visible beside the drawer without resetting manual pan/zoom.
+  // Fit once when entering a Goal; never jump the viewport when opening/closing the drawer or clicking nodes.
   useEffect(() => {
     if (points.length === 0 && tasks.length === 0) return;
     if (fittedGoalRef.current === goalId) return;
     fittedGoalRef.current = goalId;
-    const id = window.requestAnimationFrame(() => fitView());
+    const id = window.requestAnimationFrame(() => fitViewRef.current());
     return () => window.cancelAnimationFrame(id);
-  }, [goalId, points.length, tasks.length, fitView]);
+  }, [goalId, points.length, tasks.length]);
 
+  // Pan to focused task swimlane only when the user actively picks a new task in Sidebar.
   useEffect(() => {
-    const el = containerRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    let width = el.clientWidth;
-    const ro = new ResizeObserver(() => {
-      if (width === el.clientWidth) return;
-      width = el.clientWidth;
-      if (autoFit.current) fitView();
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [fitView]);
-
-  // Pan to focused task swimlane when clicked in Sidebar
-  useEffect(() => {
-    if (!focusedTaskId) return;
-    const lane = layout.lanes.find((l) => l.taskId === focusedTaskId);
+    if (!focusedTaskId) {
+      lastFocusedTaskRef.current = null;
+      return;
+    }
+    if (lastFocusedTaskRef.current === focusedTaskId) return;
+    lastFocusedTaskRef.current = focusedTaskId;
+    const lane = lanesRef.current.find((l) => l.taskId === focusedTaskId);
     const el = containerRef.current;
     if (!lane || !el) return;
-    autoFit.current = false;
     const rect = el.getBoundingClientRect();
     setTransform((prev) => ({
       ...prev,
       x: Math.min(40, rect.width / 2 - (lane.x + lane.width / 2) * prev.scale),
       y: Math.max(24, rect.height * 0.25 - lane.y * prev.scale),
     }));
-  }, [focusedTaskId, layout.lanes]);
+  }, [focusedTaskId]);
 
   // Non-passive native wheel listener so pinch/Ctrl+wheel zooms canvas without zooming the browser page
   useEffect(() => {
@@ -227,7 +222,6 @@ export function GraphCanvas({
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      autoFit.current = false;
       const rect = el.getBoundingClientRect();
       if (e.ctrlKey || e.metaKey) {
         const pointerX = e.clientX - rect.left;
@@ -257,7 +251,6 @@ export function GraphCanvas({
   const zoomBy = (factor: number) => {
     const el = containerRef.current;
     if (!el) return;
-    autoFit.current = false;
     const rect = el.getBoundingClientRect();
     const cx = rect.width / 2;
     const cy = rect.height / 2;
@@ -291,7 +284,6 @@ export function GraphCanvas({
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const start = panStartRef.current;
     if (!start || start.pointerId !== e.pointerId) return;
-    autoFit.current = false;
     const dx = e.clientX - start.clientX;
     const dy = e.clientY - start.clientY;
     setTransform((prev) => ({
@@ -769,7 +761,6 @@ export function GraphCanvas({
                   )}
                 </div>
 
-                {/* Right Badges: Quiet Lock (if human-locked) + Session Read Pill (if >0) + Harness */}
                 <div
                   style={{
                     display: 'inline-flex',
@@ -778,6 +769,9 @@ export function GraphCanvas({
                     flexShrink: 0,
                   }}
                 >
+                  {point.spawnedByRunId && (
+                    <span className="tf-badge tf-badge-spawned">自动派生</span>
+                  )}
                   {point.lockedByHuman && (
                     <span
                       style={{

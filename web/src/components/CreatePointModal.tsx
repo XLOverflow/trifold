@@ -28,6 +28,8 @@ interface CreatePointModalProps {
   }) => Promise<void>;
 }
 
+const NEW_TASK_OPTION = '__new__';
+
 export function CreatePointModal({
   open,
   tasks,
@@ -51,10 +53,13 @@ export function CreatePointModal({
     if (!open) return;
     if (defaultTaskId && tasks.some((t) => t.id === defaultTaskId)) {
       setTaskId(defaultTaskId);
+      setNewTaskTitle('');
     } else if (tasks[0]) {
       setTaskId(tasks[0].id);
+      setNewTaskTitle('');
     } else {
-      setTaskId('');
+      setTaskId(NEW_TASK_OPTION);
+      setNewTaskTitle('默认任务');
     }
     setTitle('');
     setPrompt('');
@@ -64,6 +69,7 @@ export function CreatePointModal({
 
   if (!open) return null;
 
+  const creatingNewTask = tasks.length === 0 || taskId === NEW_TASK_OPTION;
   const harnessInfo = harnesses.find((h) => h.kind === harness);
   const availableModels = harnessInfo?.models ?? [];
 
@@ -76,11 +82,12 @@ export function CreatePointModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !prompt.trim() || submitting) return;
+    if (creatingNewTask && !newTaskTitle.trim()) return;
     setSubmitting(true);
     try {
       await onCreate({
-        taskId: taskId || undefined,
-        newTaskTitle: !taskId ? newTaskTitle.trim() || '默认任务' : undefined,
+        taskId: creatingNewTask ? undefined : taskId || undefined,
+        newTaskTitle: creatingNewTask ? newTaskTitle.trim() : undefined,
         title: title.trim(),
         prompt: prompt.trim(),
         harness,
@@ -147,18 +154,32 @@ export function CreatePointModal({
                 所属任务
               </label>
               {tasks.length > 0 ? (
-                <select
-                  id="cp-task"
-                  className="tf-select"
-                  value={taskId}
-                  onChange={(e) => setTaskId(e.target.value)}
-                >
-                  {tasks.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.title}
-                    </option>
-                  ))}
-                </select>
+                <>
+                  <select
+                    id="cp-task"
+                    className="tf-select"
+                    value={taskId}
+                    onChange={(e) => setTaskId(e.target.value)}
+                  >
+                    {tasks.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title}
+                      </option>
+                    ))}
+                    <option value={NEW_TASK_OPTION}>+ 新建任务…</option>
+                  </select>
+                  {creatingNewTask && (
+                    <input
+                      className="tf-input"
+                      value={newTaskTitle}
+                      onChange={(e) => setNewTaskTitle(e.target.value)}
+                      placeholder="新任务名称（必填）"
+                      aria-label="新任务名称"
+                      autoFocus
+                      required
+                    />
+                  )}
+                </>
               ) : (
                 <input
                   id="cp-task"
@@ -343,7 +364,7 @@ export function CreatePointModal({
           <button
             type="submit"
             className="tf-btn tf-btn-primary"
-            disabled={!title.trim() || !prompt.trim() || submitting}
+            disabled={!title.trim() || !prompt.trim() || (creatingNewTask && !newTaskTitle.trim()) || submitting}
           >
             {submitting ? <Loader2 size={14} className="animate-spin" /> : null}
             <span>创建探索点</span>

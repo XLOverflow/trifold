@@ -32,6 +32,7 @@ import {
   deleteEdge,
   deleteGoal,
   deletePoint,
+  deleteTask,
   fetchGoalGraph,
   fetchGoals,
   fetchHealth,
@@ -46,10 +47,11 @@ import {
   updateGoal,
   updatePoint,
   updateSettings,
+  updateTask,
   useTrifoldEvents,
   type HealthResponse,
 } from './lib/api.ts';
-import { computeReadyPointIds, isPointLive } from './lib/layout.ts';
+import { computeReadyPointIds, getHarnessShortName, isPointLive } from './lib/layout.ts';
 import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
 import { CommandBar } from './components/CommandBar.tsx';
 import { GraphCanvas } from './components/GraphCanvas.tsx';
@@ -58,6 +60,7 @@ import { ListView, summarizeTokens } from './components/ListView.tsx';
 import { PointDrawer } from './components/PointDrawer.tsx';
 import { ImportSessionModal, type ImportMode } from './components/ImportSessionModal.tsx';
 import { CreatePointModal } from './components/CreatePointModal.tsx';
+import { SettingsModal } from './components/SettingsModal.tsx';
 
 type ViewMode = 'graph' | 'inbox' | 'list';
 
@@ -95,6 +98,7 @@ export function App() {
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
+  const [refreshingHealth, setRefreshingHealth] = useState(true);
 
   const [goals, setGoals] = useState<Goal[]>([]);
   const [goalsLoaded, setGoalsLoaded] = useState(false);
@@ -122,6 +126,7 @@ export function App() {
     taskId?: string | null;
   }>({ open: false });
   const [importMode, setImportMode] = useState<ImportMode | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [previewPlan, setPreviewPlan] = useState<PlanResult | null>(null);
   const [planning, setPlanning] = useState(false);
@@ -143,17 +148,30 @@ export function App() {
     [],
   );
 
+  const handleRefreshHealth = useCallback(async (refresh = true) => {
+    setRefreshingHealth(true);
+    try {
+      const next = await fetchHealth({ refresh });
+      setHealth(next);
+      setHealthError(null);
+      if (refresh) {
+        const summary = next.harnesses.map(h =>
+          `${getHarnessShortName(h.kind)} ${h.available ? '就绪' : '离线'}`,
+        );
+        pushToast(summary.join(' · '));
+      }
+    } catch (err) {
+      const message = getErrorMessage(err);
+      setHealthError(message);
+      if (refresh) pushToast(`重新检测失败：${message}`, 'error');
+    } finally {
+      setRefreshingHealth(false);
+    }
+  }, [pushToast]);
+
   // Initial health & goals load
   useEffect(() => {
-    void (async () => {
-      try {
-        const h = await fetchHealth();
-        setHealth(h);
-        setHealthError(null);
-      } catch (err) {
-        setHealthError(getErrorMessage(err));
-      }
-    })();
+    void handleRefreshHealth(false);
 
     void (async () => {
       try {
@@ -166,7 +184,7 @@ export function App() {
         setGoalsLoaded(true);
       }
     })();
-  }, [pushToast]);
+  }, [handleRefreshHealth, pushToast]);
 
   // Load graph snapshot for selected goal
   const refreshGraph = useCallback(
@@ -257,6 +275,10 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (importMode) return; // The native dialog handles Escape and guards in-flight writes.
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        return;
+      }
       if (createPointModal.open) {
         setCreatePointModal({ open: false });
         return;
@@ -272,7 +294,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [importMode, createPointModal.open, selectedPointId, previewPlan]);
+  }, [importMode, settingsOpen, createPointModal.open, selectedPointId, previewPlan]);
 
   // Derived graph collections
   const tasks = snapshot?.tasks ?? [];
@@ -308,6 +330,11 @@ export function App() {
 
   const staleCount = useMemo(
     () => points.filter((p) => p.status === 'stale').length,
+    [points],
+  );
+
+  const autoSpawnedCount = useMemo(
+    () => points.filter((p) => Boolean(p.spawnedByRunId)).length,
     [points],
   );
 
@@ -428,6 +455,41 @@ export function App() {
     } catch (err) {
       pushToast(`创建任务失败：${getErrorMessage(err)}`, 'error');
       throw err;
+    }
+  };
+
+  const handleUpdateTask = async (
+    taskId: string,
+    data: { title?: string; description?: string },
+  ) => {
+    if (!selectedGoalId) return;
+    try {
+      const res = await updateTask(taskId, data);
+      await refreshGraph(selectedGoalId, { silent: true });
+      if (res.staledPointIds.length > 0) {
+        pushToast(`任务已保存，${res.staledPointIds.length} 个探索点标为需重算`, 'warning');
+      } else {
+        pushToast('任务已保存');
+      }
+    } catch (err) {
+      pushToast(`更新任务失败：${getErrorMessage(err)}`, 'error');
+      throw err;
+    }
+  };
+
+  const handleDeleteTask = async (taskId: string) => {
+    if (!selectedGoalId) return;
+    try {
+      await deleteTask(taskId);
+      setFocusedTaskId((cur) => (cur === taskId ? null : cur));
+      if (selectedPoint?.taskId === taskId) {
+        setSelectedPointId(null);
+        setJumpBackStack([]);
+      }
+      await refreshGraph(selectedGoalId, { silent: true });
+      pushToast('任务已删除');
+    } catch (err) {
+      pushToast(`删除任务失败：${getErrorMessage(err)}`, 'error');
     }
   };
 
@@ -626,37 +688,16 @@ export function App() {
     }
   };
 
-  const handlePlan = async (
-    instruction: string,
-    harness: HarnessKind,
-    apply: boolean,
-  ) => {
+  const handlePlan = async (instruction: string, harness: HarnessKind) => {
     if (!selectedGoalId) return;
     setPlanning(true);
     try {
       const result = await planGoal(selectedGoalId, {
         instruction,
         harness,
-        apply,
+        apply: false,
       });
-      if (apply) {
-        setPreviewPlan(null);
-        if (result.snapshot) {
-          setSnapshot(result.snapshot);
-        } else {
-          await refreshGraph(selectedGoalId, { silent: true });
-        }
-        const staleMsg =
-          result.staledPointIds.length > 0
-            ? `，${result.staledPointIds.length} 个下游点标记为过期`
-            : '';
-        pushToast(
-          `已应用图谱改动（${result.ops.length} 项操作${staleMsg}）`,
-          result.staledPointIds.length > 0 ? 'warning' : 'info',
-        );
-      } else {
-        setPreviewPlan(result);
-      }
+      setPreviewPlan(result);
     } catch (err) {
       pushToast(`规划失败：${getErrorMessage(err)}`, 'error');
     } finally {
@@ -751,6 +792,7 @@ export function App() {
     }) => {
       try {
         const res = await updateSettings(body);
+        setHealthError(null);
         setHealth((prev) =>
           prev
             ? { ...prev, settings: res.settings, harnesses: res.harnesses }
@@ -775,7 +817,6 @@ export function App() {
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         health={health}
         healthError={healthError}
-        onUpdateSettings={handleUpdateSettings}
         sseState={sseState}
         goals={goals}
         selectedGoalId={selectedGoalId}
@@ -788,12 +829,18 @@ export function App() {
         focusedTaskId={focusedTaskId}
         onFocusTask={(id) => setFocusedTaskId(id)}
         onCreateTask={handleCreateTask}
+        onUpdateTask={handleUpdateTask}
+        onDeleteTask={handleDeleteTask}
         onOpenCreatePoint={(taskId) =>
           setCreatePointModal({ open: true, taskId })
         }
         onOpenImportSession={() => {
           setSidebarOpen(false);
           setImportMode('organize');
+        }}
+        onOpenSettings={() => {
+          setSidebarOpen(false);
+          setSettingsOpen(true);
         }}
       />
 
@@ -946,11 +993,8 @@ export function App() {
         {selectedGoal && (
           <CommandBar
             disabled={snapshot?.goal.id !== selectedGoalId}
-            autoAdvance={selectedGoal.autoAdvance}
-            onToggleAutoAdvance={async () => {
-              if (selectedGoal.archived) return pushToast('请先取消归档，再开启自动推进');
-              await handleUpdateGoal(selectedGoal.id, { autoAdvance: !selectedGoal.autoAdvance });
-            }}
+            goal={selectedGoal}
+            onToggleAutoAdvance={(autoAdvance) => handleUpdateGoal(selectedGoal.id, { autoAdvance })}
             defaultHarness={defaultHarness}
             readyCount={readyCount}
             staleCount={staleCount}
@@ -1093,7 +1137,7 @@ export function App() {
                   tasks={tasks}
                   allPoints={points}
                   edges={edges}
-                  runs={runsByPoint[selectedPoint.id] ?? []}
+                  runsByPoint={runsByPoint}
                   crossReads={crossReads}
                   liveRunIds={liveRunIds}
                   harnesses={health?.harnesses ?? []}
@@ -1152,6 +1196,21 @@ export function App() {
           onCommit={handleCommitGoals}
         />
       )}
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        health={health}
+        healthError={healthError}
+        refreshingHealth={refreshingHealth}
+        onRefreshHealth={handleRefreshHealth}
+        goal={selectedGoal ?? null}
+        autoSpawnedCount={autoSpawnedCount}
+        onUpdateSettings={handleUpdateSettings}
+        onUpdateMaxAutoSpawns={(goalId, maxAutoSpawns) =>
+          handleUpdateGoal(goalId, { maxAutoSpawns })
+        }
+      />
 
       {/* Non-intrusive Hairline Toast Stack */}
       {toasts.length > 0 && (

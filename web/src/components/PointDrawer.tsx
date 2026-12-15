@@ -29,6 +29,7 @@ import type {
   CrossReadRecord,
   Edge,
   Goal,
+  GoalGraphSnapshot,
   HarnessKind,
   HarnessStatus,
   Point,
@@ -63,7 +64,7 @@ interface PointDrawerProps {
   tasks: Task[];
   allPoints: Point[];
   edges: Edge[];
-  runs: Run[];
+  runsByPoint: GoalGraphSnapshot['runsByPoint'];
   crossReads: CrossReadRecord[];
   liveRunIds: string[];
   harnesses: HarnessStatus[];
@@ -132,7 +133,7 @@ export function PointDrawer({
   tasks,
   allPoints,
   edges,
-  runs,
+  runsByPoint,
   crossReads,
   liveRunIds,
   harnesses,
@@ -164,7 +165,15 @@ export function PointDrawer({
   const moveBlocked = live || point.status === 'running' || !!point.activeRunId;
   const task = tasks.find((t) => t.id === point.taskId);
   const statusMeta = getStatusPresentation(point.status, live);
+  const runs = runsByPoint[point.id] ?? [];
   const latestRun = runs[0];
+
+  const spawnParent = useMemo(
+    () => point.spawnedByRunId
+      ? allPoints.find((p) => runsByPoint[p.id]?.some((run) => run.id === point.spawnedByRunId))
+      : undefined,
+    [point.spawnedByRunId, allPoints, runsByPoint],
+  );
 
   const pointsById = useMemo(
     () => new Map(allPoints.map((p) => [p.id, p])),
@@ -393,7 +402,7 @@ export function PointDrawer({
           <button
             type="button"
             className="tf-btn tf-btn-sm tf-btn-ghost"
-            style={{ height: 24, padding: '0 6px' }}
+            style={{ height: 24, padding: '0 6px', maxWidth: '100%' }}
             onClick={onJumpBack}
           >
             <ArrowLeft size={13} />
@@ -943,6 +952,25 @@ export function PointDrawer({
             gap: 20,
           }}
         >
+          {point.spawnedByRunId && (
+            <div className="tf-spawn-lineage">
+              <GitFork size={13} aria-hidden="true" />
+              {spawnParent ? (
+                <>
+                  由节点
+                  <button
+                    type="button"
+                    className="tf-btn tf-btn-sm tf-btn-ghost"
+                    title={spawnParent.title}
+                    onClick={() => onNavigatePoint(spawnParent.id, 'overview', true)}
+                  >
+                    <span className="tf-clamp-1">{spawnParent.title}</span>
+                  </button>
+                  自动派生
+                </>
+              ) : '由 Agent 运行自动派生'}
+            </div>
+          )}
           {latestRun?.usage && <RunTelemetry run={latestRun} latest />}
           {/* Unified Intent & Requirements + Quiet Human Lock */}
           <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -1641,7 +1669,8 @@ function RunTelemetry({ run, latest, sessionEvents }: {
 
 function SessionPanel({
   point, runs, liveRunIds, liveEventTick, crossReads, pointsById, onNavigatePoint,
-}: Pick<PointDrawerProps, 'point' | 'runs' | 'liveRunIds' | 'liveEventTick' | 'crossReads' | 'onNavigatePoint'> & {
+}: Pick<PointDrawerProps, 'point' | 'liveRunIds' | 'liveEventTick' | 'crossReads' | 'onNavigatePoint'> & {
+  runs: Run[];
   pointsById: Map<string, Point>;
 }) {
   const [selectedRunId, setSelectedRunId] = useState('');
@@ -2042,7 +2071,7 @@ function SessionTimeline({
               pointId={pointId}
               runId={view.runId}
               targetPointTitle={event.targetPointId ? pointsById.get(event.targetPointId)?.title : undefined}
-              onJumpTarget={id => onNavigatePoint(id, 'session', true)}
+              onJumpTarget={id => onNavigatePoint(id, event.kind === 'graph_op' ? 'overview' : 'session', true)}
             />
           ))}
           {remaining > 0 && (
@@ -2079,7 +2108,7 @@ function SessionEventRow({
   const [error, setError] = useState<string | null>(null);
   const current = detail ?? event;
   const isError = isErrorEvent(event);
-  const isCrossRead = event.kind === 'cross_read' || Boolean(event.targetPointId);
+  const isCrossRead = event.kind === 'cross_read';
   const preview = event.text;
   const title = event.title || event.toolName;
 
@@ -2123,7 +2152,7 @@ function SessionEventRow({
         <span className={`tf-badge ${isError ? 'tf-badge-failed' : isCrossRead ? 'tf-badge-xread' : ''}`}>
           {EVENT_KIND_LABEL[event.kind]}
         </span>
-        <span className="tf-clamp-1">
+        <span className="tf-clamp-1" title={title}>
           <strong>{title}</strong>
           {!expanded && preview && preview !== title && (
             <> {event.kind === 'message' ? markdownPreview(preview) : preview}</>
@@ -2134,13 +2163,16 @@ function SessionEventRow({
       {expanded && (
         <div className="tf-event-body">
           <div className="tf-event-actions">
-            {event.targetPointId && (
+            {event.targetPointId && targetPointTitle && (
               <button
                 type="button"
-                className="tf-badge tf-badge-xread tf-clamp-1"
+                className="tf-badge tf-badge-xread"
+                title={targetPointTitle}
                 onClick={() => onJumpTarget(event.targetPointId!)}
               >
-                <BookOpen size={11} /> 跳转到 {targetPointTitle ?? event.targetPointId} <ArrowRight size={11} />
+                {event.kind === 'graph_op' ? <GitFork size={11} /> : <BookOpen size={11} />}
+                <span className="tf-clamp-1">跳转到 {targetPointTitle}</span>
+                <ArrowRight size={11} />
               </button>
             )}
             <button

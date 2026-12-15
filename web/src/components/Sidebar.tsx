@@ -12,26 +12,24 @@ import {
   Pin,
   PinOff,
   Plus,
-  SlidersHorizontal,
+  Settings,
   Sun,
   Trash2,
   X,
   type LucideIcon,
 } from 'lucide-react';
 import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
-import {
-  REASONING_EFFORTS,
-  type Goal,
-  type HarnessKind,
-  type Point,
-  type ReasoningEffort,
-  type Task,
+import type {
+  Goal,
+  Point,
+  Task,
 } from '../../../shared/types.ts';
 import {
   pickDirectory,
   type HealthResponse,
   type SseConnectionState,
 } from '../lib/api.ts';
+import { getHarnessShortName } from '../lib/layout.ts';
 
 interface SidebarProps {
   open: boolean;
@@ -40,10 +38,6 @@ interface SidebarProps {
   onToggleTheme: () => void;
   health: HealthResponse | null;
   healthError: string | null;
-  onUpdateSettings: (body: {
-    defaultEffort?: ReasoningEffort;
-    defaultModels?: Partial<Record<HarnessKind, string | null>>;
-  }) => Promise<void>;
   sseState: SseConnectionState;
   goals: Goal[];
   selectedGoalId: string | null;
@@ -60,8 +54,11 @@ interface SidebarProps {
   focusedTaskId: string | null;
   onFocusTask: (taskId: string | null) => void;
   onCreateTask: (data: { title: string; description?: string }) => Promise<void>;
+  onUpdateTask: (taskId: string, data: { title?: string; description?: string }) => Promise<void>;
+  onDeleteTask: (taskId: string) => Promise<void>;
   onOpenCreatePoint: (taskId?: string) => void;
   onOpenImportSession: () => void;
+  onOpenSettings: () => void;
 }
 
 export function TrifoldLogo({ size = 20 }: { size?: number }) {
@@ -119,7 +116,6 @@ export function Sidebar({
   onToggleTheme,
   health,
   healthError,
-  onUpdateSettings,
   sseState,
   goals,
   selectedGoalId,
@@ -132,8 +128,11 @@ export function Sidebar({
   focusedTaskId,
   onFocusTask,
   onCreateTask,
+  onUpdateTask,
+  onDeleteTask,
   onOpenCreatePoint,
   onOpenImportSession,
+  onOpenSettings,
 }: SidebarProps) {
   const [showNewGoal, setShowNewGoal] = useState(false);
   const [goalTitle, setGoalTitle] = useState('');
@@ -160,8 +159,11 @@ export function Sidebar({
   const [taskTitle, setTaskTitle] = useState('');
   const [taskDesc, setTaskDesc] = useState('');
   const [creatingTask, setCreatingTask] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
-  const [savingSettings, setSavingSettings] = useState(false);
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
+  const [editTaskTitle, setEditTaskTitle] = useState('');
+  const [editTaskDesc, setEditTaskDesc] = useState('');
+  const [savingTask, setSavingTask] = useState(false);
+  const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<string | null>(null);
 
   const sortedTasks = [...tasks].sort((a, b) => {
     if (a.position !== b.position) return a.position - b.position;
@@ -209,6 +211,8 @@ export function Sidebar({
   const selectGoal = (id: string) => {
     onSelectGoal(id);
     setConfirmDeleteGoalId(null);
+    setEditingTaskId(null);
+    setConfirmDeleteTaskId(null);
     onCloseMobile();
   };
 
@@ -264,23 +268,29 @@ export function Sidebar({
     }
   };
 
-  const codexHealth = health?.harnesses.find((h) => h.kind === 'codex');
-  const agyHealth = health?.harnesses.find((h) => h.kind === 'agy');
-  const defaultEffort: ReasoningEffort = health?.settings?.defaultEffort ?? 'high';
-  const defaultModels = health?.settings?.defaultModels ?? {};
+  const beginEditTask = (t: Task) => {
+    setConfirmDeleteTaskId(null);
+    setEditingTaskId(t.id);
+    setEditTaskTitle(t.title);
+    setEditTaskDesc(t.description ?? '');
+  };
 
-  const handleSaveSettings = async (body: {
-    defaultEffort?: ReasoningEffort;
-    defaultModels?: Partial<Record<HarnessKind, string | null>>;
-  }) => {
-    if (savingSettings) return;
-    setSavingSettings(true);
+  const handleSaveEditTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingTaskId || !editTaskTitle.trim() || savingTask) return;
+    setSavingTask(true);
     try {
-      await onUpdateSettings(body);
+      await onUpdateTask(editingTaskId, {
+        title: editTaskTitle.trim(),
+        description: editTaskDesc.trim(),
+      });
+      setEditingTaskId(null);
     } finally {
-      setSavingSettings(false);
+      setSavingTask(false);
     }
   };
+
+  const harnesses = health?.harnesses ?? [];
 
   return (
     <>
@@ -337,159 +347,18 @@ export function Sidebar({
           </div>
         </div>
 
-        {/* Live Runtime Health Strip */}
-        <div
-          style={{
-            padding: '10px 14px',
-            borderBottom: '1px solid var(--color-border)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 6,
-            flexShrink: 0,
-          }}
-        >
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-            }}
-          >
-            <HarnessHealthPill label="Codex" status={codexHealth} />
-            <HarnessHealthPill label="AGY" status={agyHealth} />
-          </div>
-          <button
-            type="button"
-            onClick={() => setShowSettings((v) => !v)}
-            aria-expanded={showSettings}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              width: '100%',
-              padding: '4px 8px',
-              borderRadius: 'var(--radius-tight)',
-              border: '1px solid var(--color-border)',
-              background: showSettings
-                ? 'var(--color-surface-soft)'
-                : 'var(--color-canvas)',
-              color: 'var(--color-body)',
-              fontSize: 'var(--text-caption)',
-              cursor: 'pointer',
-            }}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <SlidersHorizontal size={12} style={{ color: 'var(--color-muted)' }} />
-              <span>默认思考强度</span>
-            </span>
-            <span
-              className="tf-mono"
-              style={{ fontWeight: 600, color: 'var(--color-ink)' }}
-            >
-              {defaultEffort}
-            </span>
-          </button>
-          {showSettings && (
-            <div
-              style={{
-                padding: '8px',
-                borderRadius: 'var(--radius-tight)',
-                border: '1px solid var(--color-border)',
-                background: 'var(--color-canvas)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-              }}
-            >
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(4, 1fr)',
-                  gap: 4,
-                }}
-                role="group"
-                aria-label="默认思考强度"
-              >
-                {REASONING_EFFORTS.map((level) => {
-                  const active = defaultEffort === level;
-                  return (
-                    <button
-                      key={level}
-                      type="button"
-                      disabled={savingSettings}
-                      onClick={() => void handleSaveSettings({ defaultEffort: level })}
-                      className="tf-mono"
-                      style={{
-                        height: 24,
-                        borderRadius: 4,
-                        border: active
-                          ? '1px solid var(--color-ink)'
-                          : '1px solid var(--color-border)',
-                        background: active
-                          ? 'var(--color-ink)'
-                          : 'transparent',
-                        color: active
-                          ? 'var(--color-surface)'
-                          : 'var(--color-body)',
-                        fontSize: 'var(--text-caption)',
-                        fontWeight: active ? 600 : 400,
-                        cursor: 'pointer',
-                      }}
-                    >
-                      {level}
-                    </button>
-                  );
-                })}
-              </div>
-              {([
-                ['codex', 'Codex 默认模型', codexHealth],
-                ['agy', 'AGY 默认模型', agyHealth],
-              ] as const).map(([kind, label, info]) => {
-                const models = info?.models ?? [];
-                const current = defaultModels[kind] ?? '';
-                if (!models.length && !current) return null;
-                return (
-                  <label
-                    key={kind}
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 3,
-                      fontSize: 'var(--text-caption)',
-                      color: 'var(--color-muted)',
-                    }}
-                  >
-                    <span>{label}</span>
-                    <select
-                      className="tf-select tf-mono"
-                      style={{ height: 26, fontSize: 'var(--text-caption)' }}
-                      disabled={savingSettings}
-                      value={current}
-                      onChange={(e) =>
-                        void handleSaveSettings({
-                          defaultModels: { [kind]: e.target.value || null },
-                        })
-                      }
-                    >
-                      <option value="">自动（CLI 默认）</option>
-                      {models.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                      {current && !models.includes(current) && (
-                        <option value={current}>{current}</option>
-                      )}
-                    </select>
-                  </label>
-                );
-              })}
-            </div>
-          )}
+        {/* Compact Scalable Runtime Summary Strip */}
+        <div className="tf-harness-strip">
+          <HarnessSummaryBar
+            harnesses={harnesses}
+            loaded={Boolean(health)}
+            hasError={Boolean(healthError)}
+            onOpenSettings={onOpenSettings}
+          />
           {healthError && (
             <div
               style={{
+                padding: '0 6px',
                 fontSize: 'var(--text-caption)',
                 color: 'var(--color-danger)',
               }}
@@ -500,6 +369,7 @@ export function Sidebar({
           {sseState.reconnecting && (
             <div
               style={{
+                padding: '0 6px',
                 fontSize: 'var(--text-caption)',
                 color: 'var(--color-stale)',
                 display: 'flex',
@@ -961,6 +831,59 @@ export function Sidebar({
                       (p) => p.status === 'done',
                     ).length;
                     const focused = focusedTaskId === t.id;
+                    const isEditing = editingTaskId === t.id;
+                    const isConfirmingDel = confirmDeleteTaskId === t.id;
+
+                    if (isEditing) {
+                      return (
+                        <form
+                          key={t.id}
+                          onSubmit={handleSaveEditTask}
+                          style={{
+                            padding: 10,
+                            borderRadius: 'var(--radius-tight)',
+                            border: '1px solid var(--color-border-strong)',
+                            background: 'var(--color-canvas)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                          }}
+                        >
+                          <input
+                            className="tf-input"
+                            placeholder="任务名称"
+                            value={editTaskTitle}
+                            onChange={(e) => setEditTaskTitle(e.target.value)}
+                            autoFocus
+                            required
+                          />
+                          <input
+                            className="tf-input"
+                            style={{ fontSize: 'var(--text-caption)' }}
+                            placeholder="任务描述（可选）"
+                            value={editTaskDesc}
+                            onChange={(e) => setEditTaskDesc(e.target.value)}
+                          />
+                          <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                            <button
+                              type="button"
+                              className="tf-btn tf-btn-sm tf-btn-ghost"
+                              onClick={() => setEditingTaskId(null)}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="submit"
+                              className="tf-btn tf-btn-sm tf-btn-primary"
+                              disabled={!editTaskTitle.trim() || savingTask}
+                            >
+                              {savingTask ? '保存…' : '保存'}
+                            </button>
+                          </div>
+                        </form>
+                      );
+                    }
+
                     return (
                       <div
                         key={t.id}
@@ -981,6 +904,7 @@ export function Sidebar({
                         <button
                           type="button"
                           onClick={() => onFocusTask(focused ? null : t.id)}
+                          title={t.description ? `${t.title}\n${t.description}` : t.title}
                           style={{
                             flex: 1,
                             minWidth: 0,
@@ -992,7 +916,7 @@ export function Sidebar({
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'space-between',
-                            gap: 8,
+                            gap: 6,
                           }}
                         >
                           <span
@@ -1017,16 +941,66 @@ export function Sidebar({
                             {doneCount}/{taskPoints.length}
                           </span>
                         </button>
-                        <button
-                          type="button"
-                          className="tf-icon-btn"
-                          style={{ width: 22, height: 22 }}
-                          onClick={() => onOpenCreatePoint(t.id)}
-                          aria-label={`在 ${t.title} 下新建探索点`}
-                          title="在此任务下新建探索点"
-                        >
-                          <Plus size={13} />
-                        </button>
+
+                        {!isConfirmingDel ? (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="tf-icon-btn"
+                              style={{ width: 22, height: 22 }}
+                              onClick={() => onOpenCreatePoint(t.id)}
+                              aria-label={`在 ${t.title} 下新建探索点`}
+                              title="在此任务下新建探索点"
+                            >
+                              <Plus size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="tf-icon-btn"
+                              style={{ width: 22, height: 22 }}
+                              onClick={() => beginEditTask(t)}
+                              aria-label={`编辑任务 ${t.title}`}
+                              title="编辑任务"
+                            >
+                              <Pencil size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="tf-icon-btn"
+                              style={{ width: 22, height: 22 }}
+                              onClick={() => setConfirmDeleteTaskId(t.id)}
+                              aria-label={`删除任务 ${t.title}`}
+                              title={taskPoints.length > 0 ? `删除任务（含 ${taskPoints.length} 个探索点）` : '删除任务'}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        ) : (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="tf-btn tf-btn-sm tf-btn-danger"
+                              style={{ height: 24, padding: '0 6px', whiteSpace: 'nowrap' }}
+                              title={taskPoints.length > 0 ? `将同时删除该任务下的 ${taskPoints.length} 个探索点` : '确认删除任务'}
+                              onClick={async () => {
+                                await onDeleteTask(t.id);
+                                setConfirmDeleteTaskId(null);
+                              }}
+                            >
+                              <Check size={12} />
+                              删除
+                            </button>
+                            <button
+                              type="button"
+                              className="tf-icon-btn"
+                              style={{ width: 24, height: 24 }}
+                              onClick={() => setConfirmDeleteTaskId(null)}
+                              aria-label="取消删除任务"
+                            >
+                              <X size={13} />
+                            </button>
+                          </div>
+                        )}
                       </div>
                     );
                   })
@@ -1047,14 +1021,28 @@ export function Sidebar({
             flexShrink: 0,
           }}
         >
-          <button
-            type="button"
-            className="tf-btn"
-            style={{ width: '100%' }}
-            onClick={onOpenImportSession}
-          >
-            <Download size={14} />导入本地会话
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type="button"
+              className="tf-btn"
+              style={{ flexShrink: 0 }}
+              onClick={onOpenSettings}
+              aria-label="打开设置"
+              title="全局默认与当前目标设置"
+            >
+              <Settings size={14} />
+              <span>设置</span>
+            </button>
+            <button
+              type="button"
+              className="tf-btn"
+              style={{ flex: 1, minWidth: 0 }}
+              onClick={onOpenImportSession}
+            >
+              <Download size={14} />
+              <span>导入本地会话</span>
+            </button>
+          </div>
           {health?.dataDir && (
             <div
               className="tf-mono tf-clamp-1"
@@ -1077,59 +1065,76 @@ export function Sidebar({
   );
 }
 
-function HarnessHealthPill({
-  label,
-  status,
+function HarnessSummaryBar({
+  harnesses,
+  loaded,
+  hasError,
+  onOpenSettings,
 }: {
-  label: string;
-  status: HealthResponse['harnesses'][number] | undefined;
+  harnesses: HealthResponse['harnesses'];
+  loaded: boolean;
+  hasError: boolean;
+  onOpenSettings: () => void;
 }) {
-  const titleText = !status
-    ? `${label}：状态未知`
-    : status.available
-      ? `${label} 可用${status.version ? ` (${status.version})` : ''}${status.defaultModel ? ` · 默认 ${status.defaultModel}` : ''}`
-      : `${label} 不可用${status.detail ? `：${status.detail}` : ''}`;
+  const ready = harnesses.filter((h) => h.available);
+  const total = harnesses.length;
+  const readyNames = ready.map((h) => getHarnessShortName(h.kind));
+
+  let summaryText: string;
+  if (!loaded) {
+    summaryText = hasError ? '执行器未连接' : '检测执行器…';
+  } else if (readyNames.length === 0) {
+    summaryText = '无可用执行器';
+  } else if (readyNames.length <= 2) {
+    summaryText = readyNames.join(' · ');
+  } else {
+    summaryText = `${readyNames.slice(0, 2).join(' · ')} +${readyNames.length - 2}`;
+  }
+
+  const dotStyle = !loaded && !hasError
+    ? { background: 'transparent', border: '1.5px solid var(--color-faint)' }
+    : hasError || (loaded && ready.length === 0)
+      ? { background: 'transparent', border: '1.5px solid var(--color-danger)' }
+      : ready.length === total
+        ? { background: 'var(--color-done)' }
+        : { background: 'var(--color-stale)' };
+
+  const tooltipLines = harnesses.map((h) => {
+    const label = getHarnessShortName(h.kind);
+    return h.available
+      ? `${label}：就绪${h.version ? ` (${h.version})` : ''}${h.defaultModel ? ` · 默认 ${h.defaultModel}` : ''}`
+      : `${label}：离线${h.detail ? `（${h.detail}）` : ''}`;
+  });
+  const titleText = [
+    ...(tooltipLines.length ? tooltipLines : ['正在检测本地执行器']),
+    '点击打开设置查看详情或重新检测',
+  ].join('\n');
 
   return (
-    <div
+    <button
+      type="button"
+      className="tf-harness-summary"
       title={titleText}
-      style={{
-        flex: 1,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: 6,
-        padding: '4px 8px',
-        borderRadius: 'var(--radius-tight)',
-        border: '1px solid var(--color-border)',
-        background: 'var(--color-canvas)',
-        fontSize: 'var(--text-caption)',
-      }}
+      aria-label="查看本地执行器状态"
+      aria-haspopup="dialog"
+      onClick={onOpenSettings}
     >
-      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+      <span className="tf-harness-summary-left">
+        <span className="tf-dot" style={dotStyle} aria-hidden="true" />
         <span
-          className="tf-dot"
-          style={
-            !status
-              ? {
-                  background: 'transparent',
-                  border: '1.5px solid var(--color-faint)',
-                }
-              : status.available
-                ? { background: 'var(--color-done)' }
-                : {
-                    background: 'transparent',
-                    border: '1.5px solid var(--color-danger)',
-                  }
-          }
-        />
-        <span className="tf-mono" style={{ fontWeight: 500 }}>
-          {label}
+          className="tf-mono tf-clamp-1"
+          style={{
+            color: loaded && ready.length === 0 ? 'var(--color-danger)' : 'var(--color-body)',
+            fontWeight: 500,
+          }}
+        >
+          {summaryText}
         </span>
       </span>
-      <span style={{ color: 'var(--color-muted)' }}>
-        {!status ? '—' : status.available ? '就绪' : '离线'}
+      <span className="tf-harness-summary-right tf-mono tf-tabular">
+        <span>{loaded && total > 0 ? `${ready.length}/${total}` : '—'}</span>
+        <ChevronRight size={12} aria-hidden="true" />
       </span>
-    </div>
+    </button>
   );
 }

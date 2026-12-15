@@ -82,8 +82,8 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return payload as T;
 }
 
-export function fetchHealth(): Promise<HealthResponse> {
-  return requestJson<HealthResponse>('/api/health');
+export function fetchHealth(opts?: { refresh?: boolean }): Promise<HealthResponse> {
+  return requestJson<HealthResponse>(opts?.refresh ? '/api/health?refresh=true' : '/api/health');
 }
 
 export function updateSettings(body: {
@@ -162,6 +162,25 @@ export function createTask(
       body: JSON.stringify(body),
     },
   );
+}
+
+export function updateTask(
+  taskId: string,
+  body: { title?: string; description?: string },
+): Promise<{ task: Task; staledPointIds: string[] }> {
+  return requestJson<{ task: Task; staledPointIds: string[] }>(
+    `/api/tasks/${encodeURIComponent(taskId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function deleteTask(taskId: string): Promise<{ ok: true }> {
+  return requestJson<{ ok: true }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'DELETE',
+  });
 }
 
 export function createPoint(

@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  Goal,
   GraphPatchOp,
   HarnessKind,
   PlanResult,
@@ -21,8 +22,8 @@ import { getHarnessShortName } from '../lib/layout.ts';
 
 interface CommandBarProps {
   disabled: boolean;
-  autoAdvance: boolean;
-  onToggleAutoAdvance: () => Promise<void>;
+  goal: Goal;
+  onToggleAutoAdvance: (autoAdvance: boolean) => Promise<void>;
   defaultHarness: HarnessKind;
   readyCount: number;
   staleCount: number;
@@ -31,7 +32,7 @@ interface CommandBarProps {
   planning: boolean;
   applyingPreview: boolean;
   runningReady: boolean;
-  onPlan: (instruction: string, harness: HarnessKind, apply: boolean) => Promise<void>;
+  onPlan: (instruction: string, harness: HarnessKind) => Promise<void>;
   onApplyPreview: (plan: PlanResult) => Promise<void>;
   onDismissPreview: () => void;
   onOpenCreatePoint: () => void;
@@ -40,7 +41,7 @@ interface CommandBarProps {
 
 export function CommandBar({
   disabled,
-  autoAdvance,
+  goal,
   onToggleAutoAdvance,
   defaultHarness,
   readyCount,
@@ -59,7 +60,7 @@ export function CommandBar({
   const [instruction, setInstruction] = useState('');
   const [harness, setHarness] = useState<HarnessKind>(defaultHarness);
   const [harnessTouched, setHarnessTouched] = useState(false);
-  const [togglingAutoAdvance, setTogglingAutoAdvance] = useState(false);
+  const [savingAutoAdvance, setSavingAutoAdvance] = useState(false);
 
   useEffect(() => {
     if (!harnessTouched) {
@@ -70,23 +71,20 @@ export function CommandBar({
   const canSubmit = !disabled && !planning && instruction.trim().length > 0;
 
   const handleToggleAutoAdvance = async () => {
-    setTogglingAutoAdvance(true);
+    setSavingAutoAdvance(true);
     try {
-      await onToggleAutoAdvance();
+      await onToggleAutoAdvance(!goal.autoAdvance);
     } catch {
       // App reports the error; keep displaying the server's last confirmed setting.
     } finally {
-      setTogglingAutoAdvance(false);
+      setSavingAutoAdvance(false);
     }
   };
 
-  const handlePlan = async (apply: boolean) => {
+  const handlePlan = async () => {
     const text = instruction.trim();
     if (!text || disabled || planning) return;
-    await onPlan(text, harness, apply);
-    if (apply) {
-      setInstruction('');
-    }
+    await onPlan(text, harness);
   };
 
   return (
@@ -104,7 +102,7 @@ export function CommandBar({
           className="tf-command-form"
           onSubmit={(e) => {
             e.preventDefault();
-            void handlePlan(false);
+            void handlePlan();
           }}
         >
           <div className="tf-command-input-wrap">
@@ -129,7 +127,7 @@ export function CommandBar({
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                   e.preventDefault();
-                  void handlePlan(true);
+                  void handlePlan();
                 }
               }}
               placeholder="一句话调整图谱：拆解新点、修改要求、调整前置关系…"
@@ -154,34 +152,17 @@ export function CommandBar({
 
           <button
             type="submit"
-            className="tf-btn"
+            className="tf-btn tf-btn-primary"
             disabled={!canSubmit}
-            title="生成结构化改动预览，不立即写入"
+            title="生成结构化改动预览，确认后再应用到当前图谱"
           >
             {planning ? <Loader2 size={14} className="animate-spin" /> : null}
             <span>生成改动预览</span>
           </button>
-
-          <button
-            type="button"
-            className="tf-btn tf-btn-primary"
-            disabled={!canSubmit}
-            onClick={() => void handlePlan(true)}
-            title="直接生成并应用到当前图谱 (⌘/Ctrl + Enter)"
-          >
-            <span>直接应用</span>
-          </button>
         </form>
 
         {/* Primary Graph Actions */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6,
-            flexWrap: 'wrap',
-          }}
-        >
+        <div className="tf-graph-actions">
           <button
             type="button"
             className="tf-btn"
@@ -216,13 +197,13 @@ export function CommandBar({
 
           <button
             type="button"
-            className={autoAdvance ? 'tf-btn tf-btn-primary' : 'tf-btn'}
-            disabled={disabled || togglingAutoAdvance}
-            aria-pressed={autoAdvance}
+            className={goal.autoAdvance ? 'tf-btn tf-btn-primary' : 'tf-btn'}
+            disabled={disabled || savingAutoAdvance || goal.archived}
+            aria-pressed={goal.autoAdvance}
             onClick={() => void handleToggleAutoAdvance()}
-            title="自动推进就绪点，遇到待人工处理或失败的节点时暂停"
+            title="自动推进就绪点，到达拍板节点或遇到失败时暂停"
           >
-            <Circle size={10} fill={autoAdvance ? 'currentColor' : 'none'} aria-hidden="true" />
+            <Circle size={10} fill={goal.autoAdvance ? 'currentColor' : 'none'} aria-hidden="true" />
             <span>自动推进</span>
           </button>
 
