@@ -77,8 +77,10 @@ function claudeSettings(planning: boolean, { permissionMode }: TrifoldSettings):
 // Nobody can answer a prompt here: AGY refuses whatever these rules do not allow.
 const AGY_LIMITS = JSON.stringify({
   enableTerminalSandbox: true, toolPermission: 'proceed-in-sandbox',
-  // The sandbox blocks this machine's ports, so only the Trifold CLI may run outside it.
-  permissions: { allow: ['read_file(*)', 'read_url(*)', 'mcp(*)', 'command(node "$TRIFOLD_CLI")'] },
+  // The sandbox blocks this machine's ports, so the Trifold commands a worker needs may run outside it. Others may not:
+  // `install-skill --dir`, for example, writes to any folder.
+  permissions: { allow: ['read_file(*)', 'read_url(*)',
+    ...['graph', 'read-session', 'spawn-point', 'link', 'ask-human', 'commit'].map(name => `command(node "$TRIFOLD_CLI" ${name})`)] },
 });
 
 /**
