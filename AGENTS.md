@@ -52,6 +52,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 - `HarnessKind`: `'codex' | 'agy'` (default `'codex'`).
 - `ReasoningEffort`: `'low' | 'medium' | 'high' | 'xhigh'` (default `'high'`, configurable via `PATCH /api/settings` or `TRIFOLD_DEFAULT_EFFORT`).
 - `PermissionMode`: `'workspace-write' | 'full-access'` (default `'workspace-write'`, configurable via `PATCH /api/settings` or `TRIFOLD_PERMISSION_MODE`; planner calls always remain read-only and sandboxed).
+- `GoalRemoteConfig`: optional `{ sshTarget, remoteCwd }` on `Goal.remote` (default `null`) for SSH-only remote workspaces (local CLI + non-interactive `ssh -o BatchMode=yes`). Changing `Goal.remote` invalidates completed work and refreshes inherited context via `GOAL_REMOTE_CHANGED`; `startPointRun` runs an SSH pre-flight check before launching a worker.
 - `PointStatus`: `'pending' | 'running' | 'needs_human' | 'done' | 'stale' | 'failed'`.
 - `RunStatus`: `'running' | 'done' | 'failed' | 'stopped' | 'interrupted'`.
 - `tsconfig.json`: `strict: true`, `allowImportingTsExtensions: true`, `verbatimModuleSyntax: true`, `isolatedModules: true`. Use explicit `.ts` extensions in `server/`, `shared/`, and `tests/` imports, and `import type` for type-only imports (required by Node `--experimental-strip-types`).

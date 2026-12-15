@@ -11,7 +11,8 @@ import type {
 } from '../../../shared/interfaces.ts';
 import {
   PERMISSION_MODES, REASONING_EFFORTS,
-  type Edge, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort, type Run, type SessionEvent,
+  type Edge, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort,
+  type Run, type SessionEvent, type SshHostEntry, type SshTestResult,
 } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
 import {
@@ -19,6 +20,7 @@ import {
   forkPoint,
   GOAL_CWD_CHANGED,
   GOAL_DESCRIPTION_CHANGED,
+  GOAL_REMOTE_CHANGED,
   propagateGoalStale,
   propagateStale,
   propagateTaskStale,
@@ -28,10 +30,13 @@ import {
   isGraphPatchOp,
   type TransactionalStore,
 } from '../core/graph.ts';
-import { InvalidEdgeEndpointError, InvalidTargetTaskError, TargetGoalNotFoundError } from '../core/store.ts';
 import {
-  type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError,
+  InvalidEdgeEndpointError, InvalidRemoteConfigError, InvalidTargetTaskError, TargetGoalNotFoundError,
+} from '../core/store.ts';
+import {
+  type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError,
 } from '../harnesses/runner.ts';
+import { listSshHosts, normalizeGoalRemote, sameGoalRemote, testSshWorkspace } from '../harnesses/ssh.ts';
 
 export interface PickDirectoryResult {
   path: string | null;
@@ -148,6 +153,8 @@ interface RouterDeps {
   apiUrl?: string;
   cliPath?: string;
   pickDirectory?: (initialPath?: string) => Promise<PickDirectoryResult>;
+  listSshHosts?: () => SshHostEntry[];
+  testSsh?: (remote: GoalRemoteConfig) => Promise<SshTestResult>;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -456,6 +463,26 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         return;
       }
 
+      // GET /api/system/ssh-hosts
+      if (method === 'GET' && pathname === '/api/system/ssh-hosts') {
+        const lister = deps.listSshHosts ?? (() => listSshHosts());
+        sendJson(res, 200, { hosts: lister() });
+        return;
+      }
+
+      // POST /api/system/test-ssh
+      if (method === 'POST' && pathname === '/api/system/test-ssh') {
+        const body = await readJsonBody<{ sshTarget?: unknown; remoteCwd?: unknown }>(req);
+        const remote = normalizeGoalRemote(body);
+        if (!remote) {
+          return sendError(res, 400, 'sshTarget and remoteCwd are required');
+        }
+        const tester = deps.testSsh ?? testSshWorkspace;
+        const result = await tester(remote);
+        sendJson(res, 200, result);
+        return;
+      }
+
       // GET /api/goals
       if (method === 'GET' && pathname === '/api/goals') {
         sendJson(res, 200, { goals: store.listGoals() });
@@ -470,10 +497,12 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           sendError(res, 400, 'title is required');
           return;
         }
+        const remote = normalizeGoalRemote(body.remote);
         const goal = store.createGoal({
           title: body.title.trim(),
           description: body.description?.trim() || '',
-          cwd: body.cwd?.trim() || process.cwd(),
+          cwd: body.cwd?.trim() || undefined,
+          remote,
           maxAutoSpawns: body.maxAutoSpawns,
         });
         // Create one default task so users can add points immediately without ceremony.
@@ -517,6 +546,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const goalReasons: string[] = [];
             if (goal.description !== existing.description) goalReasons.push(GOAL_DESCRIPTION_CHANGED);
             if (goal.cwd !== existing.cwd) goalReasons.push(GOAL_CWD_CHANGED);
+            if (!sameGoalRemote(goal.remote, existing.remote)) goalReasons.push(GOAL_REMOTE_CHANGED);
             const staledPointIds = goalReasons.length
               ? propagateGoalStale(store, goalId, goalReasons.join('；'))
               : [];
@@ -1148,8 +1178,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof TargetGoalNotFoundError) return sendError(res, 404, message);
       if (err instanceof InvalidRequestError || err instanceof InvalidEdgeEndpointError ||
-          err instanceof InvalidTargetTaskError || err instanceof InvalidNativeSessionError) return sendError(res, 400, message);
-      if (err instanceof SessionPlannerError) return sendError(res, 502, message);
+          err instanceof InvalidTargetTaskError || err instanceof InvalidNativeSessionError ||
+          err instanceof InvalidRemoteConfigError) return sendError(res, 400, message);
+      if (err instanceof SessionPlannerError || err instanceof SshPrecheckError) return sendError(res, 502, message);
       sendError(res, err instanceof EdgeConflictError || err instanceof WorkerConflictError ? 409 : 500, message);
     }
   };
