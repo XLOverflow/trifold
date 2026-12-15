@@ -1,10 +1,10 @@
 // No imports, trial ID, graph, environment or reference values. Stdin is the candidate only.
 const fields = {
-  bad_deploy_id: /^dep-[a-f0-9]{6}$/,
+  bad_deploy_id: /^dep-[a-f0-9]{6}(?:[a-f0-9]{34})?$/,
   pool_max_before: /^\d+$/,
   pool_max_after: /^\d+$/,
   first_timeout_at: /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/,
-  stuck_lock_id: /^lk-[a-f0-9]{6}$/,
+  stuck_lock_id: /^lk-[a-f0-9]{6}(?:[a-f0-9]{34})?$/,
   replica_lag_peak_ms: /^\d+$/,
   workaround_flag: /^ff-[\w-]+$/,
   canary_port: /^\d+$/,

@@ -28,6 +28,8 @@ if (args.includes('--version')) {
   const context = { model, effort };
   if (mode === 'resume' || mode === 'fork') context.sample = JSON.parse(readFileSync(path(parent), 'utf8')).payload.sample;
   emit({ type: 'thread.started', thread_id: id });
+  // The real CLI reports startup warnings as error items before the turn. They are not tool calls.
+  emit({ type: 'item.completed', item: { type: 'error', message: 'startup warning' } });
   emit({ type: 'turn.started' });
   if (model.startsWith('invalid-') && !bad) {
     emit({ type: 'turn.failed', error: { message: 'Unknown model ' + model } });

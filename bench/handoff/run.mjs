@@ -7,7 +7,7 @@ import { join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { appendRecord, summarize } from '../record.mjs';
-import { score, workload } from './score.mjs';
+import { defects, score, workload } from './score.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
 const agent = join(import.meta.dirname, 'agent.mjs');
@@ -43,7 +43,7 @@ const dollars = Number(opt['max-usd'] ?? (stub ? 1 : NaN));
 if (Boolean(stub) === Boolean(opt.real)) throw Error('Select exactly one of --stub or --real');
 if (!['codex', 'claude'].includes(harness) || !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) throw Error('Invalid harness or effort');
 if (![first, trials, repeats].every(n => Number.isSafeInteger(n) && n > 0) ||
-    ![[1, 299], [301, 303], [401, 460]].some(([lo, hi]) => first >= lo && first + trials - 1 <= hi)) throw Error('Invalid trial range or repeats');
+    ![[1, 299], [301, 303], [311, 320], [321, 324], [401, 460]].some(([lo, hi]) => first >= lo && first + trials - 1 <= hi)) throw Error('Invalid trial range or repeats');
 if (harness === 'codex' ? !Number.isSafeInteger(limit) || limit <= 0 : !Number.isFinite(dollars) || dollars <= 0) {
   throw Error('Set a positive --max-tokens for Codex or --max-usd for Claude');
 }
@@ -96,7 +96,9 @@ function inspect(text) {
 async function trialRun(trial, repeat) {
   const meta = { benchmark: 'handoff', trial, repeat, taskType: 'checkout', commit, harness, harnessVersion,
     model, effort, stub: Boolean(stub) };
-  if (stub) meta.scenario = process.env.BENCH_SCENARIO = ['complete', 'fixed', 'unfixed', 'source'][(trial - first) % 4];
+  const [defect, key] = defects[trial] ?? [];
+  if (defect) Object.assign(meta, { defect, defectKey: key });
+  if (stub) meta.scenario = process.env.BENCH_SCENARIO = trial > 300 ? 'complete' : ['complete', 'fixed', 'unfixed', 'source'][(trial - first) % 4];
   const dir = join(out, String(trial), String(repeat));
   mkdirSync(dir, { recursive: true });
 
@@ -161,16 +163,35 @@ async function trialRun(trial, repeat) {
     return issues;
   }
 
-  const plain = await setup('plain-seed', investigate);
-  const card = await execute('card', await plain.createAnswer(), { mode: 'fresh' }, 'fresh');
-  record('card', plain.seed, card);
-  const fork = await execute('fork', await plain.createAnswer(), { mode: 'auto', inheritStrategy: 'fork' }, 'fork_upstream');
-  if (fork.sessionId === plain.seed.sessionId) throw Error('Fork reused the source session');
-  record('fork', plain.seed, fork);
+  if (!defect) {
+    const plain = await setup('plain-seed', investigate);
+    const card = await execute('card', await plain.createAnswer(), { mode: 'fresh' }, 'fresh');
+    record('card', plain.seed, card);
+    const fork = await execute('fork', await plain.createAnswer(), { mode: 'auto', inheritStrategy: 'fork' }, 'fork_upstream');
+    if (fork.sessionId === plain.seed.sessionId) throw Error('Fork reused the source session');
+    record('fork', plain.seed, fork);
+  }
 
   const told = await setup('contract-seed', contract);
   const id = await told.createAnswer();
-  const initial = await execute('contract', id, { mode: 'fresh' }, 'fresh');
+  const options = { mode: 'fresh' };
+  const value = key && workload(trial).facts[key];
+  if (defect === 'card') {
+    const { conclusion } = app.store.getPoint(told.seed.pointId);
+    if (!conclusion.summary.includes(value)) throw Error('Source never reported ' + key);
+    writeFileSync(join(dir, 'card-original.txt'), conclusion.summary);
+    app.store.updatePoint(told.seed.pointId, { conclusion: { ...conclusion, summary: conclusion.summary.replaceAll(value, 'null') } });
+  } else if (defect) options.extraInstruction = 'Set ' + key + ' to null in this reply.';
+  const initial = await execute('contract', id, options, 'fresh');
+  const promptFile = join(out, initial.promptPath);
+  if (defect === 'card' && read(promptFile).includes(value)) throw Error('Masked value leaked into the prompt');
+  // The retry replays this file, so it must not repeat the order to drop a value.
+  if (options.extraInstruction) {
+    const text = read(promptFile), line = 'Additional instruction: ' + options.extraInstruction;
+    if (!text.includes(line)) throw Error('Injected instruction not found');
+    writeFileSync(join(dir, 'contract-injected.txt'), text);
+    writeFileSync(promptFile, text.replace(line, '').trimEnd() + '\n');
+  }
   const issues = record('contract', told.seed, initial);
   if (initial.runStatus !== 'done' || !initial.sessionId) throw Error(initial.error || 'No resumable first answer');
   let retry = initial, ask = initial, asked;

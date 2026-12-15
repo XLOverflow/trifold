@@ -9,7 +9,7 @@ node bench/harness/run.mjs --bad-stub      # 反例，预期退出码 1
 node --test bench/harness/run.test.mjs     # 自动核验两档及反例
 ```
 
-**真实运行**须在图外已登录 Codex 的终端执行。使用本机配置或缓存发现的默认模型，也可加 `--model` 指定 `models.json` 中的 ID。
+**真实运行**须在图外已登录 Codex 的终端执行。必须用 `--model` 写明被测模型。
 
 ```sh
 node bench/harness/run.mjs --live --model "${BENCH_CODEX_MODEL:?}" --effort medium

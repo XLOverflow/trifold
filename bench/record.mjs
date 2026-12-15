@@ -14,7 +14,7 @@ function validate(row) {
     check(row[key] === null || nonempty(row[key]), key);
   }
   const { trial, repeat, pass, status, commit, startedAt, endedAt } = row;
-  check(positive(trial) && (trial <= 299 || (trial >= 301 && trial <= 303) || (trial >= 401 && trial <= 460)), 'trial');
+  check(positive(trial) && (trial <= 299 || (trial >= 301 && trial <= 303) || (trial >= 311 && trial <= 324) || (trial >= 401 && trial <= 460)), 'trial');
   check(positive(repeat), 'repeat');
   check(typeof pass === 'boolean', 'pass');
   check(pass || nonempty(row.error), 'error');

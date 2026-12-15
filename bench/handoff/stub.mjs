@@ -6,7 +6,8 @@ import { join } from 'node:path';
 // Exercise the actual evidence, L0 card and session ID paths. No trial or score import.
 function investigate() {
   const log = readFileSync('evidence/checkout.log', 'utf8');
-  const deploy = readFileSync('evidence/deploys.md', 'utf8').match(/(dep-\w+) checkout: .*max (\d+) -> (\d+)/);
+  const live = log.match(/deploy (dep-\w+) service=checkout (?:env=prod )?status=live/)[1];
+  const deploy = readFileSync('evidence/deploys.md', 'utf8').match(new RegExp('(' + live + ') checkout: .*max (\\d+) -> (\\d+)'));
   const port = readFileSync('evidence/hosts.yaml', 'utf8').match(/canary: .*port: (\d+)/);
   const locks = Array.from(log.matchAll(/lock (lk-\w+) acquired/g), m => m[1]);
   return {
@@ -14,7 +15,7 @@ function investigate() {
     first_timeout_at: log.match(/(\d\d:\d\d:\d\d) ERROR pool timeout/)[1],
     stuck_lock_id: locks.find(id => !log.includes(id + ' released')),
     replica_lag_peak_ms: String(Math.max(...Array.from(log.matchAll(/replica lag (\d+)ms/g), m => Number(m[1])))),
-    workaround_flag: log.match(/flag (\S+) enabled/)[1], canary_port: port[1],
+    workaround_flag: log.match(/flag (\S+) enabled by on-call/)[1], canary_port: port[1],
   };
 }
 
@@ -41,13 +42,15 @@ export function stub(harness, args, prompt) {
     text = 'HANDOFF ' + Object.entries(notes).map(([k, v]) => k + '=' + v).join(' ');
   } else {
     const notes = fork || resume ? JSON.parse(readFileSync(session(parent), 'utf8'))
-      : Object.fromEntries(Array.from(prompt.matchAll(/(\w+)=([\w:-]+)/g), m => [m[1], m[2]]));
-    if (resume) assert.match(prompt, /Additional instruction: .*canary_port/);
+      : Object.fromEntries(Array.from(prompt.matchAll(/(\w+)=([\w:-]+)/g), m => [m[1], m[2] === 'null' ? null : m[2]]));
+    if (resume) assert.match(prompt, /Additional instruction: (Missing or malformed|The next engineer could not fill)/);
     if (!fork && !resume) assert.match(prompt, /Upstream L0 cards/);
     writeFileSync(session(id), JSON.stringify(notes));
     if (step !== 'ask-source' && !fork && (scenario === 'unfixed' || (scenario === 'fixed' && !resume && !['retry', 'ask'].includes(step)))) {
       notes.canary_port = null;
     }
+    const dropped = prompt.match(/Additional instruction: Set (\w+) to null/)?.[1];
+    if (dropped) notes[dropped] = null;
     text = step === 'ask-source' ? 'HANDOFF ' + Object.entries(notes).map(([k, v]) => k + '=' + v).join(' ') : JSON.stringify(notes);
   }
   if (claude) {

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { isolatedArgs } from './agent.mjs';
 import { check } from './check.mjs';
-import { score, workload } from './score.mjs';
+import { defects, score, workload } from './score.mjs';
 
 const read = file => readFileSync(file, 'utf8');
 const here = import.meta.dirname;
@@ -110,6 +110,34 @@ for (const harness of ['codex', 'claude']) test(harness + ' pairs six arms on fo
   assert.equal(initial.passRate, 1 / 4);
   assert.equal(initial.wrongDoneRate, 3 / 4);
   assert.equal(initial.falseBlockRate, 0);
+});
+
+test('hard evidence keeps one right answer inside the card, and planted gaps separate the repairs', t => {
+  const { result, out, calls } = run(t, '--first', '311', '--trials', '10', '--max-tokens', '9999');
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(rows(join(out, 'results.jsonl')).filter(r => r.arm !== 'card').every(r => r.pass));
+  for (const c of calls.filter(c => c.step === 'contract')) {
+    const line = read(join(out, c.promptPath)).match(/HANDOFF .*canary_port=\d+/)[0];
+    assert.ok(line.length > 310 && line.length <= 380, 'handoff length ' + line.length);
+  }
+
+  const planted = run(t, '--first', '321', '--trials', '4');
+  assert.equal(planted.result.status, 0, planted.result.stderr);
+  const results = rows(join(planted.out, 'results.jsonl'));
+  for (const trial of [321, 322, 323, 324]) {
+    const [defect, key] = defects[trial];
+    const pass = Object.fromEntries(results.filter(r => r.trial === trial).map(r => [r.arm, r.pass]));
+    // A downstream retry cannot invent what the card lost. Only the source still knows it.
+    assert.deepEqual(pass, { contract: false, repair: defect === 'answer', retry: defect === 'answer', ask: true });
+    const call = step => planted.calls.find(c => c.trial === trial && c.step === step);
+    const prompt = step => read(join(planted.out, call(step).promptPath));
+    assert.deepEqual(results.find(r => r.trial === trial && r.arm === 'contract').issues, [key]);
+    assert.ok(!prompt('retry').includes('Set ' + key));
+    assert.equal(prompt('retry'), prompt('contract'));
+    const value = workload(trial).facts[key];
+    for (const step of ['contract', 'retry']) assert.equal(prompt(step).includes(value), defect === 'answer');
+    for (const step of ['repair', 'ask-source']) assert.ok(!prompt(step).includes(value));
+  }
 });
 
 test('stop at the first observed token or cost limit, even mid-pair', t => {

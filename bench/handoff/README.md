@@ -19,7 +19,14 @@ node bench/handoff/run.mjs --real --harness codex --config-dir "${BENCH_CODEX_DI
 node bench/handoff/run.mjs --real --harness claude --config-dir "${BENCH_CLAUDE_DIR:?}" --model "${BENCH_CLAUDE_MODEL:?}" --effort low --first 301 --trials 3 --repeats 1 --max-usd 2
 ```
 
-正式题用 `--first 401 --trials 60`，按实际预算设置上限。每次 Run 结束后按快照记账，Codex 累计输入和输出 token，Claude 累计美元。达到上限或缺少预算计数就不再发起调用。**最后一轮可能超出上限**。中断时保留已完成的行和 `summary.json` 的 `halt`，不把缺少的组记作通过。
+311–320 是难题，321–324 是人为缺项题，分两批跑，`summary.json` 才不会把两类混在一起：
+
+```sh
+node bench/handoff/run.mjs --real --harness codex --config-dir "${BENCH_CODEX_DIR:?}" --model "${BENCH_CODEX_MODEL:?}" --effort low --first 311 --trials 10 --max-tokens 2400000
+node bench/handoff/run.mjs --real --harness codex --config-dir "${BENCH_CODEX_DIR:?}" --model "${BENCH_CODEX_MODEL:?}" --effort low --first 321 --trials 4 --max-tokens 600000
+```
+
+正式题用 `--first 401 --trials 60`，难度和 311–320 相同，按实际预算设置上限。每次 Run 结束后按快照记账，Codex 累计输入和输出 token，Claude 累计美元。达到上限或缺少预算计数就不再发起调用。**最后一轮可能超出上限**。中断时保留已完成的行和 `summary.json` 的 `halt`，不把缺少的组记作通过。
 
 每次调查用临时工作区，调查完清空它。实际子进程仅继承临时 HOME、PATH 和专用 CODEX_HOME 或 CLAUDE_CONFIG_DIR。Codex 忽略个人配置和规则，关闭应用、插件、MCP、子 agent 等，使用[只读权限配置](https://developers.openai.com/codex/permissions/)限制到运行时和当前工作区，禁止命令联网，答题时还关闭 shell。Claude 需 macOS 和支持 `--restricted`、`--safe-mode` 的版本，严格限制 MCP，调查只给 Read，答题不给工具。图内未验证真实 CLI 的登录、沙箱与计数。
 
@@ -35,6 +42,15 @@ node bench/handoff/run.mjs --real --harness claude --config-dir "${BENCH_CLAUDE_
 | ask | 同样共用首次作答，只在有缺项时触发。续跑第一步的会话，只告诉它缺哪些字段，由它重交整行清单，第二步再拿新卡片新开作答。一题多 2 次调用，排在最后，因为它会换掉其他组读的卡片。 |
 
 `check.mjs` 在独立 Node 权限进程内只收到答卷，检查键、类型和格式，补救提示不含评分结果。`score.mjs` 另按题号重建事实并核对八个值，容忍数字类型、千位分隔符及 ms 后缀。格式合规的错值不触发补救。
+
+## 题目难度和人为缺项
+
+- **1–303：** 原题，内容未变。
+- **311 起（含正式题 401–460）：** 编号和开关名更长，整行清单约 310–380 字符，接近卡片的 400 字上限。另有同名的预发布部署、持有很久但已释放的锁、定时任务开的开关、支付网关超时和退役的 canary。答案仍然唯一。
+- **321、322：** 第一步交回后，把卡片里的一个值全部换成 `null`，原文存 `card-original.txt`。第一步的会话不动。repair 和 retry 看不到这个值，答不出是设计使然，用来和 ask 对照。
+- **323、324：** 卡片齐全，首次作答时要求把一个值写成 `null`，带要求的原文存 `contract-injected.txt`。retry 重放的提示词去掉了这句。repair 续接的会话里仍有这句要求，所以它和自然漏填不完全一样。
+
+321–324 只跑清单那四组，结果行带 `defect` 和 `defectKey`。它们只说明“缺了一项以后能不能补回来”，不能用来估计缺项有多常见。
 
 - `results.jsonl` 每题每轮每组一行，`runIds` 列出整条路径，`initialRunId` 标识首次作答。各组用量包括共享步骤，不能跨组直接相加。
 - `calls.jsonl` 每次物理调用一行，可按 Run ID 查实际提示词、快照事件、会话和用量。retry 的提示词文件记录实际送入 CLI 的原文。模型和强度以显式传给执行器的参数为准。

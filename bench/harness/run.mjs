@@ -169,7 +169,7 @@ async function exercise(flags) {
       await invoke(fork ? 'fork' : 'resume', point, options, ({ run, ok, events, answer }) => {
         const thread = events.find(e => e?.type === 'thread.started')?.thread_id;
         const reused = thread === seed.nativeSessionId;
-        const tools = events.some(e => e?.item && !['reasoning', 'agent_message'].includes(e.item.type));
+        const tools = events.some(e => e?.item && !['reasoning', 'agent_message', 'error'].includes(e.item.type));
         const leaked = sample.some(s => run.compiledPrompt.includes(s));
         const recalled = answer === sample.join(fork ? '/' : '+');
         check(fork ? '复制会话' : '续接会话', leaked ? null : ok && !!thread && reused !== fork && !tools && recalled
