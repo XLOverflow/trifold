@@ -50,7 +50,7 @@
 
 ## 快速开始
 
-仅浏览任务图只需 **Node.js 24+**；要让 Agent 实际执行工作，当前需在本机安装并登录 `codex`、`agy` 或 `claude` CLI（更多主流 Agent 适配器将持续接入）。
+仅浏览任务图只需 **Node.js 24+**；要让 Agent 实际执行工作，当前需在本机安装并登录 `codex`、`agy` 或 `claude` CLI（更多主流 Agent 适配器将持续接入）。默认[工作区写入模式](docs/agent-playbook.md#12-context-compilation--kv-cache-reuse-get-apipointsidcontext)下，运行 Claude Code 节点需要 macOS 和 Claude Code 2.1.314 或更高版本。
 
 ```bash
 git clone https://github.com/liubf21/trifold.git

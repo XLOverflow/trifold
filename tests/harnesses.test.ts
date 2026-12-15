@@ -1166,6 +1166,36 @@ console.log(JSON.stringify({type:'result',result:'OK'}));
   assert.doesNotMatch(readFileSync(launched, 'utf8'), /"sandbox"/);
 });
 
+for (const [version, exit] of [['2.1.222 (Claude Code)', 0], ['2.1.313', 0], ['unknown', 0], ['2.1.314', 1]] as const) {
+  test(`limited Claude Code worker refuses version "${version}" (exit ${exit}) before launch`, async t => {
+    const { goalId, taskId, store, bin, runner, completed } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+    isolateHome(t, store.dataDir);
+    setPlatform(t, 'darwin');
+    store.updateSettings({ permissionMode: 'workspace-write' });
+    const launched = join(store.dataDir, 'launched');
+    writeFileSync(bin, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  console.log(${JSON.stringify(version)});
+  process.exitCode = ${exit};
+} else if (args.includes('--input-format')) {
+  // Older CLIs echo unsupported keys in get_settings.
+  const effective = JSON.parse(args[args.indexOf('--settings') + 1]);
+  console.log(JSON.stringify({type:'control_response',response:{response:{effective}}}));
+} else {
+  require('node:fs').writeFileSync(${JSON.stringify(launched)}, '');
+  console.log(JSON.stringify({type:'result',result:'OK'}));
+}
+`, { mode: 0o755 });
+    const { point } = store.createPoint({ goalId, taskId, title: 'Limited', prompt: 'Test', harness: 'claude' });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    await completed;
+    assert.equal(existsSync(launched), false, version);
+    assert.equal(store.getPoint(point.id)?.status, 'failed');
+    assert.match(store.getRun(run.id)!.error!, /2\.1\.314/);
+  });
+}
+
 test('a limited Claude Code worker does not start when user settings allow writes outside the workspace', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
   isolateHome(t, store.dataDir);
@@ -1179,11 +1209,13 @@ const fs = require('node:fs');
 const merge = (a, b) => Array.isArray(a) ? [...a, ...b] : a && typeof a === 'object'
   ? Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])].map(k => [k, k in a && k in b ? merge(a[k], b[k]) : a[k] ?? b[k]])) : b;
 const args = process.argv.slice(2);
+if (args.includes('--version')) return console.log('2.1.314 (Claude Code)');
 if (fs.readFileSync(0, 'utf8').includes('get_settings')) {
   const user = fs.readFileSync(${JSON.stringify(userSettings)}, 'utf8');
   if (user === 'silent') process.exit();
   if (user === 'hang') return setInterval(() => {}, 1000);
   const effective = merge(JSON.parse(user), JSON.parse(args[args.indexOf('--settings') + 1]));
+  if (effective.omitWriteBlock) delete effective.permissions.blockWritesOutsideWorkingDirectories;
   const reply = JSON.stringify({type:'control_response',response:{subtype:'success',request_id:'settings',response:{effective}}});
   fs.writeSync(1, reply + '\\n');
   if (effective.linger) { fs.writeFileSync(effective.linger, ''); return setInterval(() => {}, 1000); }
@@ -1214,6 +1246,7 @@ console.log(JSON.stringify({type:'result',result:'OK'}));
     [{ permissions: { allow: [`Edit(/${outside}/**)`] } }, 'permissions.allow: Edit(...)'],
     [{ sandbox: { filesystem: { allowWrite: [outside] } } }, 'sandbox.filesystem.allowWrite'],
     [{ sandbox: { excludedCommands: ['touch *'] } }, 'sandbox.excludedCommands'],
+    [{ omitWriteBlock: true }, 'did not confirm its write limits'],
     ['silent', 'did not confirm its write limits'],
   ] as const) {
     const refused = await run(settings);
@@ -1269,6 +1302,7 @@ test('Claude Code runs fresh, append and fork with the matching session flags, a
   writeFileSync(bin, `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2), prompt = fs.readFileSync(0, 'utf8');
+if (args.includes('--version')) return console.log('2.1.341');
 if (prompt.includes('get_settings')) {
   console.log(JSON.stringify({type:'control_response',response:{response:{effective:JSON.parse(args[args.indexOf('--settings') + 1])}}}));
   process.exit();
@@ -2535,6 +2569,29 @@ test('SSH auto-advance honors a human gate activated during pre-flight', async t
   store.updatePoint(create('Gate'), { status: 'needs_human' });
   assert.deepEqual((await wave).startedRuns, []);
   assert.equal(store.listRunsForPoint(pointId).length, 0);
+});
+
+test('a harness switch during SSH pre-flight cancels resume before creating a Run', async t => {
+  const { store, runner, bin, goalId, create } = fixture(t);
+  isolateHome(t, store.dataDir);
+  const ssh = join(store.dataDir, 'ssh');
+  setEnv(t, 'TRIFOLD_SSH_BIN', ssh);
+  writeFileSync(ssh, '#!/bin/sh\necho /srv/repo\n', { mode: 0o755 });
+  stubSuccessfulWorker(bin);
+  store.updateGoal(goalId, { remote: { sshTarget: 'devbox', remoteCwd: '/srv/repo' } });
+  const pointId = create('Resume');
+  store.updatePointRuntime(pointId, { nativeSessionId: 'codex-thread', sessionVersion: 1 });
+
+  // The child cannot finish its check until this synchronous edit yields to the event loop.
+  const starting = runner.startPointRun({ pointId, mode: 'resume' });
+  const switched = store.updatePoint(pointId, { harness: 'claude' });
+  try {
+    await assert.rejects(starting, /changed during SSH/i);
+    assert.deepEqual(store.listRunsForPoint(pointId), []);
+    assert.deepEqual(store.getPoint(pointId), switched);
+  } finally {
+    await runner.stopPointRun(pointId);
+  }
 });
 
 test('remote SSH Goal runs pre-flight check before launch and exports SSH env vars to workers', async t => {

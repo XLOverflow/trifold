@@ -893,6 +893,42 @@ test('harness constraint migration keeps every row, index and foreign key while 
   assert.deepEqual(migrated.listRunsForGoal(goal.id), []);
 });
 
+for (const failedResume of [false, true]) {
+  test(`reopening detaches only cross-harness bindings (failed resume: ${failedResume})`, t => {
+    const { store, point, run } = fixture(t);
+    const switched = point('Switched'), unchanged = point('Unchanged');
+    for (const p of [switched, unchanged]) {
+      let last = store.updateRun(run(p).id, { status: 'done', nativeSessionId: p.id })!;
+      if (failedResume) {
+        // A failed resume retains the requested ID even if the CLI never confirmed it.
+        const retry = store.createRun({
+          goalId: p.goalId, pointId: p.id, harness: p === switched ? 'claude' : 'codex', model: 'default',
+          mode: 'resume', sessionStrategy: 'resume_self', nativeSessionId: p.id,
+          eventsPath: join(store.runsDir, p.id, 'retry.jsonl'), compiledPrompt: 'Continue',
+        });
+        last = store.updateRun(retry.id, { status: 'failed' })!;
+      }
+      store.updatePointRuntime(p.id, {
+        status: failedResume ? 'failed' : 'done', lastRunId: last.id,
+        nativeSessionId: p.id, nativeSessionPath: p.id + '.jsonl', sessionVersion: 1,
+      });
+    }
+    const before = store.getPoint(switched.id)!, control = store.getPoint(unchanged.id);
+    const history = store.listRunsForPoint(switched.id);
+    store.close();
+    const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+    db.prepare("UPDATE points SET harness = 'claude' WHERE id = ?").run(switched.id);
+    db.close();
+    const reopened = new TrifoldStore(store.dataDir);
+    t.after(() => reopened.close());
+    assert.deepEqual(reopened.getPoint(switched.id), {
+      ...before, harness: 'claude', nativeSessionId: null, nativeSessionPath: null, sessionVersion: null,
+    });
+    assert.deepEqual(reopened.getPoint(unchanged.id), control);
+    assert.deepEqual(reopened.listRunsForPoint(switched.id), history);
+  });
+}
+
 test('migration rolls back schema and data changes on malformed legacy input', t => {
   const { dir, path } = legacyDatabase(t);
   const db = new DatabaseSync(path);
@@ -1396,6 +1432,42 @@ test('session HTTP previews fill a 200-row page and exact lookup expands the ful
   const capped = await request('GET', path + '&eventIndex=0&maxChars=500');
   assert.equal(capped.events[0].text.length, 500);
 });
+
+for (const via of ['PATCH', 'apply-patch']) {
+  test(`${via} detaches native context on a harness switch but preserves read-session history`, async t => {
+    const { store, goalId, point, run, request, eventBus } = apiFixture(t);
+    const source = point('Source'), child = point('Child', source);
+    const binding = { nativeSessionId: 'codex-thread', nativeSessionPath: join(store.dataDir, 'session.jsonl') };
+    const last = store.updateRun(run(source).id, { ...binding, status: 'done' })!;
+    eventBus.appendSessionEvent(last.eventsPath, { kind: 'message', title: 'Result', text: 'Original', timestamp: last.startedAt });
+    store.updatePointRuntime(source.id, {
+      ...binding, sessionVersion: 1, lastRunId: last.id, status: 'done', conclusion,
+    });
+    const path = 'points/' + source.id;
+    const change = (harness: string, status = 200) => via === 'PATCH'
+      ? request('PATCH', path, { harness }, status)
+      : request('POST', `goals/${goalId}/apply-patch`, {
+        ops: [{ op: 'update_point', pointId: source.id, harness }],
+      }, status);
+    await change('codex');
+    assert.equal((await request('GET', path + '/context?mode=resume')).sessionStrategy, 'resume_self');
+    await change('claude');
+    const changed = store.getPoint(source.id)!;
+    assert.deepEqual([changed.nativeSessionId, changed.nativeSessionPath, changed.sessionVersion], [null, null, null]);
+    assert.equal((await request('GET', path + '/context?mode=resume')).sessionStrategy, 'fresh');
+    const plan = await request('GET', `points/${child.id}/context?harness=claude`);
+    assert.equal(plan.sessionStrategy, 'fresh');
+    assert.equal(plan.upstreams[0].delivery, 'card_and_read');
+    assert.deepEqual(store.getRun(last.id), last);
+    assert.equal((await request('GET', path + '/session?level=index')).events[0].text, 'Original');
+
+    // An early commit is not an exit: the old worker can still report its session.
+    store.updatePointRuntime(source.id, { status: 'done', activeRunId: run(changed).id });
+    await change('agy', 409);
+    await request('POST', path + '/run', {}, 409);
+    assert.equal(store.getPoint(source.id)?.harness, 'claude');
+  });
+}
 
 test('same-task inheritance and resume send the human decision without replaying the prefix', async t => {
   const { goal, task, store, point, request } = apiFixture(t);

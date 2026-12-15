@@ -85,31 +85,49 @@ const AGY_LIMITS = JSON.stringify({
     ...['graph', 'read-session', 'spawn-point', 'link', 'ask-human', 'commit'].map(name => `command(node "$TRIFOLD_CLI" ${name})`)] },
 });
 
-/**
- * Names the settings that let a limited worker write outside the workspace. `--settings` cannot remove them, because the
- * CLI merges these lists from every settings file. So ask the CLI for the merged result. No model runs.
- */
-async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
-  const child = spawn(bin, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
-    '--no-session-persistence', '--permission-mode', 'bypassPermissions',
-    '--settings', JSON.stringify({ ...CLAUDE_SANDBOX, disableAllHooks: true })], { cwd: args.cwd, env, detached: processGroups });
+async function claudeProbe(
+  bin: string, args: Invocation, env: NodeJS.ProcessEnv, flags: string[], input?: string,
+): Promise<string> {
+  const child = spawn(bin, flags, { cwd: args.cwd, env, detached: processGroups });
   const timer = setTimeout(() => terminate(child, 'SIGKILL'), 20_000);
   let output = '';
   child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
   child.stderr.resume();
   child.stdin.on('error', () => { /* The CLI exited before it read the request. */ });
-  const closed = new Promise<void>(resolve => { child.once('close', () => resolve()); child.once('error', () => resolve()); });
+  const closed = new Promise<number | null>(resolve => {
+    child.once('close', resolve);
+    child.once('error', () => resolve(null));
+  });
   // Stopping the run must also stop this check.
   args.onSpawn?.(child);
-  child.stdin.end('{"type":"control_request","request_id":"settings","request":{"subtype":"get_settings"}}\n');
-  await closed;
+  child.stdin.end(input);
+  const code = await closed;
   clearTimeout(timer);
+  if (args.stopped?.()) throw new Error('Stopped before launch');
+  return code === 0 ? output.trim() : '';
+}
+
+async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
+  // Older CLIs echo blockWritesOutsideWorkingDirectories without enforcing it.
+  const minimum = '2.1.314';
+  const version = /^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/.exec(await claudeProbe(bin, args, env, ['--version']))?.[1];
+  if (!version || version.localeCompare(minimum, 'en', { numeric: true }) < 0) {
+    throw new Error(`Claude Code ${minimum} or later is required for workspace-write (detected: ${version ?? 'unknown'}). ` +
+      'Update Claude Code before running this Point.');
+  }
+  // --settings cannot remove grants merged from other settings files.
+  const output = await claudeProbe(bin, args, env, [
+    '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+    '--no-session-persistence', '--permission-mode', 'bypassPermissions',
+    '--settings', JSON.stringify({ ...CLAUDE_SANDBOX, disableAllHooks: true }),
+  ], '{"type":"control_request","request_id":"settings","request":{"subtype":"get_settings"}}\n');
   let effective;
   try {
     const reply = output.split('\n').find(line => line.includes('"control_response"'));
     effective = reply && JSON.parse(reply).response?.response?.effective;
   } catch { /* Handled below. */ }
-  if (!effective?.sandbox?.enabled) {
+  if (effective?.sandbox?.enabled !== true || effective.sandbox.failIfUnavailable !== true ||
+      effective.sandbox.allowUnsandboxedCommands !== false || effective.permissions?.blockWritesOutsideWorkingDirectories !== true) {
     throw new Error('Claude Code did not confirm its write limits, so this run was not started. Update Claude Code, ' +
       'or choose full access in Settings (permissionMode: full-access) to run it without write limits.');
   }
@@ -121,7 +139,6 @@ async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.Proc
     sandbox.filesystem?.allowWrite?.length && 'sandbox.filesystem.allowWrite',
     sandbox.filesystem?.disabled && 'sandbox.filesystem.disabled',
     sandbox.excludedCommands?.length && 'sandbox.excludedCommands',
-    sandbox.allowUnsandboxedCommands && 'sandbox.allowUnsandboxedCommands',
     sandbox.allowAppleEvents && 'sandbox.allowAppleEvents',
   ].filter(name => typeof name === 'string');
 }
@@ -367,8 +384,6 @@ async function execute(
         'Remove them, or choose full access in Settings (permissionMode: full-access) to run without write limits.');
     }
   }
-  // The settings check takes time, and the user may have stopped the run meanwhile.
-  if (args.stopped?.()) throw new Error('Stopped before launch');
   const start = retry.start ?? performance.now();
   const child = spawn(bin, command(args, plain, noEphemeral), { cwd, env, detached: processGroups });
   let stderr = '', output = '', failure = '';
@@ -485,7 +500,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (this.shutdownPromise) throw new Error('Server is shutting down');
     const point = store.getPoint(args.pointId);
     if (!point) throw new Error('Point not found');
-    if (this.checking.has(point.id) || this.activeProcesses.has(point.id) || point.status === 'running') {
+    if (this.checking.has(point.id) || this.activeProcesses.has(point.id) || point.activeRunId || point.status === 'running') {
       throw new WorkerConflictError('Point is already running');
     }
     const goal = store.getGoal(point.goalId);
@@ -507,7 +522,9 @@ export class HarnessRunner implements HarnessRunnerLike {
         goal.cwd !== checked.cwd || !sameGoalRemote(goal.remote, checked.remote)) {
       throw new WorkerConflictError('Point or workspace changed during SSH pre-flight. Refresh and retry.');
     }
-    if (this.activeProcesses.has(pointId) || current.status === 'running') throw new WorkerConflictError('Point is already running');
+    if (this.activeProcesses.has(pointId) || current.activeRunId || current.status === 'running') {
+      throw new WorkerConflictError('Point is already running');
+    }
     const { goalId } = current;
     const task = store.getTask(current.taskId);
     if (!task) throw new Error('Task not found');

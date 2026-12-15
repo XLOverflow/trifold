@@ -31,7 +31,7 @@ import {
   type TransactionalStore,
 } from '../core/graph.ts';
 import {
-  InvalidEdgeEndpointError, InvalidRemoteConfigError, InvalidTargetTaskError, TargetGoalNotFoundError,
+  InvalidEdgeEndpointError, InvalidRemoteConfigError, InvalidTargetTaskError, PointRunConflictError, TargetGoalNotFoundError,
 } from '../core/store.ts';
 import {
   type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
@@ -1179,7 +1179,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           err instanceof InvalidTargetTaskError || err instanceof InvalidNativeSessionError ||
           err instanceof InvalidRemoteConfigError) return sendError(res, 400, message);
       if (err instanceof SessionPlannerError || err instanceof SshPrecheckError) return sendError(res, 502, message);
-      sendError(res, err instanceof EdgeConflictError || err instanceof WorkerConflictError ? 409 : 500, message);
+      const conflict = err instanceof EdgeConflictError || err instanceof WorkerConflictError || err instanceof PointRunConflictError;
+      sendError(res, conflict ? 409 : 500, message);
     }
   };
 }

@@ -50,7 +50,7 @@ If an investigation is already underway, select **导入原生 Session** (Import
 
 ## Quick Start
 
-**Node.js 24+** is enough to browse the graph. To run agents today, install and sign in to the `codex`, `agy` or `claude` CLI locally (additional harness adapters are planned).
+**Node.js 24+** is enough to browse the graph. To run agents today, install and sign in to the `codex`, `agy` or `claude` CLI locally (additional harness adapters are planned). For Claude Code workers in the default [workspace-write mode](docs/agent-playbook.md#12-context-compilation--kv-cache-reuse-get-apipointsidcontext), use macOS and Claude Code 2.1.314 or later.
 
 ```bash
 git clone https://github.com/liubf21/trifold.git

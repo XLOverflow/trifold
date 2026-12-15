@@ -21,6 +21,7 @@ export { InvalidRemoteConfigError };
 export class TargetGoalNotFoundError extends Error {}
 export class InvalidTargetTaskError extends Error {}
 export class InvalidEdgeEndpointError extends Error {}
+export class PointRunConflictError extends Error {}
 
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
@@ -198,6 +199,15 @@ export class TrifoldStore implements StoreLike {
     }
     this.updateHarnessCheck('points');
     this.updateHarnessCheck('runs');
+    // A failed resume can echo the requested ID. Prefer the last successful owner of this session.
+    this.db.exec(`
+      UPDATE points SET nativeSessionId = NULL, nativeSessionPath = NULL, sessionVersion = NULL
+      WHERE activeRunId IS NULL AND nativeSessionId IS NOT NULL AND harness <> (
+        SELECT r.harness FROM runs r
+        WHERE r.pointId = points.id AND r.nativeSessionId = points.nativeSessionId
+        ORDER BY (r.status = 'done') DESC, r.startedAt DESC, r.rowid DESC LIMIT 1
+      )
+    `);
     this.foldBrief('goals', 'constraints', 'description', '核心原则');
     this.foldBrief('points', 'pins', 'prompt', '要求');
 
@@ -516,10 +526,23 @@ export class TrifoldStore implements StoreLike {
   }
 
   updatePoint(key: string, input: UpdatePointInput): Point | null {
-    return this.update<Point>('points', key, input, [
+    const fields: (keyof Point)[] = [
       'title', 'prompt', 'harness', 'model', 'lockedByHuman', 'taskId',
       'status', 'conclusion', 'pendingQuestion', 'staleReason',
-    ], input.bumpVersion);
+    ];
+    return this.transaction(() => {
+      const current = input.harness !== undefined ? this.getPoint(key) : null;
+      if (current && current.harness !== input.harness) {
+        // A live worker can still bind its session after an early commit.
+        if (current.activeRunId || current.status === 'running') {
+          throw new PointRunConflictError('Cannot change harness while a run is active');
+        }
+        return this.update<Point>('points', key, {
+          ...input, model: input.model ?? null, nativeSessionId: null, nativeSessionPath: null, sessionVersion: null,
+        }, [...fields, 'nativeSessionId', 'nativeSessionPath', 'sessionVersion'], input.bumpVersion);
+      }
+      return this.update<Point>('points', key, input, fields, input.bumpVersion);
+    });
   }
 
   movePoint(pointId: string, input: MovePointInput): MovePointResult | null {
