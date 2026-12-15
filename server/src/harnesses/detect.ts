@@ -65,24 +65,19 @@ export function resolveHarnessBin(kind: HarnessKind): string | null {
   return resolvers[kind]();
 }
 
-// Claude Code has no model listing command. Its public aliases always name the latest models.
-// The CLI also caches the extra models that this account can pick.
-function discoverClaudeModels(): { models: string[]; defaultModel: string } {
-  const models = ['fable', 'opus', 'sonnet', 'haiku'];
-  try {
-    const path = join(process.env.CLAUDE_CONFIG_DIR || homedir(), '.claude.json');
-    const extra: unknown = JSON.parse(readFileSync(path, 'utf8')).additionalModelOptionsCache;
-    if (Array.isArray(extra)) models.push(...extra.map(item => item?.value).filter(value => typeof value === 'string' && value));
-  } catch { /* The aliases work without the cache. */ }
-  return { models: [...new Set(models)], defaultModel: '' };
+interface KnownModels {
+  models: string[];
+  defaultModel: string;
+  labels: Record<string, string>;
 }
 
 export const codexHome = () => process.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
 
 export function discoverCodexModels(
   home = codexHome(),
-): { models: string[]; defaultModel: string } {
+): KnownModels {
   const found: string[] = [];
+  const labels: KnownModels['labels'] = {};
   const add = (value: unknown) => {
     if (typeof value !== 'string') return;
     const modelId = value.trim();
@@ -118,19 +113,25 @@ export function discoverCodexModels(
           const pb = typeof b.priority === 'number' && Number.isFinite(b.priority) ? b.priority : Number.MAX_SAFE_INTEGER;
           return pa - pb;
         });
-      for (const item of listed) add(item.slug);
+      for (const item of listed) {
+        add(item.slug);
+        if (typeof item.slug === 'string' && typeof item.display_name === 'string' && item.display_name) labels[item.slug] = item.display_name;
+      }
     }
   } catch { /* Missing or unreadable local models_cache.json; keep config.toml models. */ }
-  return { models: found, defaultModel: defaultModel || found[0] || '' };
+  return { models: found, defaultModel: defaultModel || found[0] || '', labels };
 }
 
-function runCli(bin: string, args: string[], timeout: number): Promise<string> {
+function runCli(bin: string, args: string[], timeout: number, input?: string): Promise<string> {
   return new Promise((res, rej) => {
     const env = { ...process.env, PATH: harnessPath(bin) };
-    execFile(bin, args, { env, timeout, killSignal: 'SIGKILL' }, (err, stdout, stderr) => {
+    const child = execFile(bin, args, { env, timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) rej(err);
       else res(stdout.trim() || stderr.trim());
     });
+    if (input === undefined) return;
+    child.stdin?.on('error', () => { /* The CLI exited before it read its input. */ });
+    child.stdin?.end(input);
   });
 }
 
@@ -149,6 +150,7 @@ interface RawHarnessProbe {
   available: boolean;
   binaryPath: string | null;
   version: string | null;
+  labels?: Record<string, string>;
   detail?: string;
 }
 
@@ -180,25 +182,47 @@ function cacheKey(kind: HarnessKind, bin: string | null): string {
   return parts.join('\0');
 }
 
-export function parseAgyModelsOutput(out: string): string[] {
-  const found: string[] = [];
+export function parseAgyModelsOutput(out: string): Pick<KnownModels, 'models' | 'labels'> {
+  const models: string[] = [];
+  const labels: KnownModels['labels'] = {};
   for (const rawLine of out.split('\n')) {
     const cleaned = (rawLine.split('\r').pop() ?? '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
     if (!cleaned || /^fetching\b/i.test(cleaned)) continue;
-    const token = cleaned.split(/\s+/)[0];
-    if (token && /^[a-z0-9][a-z0-9._-]*$/i.test(token) && !found.includes(token)) {
-      found.push(token);
+    const [token, ...name] = cleaned.split(/\s+/);
+    if (token && /^[a-z0-9][a-z0-9._-]*$/i.test(token) && !models.includes(token)) {
+      models.push(token);
+      if (name.length) labels[token] = name.join(' ');
     }
   }
-  return found;
+  return { models, labels };
 }
 
-async function discoverAgyModels(bin: string): Promise<string[]> {
+async function discoverAgyModels(bin: string): Promise<Pick<KnownModels, 'models' | 'labels'>> {
   try {
     return parseAgyModelsOutput(await runCli(bin, ['models'], 8000));
   } catch {
-    return [];
+    return { models: [], labels: {} };
   }
+}
+
+/** Claude Code lists its models in reply to the `initialize` request of its stream-json protocol. No model runs. */
+async function discoverClaudeModels(bin: string): Promise<KnownModels> {
+  const known: KnownModels = { models: [], defaultModel: '', labels: {} };
+  try {
+    const out = await runCli(bin, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+      '--no-session-persistence', '--settings', '{"disableAllHooks":true}'], 8000,
+    '{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}\n');
+    const reply = out.split('\n').find(line => line.includes('"control_response"'));
+    const listed: unknown = reply && JSON.parse(reply).response?.response?.models;
+    if (!Array.isArray(listed)) return known;
+    for (const item of listed) {
+      // `default` ignores the model in the user's settings, and the UI has its own automatic choice.
+      if (typeof item?.value !== 'string' || !item.value || item.value === 'default') continue;
+      known.models.push(item.value);
+      if (typeof item.displayName === 'string' && item.displayName) known.labels[item.value] = item.displayName;
+    }
+  } catch { /* An older CLI does not answer. The automatic choice still works. */ }
+  return known;
 }
 
 async function probeHarness(kind: HarnessKind, bin: string | null): Promise<RawHarnessProbe> {
@@ -214,11 +238,12 @@ async function probeHarness(kind: HarnessKind, bin: string | null): Promise<RawH
     raw.available = Boolean(raw.version);
     if (raw.available) {
       if (kind !== 'agy') {
-        const discovered = kind === 'codex' ? discoverCodexModels() : discoverClaudeModels();
+        const discovered = kind === 'codex' ? discoverCodexModels() : await discoverClaudeModels(bin);
         raw.models = discovered.models;
+        raw.labels = discovered.labels;
         raw.discoveredDefaultModel = discovered.defaultModel;
       } else {
-        raw.models = await discoverAgyModels(bin);
+        ({ models: raw.models, labels: raw.labels } = await discoverAgyModels(bin));
       }
     } else {
       raw.detail = 'No output from --version. ' + hint;
@@ -251,6 +276,7 @@ function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): Harnes
     binaryPath: raw.binaryPath,
     version: raw.version,
     models: raw.models,
+    ...(raw.labels ? { modelLabels: raw.labels } : {}),
     defaultModel: raw.available ? (settings?.defaultModels?.[raw.kind] || discoveredDefault) : '',
     ...(raw.detail ? { detail: raw.detail } : {}),
   };

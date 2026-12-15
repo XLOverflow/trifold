@@ -308,7 +308,7 @@ test('Codex reads single-quoted TOML defaults and double-quoted profile models',
 model = "secondary"
 [profiles.empty]
 model = "" # use "default"`);
-  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'] });
+  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'], labels: {} });
 });
 
 test('common bin directories resolve both harnesses outside PATH', t => {
@@ -1976,10 +1976,50 @@ test('native batch failure rolls back earlier goals, staged logs and notificatio
   }
 });
 
+test('Claude Code models and names come from its CLI', async t => {
+  const { store, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  const models = [
+    { value: 'default', displayName: 'Default' },
+    { value: 'alias', displayName: 'Model 2' },
+    { value: 'old', displayName: 'Model 1' },
+    null,
+  ];
+  writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv.includes('--version')) console.log('1.0');
+else process.stdin.once('data', data => {
+  if (JSON.parse(data).request.subtype !== 'initialize' || !process.argv.join(' ').includes('disableAllHooks')) process.exit(1);
+  console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', response: { models: ${JSON.stringify(models)} } } }));
+});
+`, { mode: 0o755 });
+  const claude = async () => (await runner.detectHarnesses(store.getSettings())).find(h => h.kind === 'claude')!;
+  const auto = await claude();
+  assert.deepEqual(auto.models, ['alias', 'old']);
+  assert.deepEqual(auto.modelLabels, { alias: 'Model 2', old: 'Model 1' });
+  assert.equal(auto.defaultModel, '');
+
+  writeFileSync(bin, '#!/bin/sh\necho 1.0.1\n', { mode: 0o755 });
+  const silent = await claude();
+  assert.deepEqual([silent.available, silent.models], [true, []]);
+});
+
+test('every harness names the command or file in its tool call titles, and Codex notices are not errors', () => {
+  const title = (frame: { events: { title: string }[] }) => frame.events[0].title;
+  assert.equal(title(parseClaudeStreamLine(JSON.stringify({ type: 'assistant', message: { content: [
+    { type: 'tool_use', name: 'Bash', input: { command: 'npm test' } }] } }))), 'Bash: npm test');
+  assert.equal(title(parseAgyStreamLine(JSON.stringify({ event: 'step_update', step_update: {
+    step_index: 1, state: 'ACTIVE', step_type: 'tool', tool_info: { name: 'run_command', parameters: { CommandLine: 'npm test' } } } }))),
+  'run_command: npm test');
+  assert.equal(title(parseCodexStreamLine(JSON.stringify({ type: 'item.started',
+    item: { type: 'mcp_tool_call', tool: 'search', arguments: { query: 'abc' } } }))), 'search: abc');
+  const notice = parseCodexStreamLine(JSON.stringify({ type: 'item.completed', item: { type: 'error', message: 'plugin config skipped' } }));
+  assert.equal(notice.events[0].kind, 'system');
+});
+
 test('effort selection defaults to high and honors user settings and overrides', async t => {
   assert.deepEqual(
     parseAgyModelsOutput('\r⠋ Fetching available models...\rmodel-alpha-high   Alpha (High)\nmodel-alpha-low    Alpha (Low)\n'),
-    ['model-alpha-high', 'model-alpha-low'],
+    { models: ['model-alpha-high', 'model-alpha-low'], labels: { 'model-alpha-high': 'Alpha (High)', 'model-alpha-low': 'Alpha (Low)' } },
   );
   assert.equal(
     pickDefaultModelForEffort(['model-alpha-low', 'model-alpha-medium', 'model-alpha-high'], 'high'),

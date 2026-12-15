@@ -210,6 +210,8 @@ export interface HarnessStatus {
   version: string | null;
   defaultModel: string;
   models: string[];
+  /** Names to show instead of the IDs, when the CLI gives them. */
+  modelLabels?: Record<string, string>;
   detail?: string;
 }
 

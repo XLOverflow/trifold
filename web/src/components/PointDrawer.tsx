@@ -605,11 +605,11 @@ export function PointDrawer({
           >
             <option value="">
               默认 ({defaultEffort}
-              {harnessInfo?.defaultModel ? ` · ${harnessInfo.defaultModel}` : ''})
+              {harnessInfo?.defaultModel ? ` · ${harnessInfo.modelLabels?.[harnessInfo.defaultModel] ?? harnessInfo.defaultModel}` : ''})
             </option>
             {modelOptions.map((m) => (
               <option key={m} value={m}>
-                {m}
+                {harnessInfo?.modelLabels?.[m] ?? m}
               </option>
             ))}
             {point.model && !modelOptions.includes(point.model) && (
@@ -1816,7 +1816,7 @@ function SessionPanel({
   const effectiveHarness = run?.harness ?? point.harness;
   const resumeCliCmd = effectiveNativeSessionId
     ? effectiveHarness === 'codex'
-      ? `codex exec resume ${effectiveNativeSessionId}`
+      ? `codex resume ${effectiveNativeSessionId}`
       : `${effectiveHarness} -r ${effectiveNativeSessionId}`
     : null;
 

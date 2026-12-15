@@ -46,6 +46,7 @@ export const formatCost = (usd: number) => `≈$${usd < 1 ? usd.toFixed(4) : usd
 export function summarizeTokens(runs: Run[]) {
   let cost = 0;
   let costRuns = 0;
+  let unpriced = false;
   let input: number | undefined;
   let output: number | undefined;
   let reads: number | undefined;
@@ -56,7 +57,7 @@ export function summarizeTokens(runs: Run[]) {
     if (usage.costUsd !== undefined) {
       cost += usage.costUsd;
       costRuns++;
-    }
+    } else if (usage.inputTokens) unpriced = true;
     const { inputTokens, outputTokens, cachedInputTokens } = usage;
     if (inputTokens !== undefined) input = (input ?? 0) + inputTokens;
     if (outputTokens !== undefined) output = (output ?? 0) + outputTokens;
@@ -93,7 +94,7 @@ export function summarizeTokens(runs: Run[]) {
     parts.push(`缓存读取 ${compact(reads)}`);
   }
   if (costRuns) {
-    parts.push(formatCost(cost));
+    parts.push(unpriced ? `部分费用 ${formatCost(cost)}` : formatCost(cost));
     details.push(`费用 ${formatCost(cost)}（仅含报告了费用的 ${costRuns} 次运行；${COST_NOTE}）`);
   }
   return { label: parts.join(' · '), detail: details.join('\n') };

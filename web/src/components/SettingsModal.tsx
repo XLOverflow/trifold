@@ -382,7 +382,7 @@ export function SettingsModal({
                         <option value="">自动（CLI 默认）</option>
                         {models.map((m) => (
                           <option key={m} value={m}>
-                            {m}
+                            {info?.modelLabels?.[m] ?? m}
                           </option>
                         ))}
                         {current && !models.includes(current) && (
