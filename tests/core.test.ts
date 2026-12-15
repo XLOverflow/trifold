@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { ServerResponse, IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,10 +9,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { Worker } from 'node:worker_threads';
-import type { NativeSessionSummary, Point, PointConclusion, Run, SessionEvent } from '../shared/types.ts';
+import type {
+  GoalRemoteConfig, NativeSessionSummary, Point, PointConclusion, Run, SessionEvent, SshTestResult,
+} from '../shared/types.ts';
 import { createRequestHandler, PickerUnavailableError, type PickDirectoryResult } from '../server/src/api/router.ts';
 import { ensureStarterGoal } from '../server/src/api/seed.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
+import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
   applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, isActiveHumanGate,
@@ -875,14 +878,19 @@ test('starter graph has locked briefs and distinct dependencies', t => {
 
 function apiFixture(
   t: TestContext,
-  overrides?: { pickDirectory?: (initialPath?: string) => Promise<PickDirectoryResult> },
+  overrides?: {
+    pickDirectory?: (initialPath?: string) => Promise<PickDirectoryResult>;
+    testSsh?: (remote: GoalRemoteConfig) => Promise<SshTestResult>;
+  },
 ) {
   const setup = fixture(t);
   const { store } = setup;
   const eventBus = new TrifoldEventBus();
   const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl: 'http://localhost' });
   const handle = createRequestHandler({
-    store, eventBus, runner, staticDir: store.dataDir, pickDirectory: overrides?.pickDirectory,
+    store, eventBus, runner, staticDir: store.dataDir,
+    pickDirectory: overrides?.pickDirectory,
+    testSsh: overrides?.testSsh,
   });
   async function request(method: string, path: string, body: object = {}, status = 200) {
     const req = new IncomingMessage(new Socket());
@@ -991,26 +999,69 @@ test('system pick-directory validates initialPath, returns chosen or cancelled r
   assert.match(unavailable.error, /unavailable/i);
 });
 
-test('maxAutoSpawns defaults to 4, persists 0..20 and rejects invalid POST and PATCH without partial writes', async t => {
+test('V0.8 quota migration preserves existing limits and graph data while widening the SQLite check', t => {
+  const { store, goalId, point, run } = fixture(t);
+  const a = point('Input');
+  run(point('Output', a));
+  const limits = [0, 7, 20].map(limit => store.createGoal({ title: String(limit), maxAutoSpawns: limit }));
+  const snapshot = store.getGoalGraphSnapshot(goalId, [])!;
+  store.close();
+
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  try {
+    db.exec(`
+      ALTER TABLE goals DROP COLUMN maxAutoSpawns;
+      ALTER TABLE goals ADD COLUMN maxAutoSpawns INTEGER NOT NULL DEFAULT 4 CHECK(maxAutoSpawns BETWEEN 0 AND 20);
+    `);
+    const set = db.prepare('UPDATE goals SET maxAutoSpawns = ? WHERE id = ?');
+    for (const goal of limits) set.run(goal.maxAutoSpawns, goal.id);
+  } finally {
+    db.close();
+  }
+
+  const migrated = new TrifoldStore(store.dataDir);
+  try {
+    snapshot.goal.maxAutoSpawns = 4;
+    assert.deepEqual(migrated.getGoalGraphSnapshot(goalId, []), snapshot);
+    for (const goal of limits) assert.deepEqual(migrated.getGoal(goal.id), goal);
+    assert.equal(migrated.updateGoal(goalId, { maxAutoSpawns: 200 })?.maxAutoSpawns, 200);
+    assert.throws(() => migrated.updateGoal(goalId, { maxAutoSpawns: 201 }), /CHECK/);
+    assert.equal(migrated.createGoal({ title: 'New' }).maxAutoSpawns, 20);
+  } finally {
+    migrated.close();
+  }
+  const reopened = new TrifoldStore(store.dataDir);
+  try {
+    assert.equal(reopened.getGoal(goalId)?.maxAutoSpawns, 200);
+    for (const goal of limits) assert.deepEqual(reopened.getGoal(goal.id), goal);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('maxAutoSpawns defaults to 20, persists 0..200 and rejects invalid POST and PATCH without partial writes', async t => {
   const { goal, store, request } = apiFixture(t);
-  assert.equal(goal.maxAutoSpawns, 4);
+  assert.equal(goal.maxAutoSpawns, 20);
   const path = 'goals/' + goal.id;
-  for (const maxAutoSpawns of [-1, 21, 1.5, Number.MAX_SAFE_INTEGER + 1, '4', true, null, [], {}]) {
+  for (const maxAutoSpawns of [-1, 201, 1.5, Number.MAX_SAFE_INTEGER + 1, '4', true, null, [], {}]) {
     const invalid = { title: 'Invalid', maxAutoSpawns };
     await request('POST', 'goals', invalid, 400);
     await request('PATCH', path, invalid, 400);
     assert.deepEqual(store.listGoals(), [goal]);
   }
+  const large = await request('POST', 'goals', { title: 'Long project', maxAutoSpawns: 200 }, 201);
+  assert.equal(large.goal.maxAutoSpawns, 200);
+  assert.equal(large.goal.autoAdvance, false);
   const created = await request('POST', 'goals', { title: 'Manual only', maxAutoSpawns: 0 }, 201);
   assert.equal(created.goal.maxAutoSpawns, 0);
-  for (const maxAutoSpawns of [0, 7, 20]) {
+  for (const maxAutoSpawns of [0, 7, 20, 21, 200]) {
     const result = await request('PATCH', path, { maxAutoSpawns });
     assert.equal(result.goal.maxAutoSpawns, maxAutoSpawns);
     assert.equal((await request('GET', path + '/graph')).goal.maxAutoSpawns, maxAutoSpawns);
   }
   const reopened = new TrifoldStore(store.dataDir);
   try {
-    assert.equal(reopened.getGoal(goal.id)?.maxAutoSpawns, 20);
+    assert.equal(reopened.getGoal(goal.id)?.maxAutoSpawns, 200);
     assert.equal(reopened.getGoal(created.goal.id)?.maxAutoSpawns, 0);
   } finally {
     reopened.close();
@@ -1694,4 +1745,134 @@ test('POST points accepts title-only or prompt-only briefs and rejects when both
   }, 201);
   assert.equal(promptOnly.point.title, 'Investigate latency spike');
   assert.equal(promptOnly.point.prompt, 'Investigate latency spike\nCompare p95 before and after.');
+});
+
+test('SSH connection test distinguishes a live master from settings without exposing SSH config', async t => {
+  const { store, request } = apiFixture(t);
+  const bin = join(store.dataDir, 'ssh');
+  const previous = process.env.TRIFOLD_SSH_BIN;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TRIFOLD_SSH_BIN;
+    else process.env.TRIFOLD_SSH_BIN = previous;
+  });
+  process.env.TRIFOLD_SSH_BIN = bin;
+  writeFileSync(bin, `#!/bin/sh
+case " $* " in
+  *" -G "*)
+    case "$*" in
+      *unsupported*) exit 1 ;;
+      *off*) echo "controlmaster false"; echo "controlpersist no" ;;
+      *no-path*) echo "controlmaster auto"; echo "controlpersist 300" ;;
+      *temporary*) echo "controlmaster auto"; echo "controlpath private-socket"; echo "controlpersist no" ;;
+      *) echo "controlmaster auto"; echo "controlpath private-socket"; echo "controlpersist 300" ;;
+    esac ;;
+  *" -O check "*) case "$*" in *live*) exit 0 ;; *) exit 255 ;; esac ;;
+  *unreachable*) echo 'Connection refused' >&2; exit 255 ;;
+  *) echo /srv/repo ;;
+esac
+`, { mode: 0o755 });
+  const probe = (sshTarget: string) => request('POST', 'system/test-ssh', { sshTarget, remoteCwd: '/srv/repo' });
+  for (const [host, expected] of Object.entries({
+    live: 'available', idle: 'configured', off: 'disabled', 'no-path': 'disabled',
+    temporary: 'disabled', unsupported: 'unknown',
+  })) {
+    const result = await probe(host);
+    assert.equal(result.ok, true);
+    assert.equal(result.resolvedRemoteCwd, '/srv/repo');
+    assert.equal(result.reuse, expected, host);
+    assert.doesNotMatch(JSON.stringify(result), /private-socket/);
+  }
+  const failed = await probe('unreachable');
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /Connection refused/);
+  assert.equal(failed.reuse, undefined);
+});
+
+test('remote SSH Goal validates inputs, allocates isolated scratch cwd, propagates staleness, and updates context', async t => {
+  const { store, request } = apiFixture(t, {
+    testSsh: async (remote) => ({
+      ok: true,
+      sshTarget: remote.sshTarget,
+      remoteCwd: remote.remoteCwd,
+      resolvedRemoteCwd: '/srv/app',
+      latencyMs: 12,
+    }),
+  });
+
+  await request('POST', 'system/test-ssh', { sshTarget: '-oProxyCommand=bad', remoteCwd: '/srv/app' }, 400);
+  await request('POST', 'system/test-ssh', { sshTarget: 'dev box', remoteCwd: '/srv/app' }, 400);
+  await request('POST', 'system/test-ssh', { sshTarget: 'devbox', remoteCwd: '/srv/app\nrm -rf /' }, 400);
+  const tested = await request('POST', 'system/test-ssh', { sshTarget: 'devbox', remoteCwd: '~/app' }, 200);
+  assert.equal(tested.ok, true);
+  assert.equal(tested.resolvedRemoteCwd, '/srv/app');
+
+  await request('POST', 'goals', { title: 'Bad SSH', remote: { sshTarget: '-bad', remoteCwd: '/srv' } }, 400);
+
+  const created = await request('POST', 'goals', {
+    title: 'Remote Linux Work',
+    remote: { sshTarget: 'devbox', remoteCwd: '~/repo/app' },
+  }, 201);
+  const remoteGoal = created.goal;
+  assert.deepEqual(remoteGoal.remote, { sshTarget: 'devbox', remoteCwd: '~/repo/app' });
+  assert.ok(remoteGoal.cwd.startsWith(join(store.dataDir, 'remote-workspaces', remoteGoal.id)));
+  assert.ok(existsSync(remoteGoal.cwd));
+
+  const task = store.listTasks(remoteGoal.id)[0];
+  const p = store.createPoint({ goalId: remoteGoal.id, taskId: task.id, title: 'Inspect', prompt: 'Check logs' }).point;
+  const freshPlan = planPointContext({
+    goal: remoteGoal, task, point: p, allPoints: [p], edges: [], previousRuns: [],
+    apiUrl: 'http://127.0.0.1:4319', cliPath: '/bin/trifold.mjs', mode: 'fresh',
+  });
+  assert.ok(freshPlan.compiledPrompt.includes('Remote SSH target: devbox'));
+  assert.ok(freshPlan.compiledPrompt.includes('Remote working directory: ~/repo/app'));
+  assert.ok(freshPlan.compiledPrompt.includes("cd -- ~/'repo/app' && <cmd>"));
+  assert.match(freshPlan.compiledPrompt, /batch independent read-only/i);
+
+  store.updatePointRuntime(p.id, { status: 'done', conclusion, nativeSessionId: 'native-ssh-1', sessionVersion: 1 });
+  const patched = await request('PATCH', `goals/${remoteGoal.id}`, {
+    remote: { sshTarget: 'prodbox', remoteCwd: '/opt/app' },
+  });
+  assert.deepEqual(patched.staledPointIds, [p.id]);
+  const updatedPoint = store.getPoint(p.id)!;
+  const resumedPlan = planPointContext({
+    goal: patched.goal, task, point: updatedPoint, allPoints: [updatedPoint], edges: [], previousRuns: [],
+    apiUrl: 'http://127.0.0.1:4319', cliPath: '/bin/trifold.mjs', mode: 'resume',
+  });
+  assert.ok(resumedPlan.compiledPrompt.includes('Remote SSH target: prodbox'));
+  assert.ok(resumedPlan.compiledPrompt.includes('Remote working directory: /opt/app'));
+
+  store.updatePointRuntime(p.id, { status: 'done', conclusion, staleReason: null, nativeSessionId: 'native-ssh-1', sessionVersion: 2 });
+  const backToLocal = await request('PATCH', `goals/${remoteGoal.id}`, { remote: null, cwd: store.dataDir });
+  assert.equal(backToLocal.goal.remote, null);
+  assert.deepEqual(backToLocal.staledPointIds, [p.id]);
+  const localPoint = store.getPoint(p.id)!;
+  const localResume = planPointContext({
+    goal: backToLocal.goal, task, point: localPoint, allPoints: [localPoint], edges: [], previousRuns: [],
+    apiUrl: 'http://127.0.0.1:4319', cliPath: '/bin/trifold.mjs', mode: 'resume',
+  });
+  assert.ok(localResume.compiledPrompt.includes('Remote SSH target: none (local workspace)'));
+
+  // listSshHosts resolves Include files and skips wildcard/Match entries
+  const sshHome = mkdtempSync(join(tmpdir(), 'trifold-ssh-cfg-'));
+  t.after(() => rmSync(sshHome, { recursive: true, force: true }));
+  mkdirSync(join(sshHome, '.ssh', 'config.d'), { recursive: true });
+  appendFileSync(join(sshHome, '.ssh', 'config'), [
+    'Include config.d/*',
+    'Host *',
+    '  ServerAliveInterval 30',
+    'Host devbox *.internal',
+    '  HostName 10.0.0.5',
+    '  User ubuntu',
+    'Match host prod-*',
+    '  User ignored',
+  ].join('\n'));
+  appendFileSync(join(sshHome, '.ssh', 'config.d', 'gpu.conf'), [
+    'Host gpu-01',
+    '  HostName 10.0.1.8',
+    '  User ml',
+  ].join('\n'));
+  assert.deepEqual(listSshHosts({ homeDir: sshHome }), [
+    { alias: 'gpu-01', hostName: '10.0.1.8', user: 'ml' },
+    { alias: 'devbox', hostName: '10.0.0.5', user: 'ubuntu' },
+  ]);
 });
