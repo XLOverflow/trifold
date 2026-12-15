@@ -7,7 +7,7 @@ import fs, {
 import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -1778,6 +1778,45 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   await runner.startPointRun({ pointId: p.id });
   await completed;
   assert.match(store.getPoint(p.id)!.conclusion!.summary, /model_reasoning_effort="medium"/);
+});
+
+test('a cached Codex probe answers effort questions without reading its files again', async t => {
+  const { store, bin, runner } = fixture(t);
+  isolateHome(t, store.dataDir);
+  const home = join(store.dataDir, '.codex');
+  mkdirSync(home);
+  const cache = join(home, 'models_cache.json');
+  const write = (...efforts: string[]) => writeFileSync(cache, JSON.stringify({ models: [
+    { slug: 'model-one', supported_reasoning_levels: efforts.map(effort => ({ effort })) },
+  ] }));
+  writeFileSync(join(home, 'config.toml'), 'model = "model-one"');
+  write('low', 'medium');
+  let reads: string[] = [];
+  const { readFileSync: read } = fs;
+  t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof read>) => {
+    if (String(args[0]).startsWith(home)) reads.push(basename(String(args[0])));
+    return read(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const codex = async () => {
+    reads = [];
+    return (await runner.detectHarnesses(store.getSettings())).find(h => h.kind === 'codex')!;
+  };
+  setEnv(t, 'TRIFOLD_AGY_BIN', bin);
+  for (const available of [false, true]) {
+    writeFileSync(bin, available ? '#!/bin/sh\necho 1.0\n' : '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const cold = await codex();
+    assert.deepEqual([cold.available, cold.defaultEffort], [available, 'medium']);
+    assert.deepEqual(reads, ['config.toml', 'models_cache.json']);
+    store.updateSettings({ defaultEffort: available ? 'low' : 'high' });
+    assert.equal((await codex()).defaultEffort, available ? 'low' : 'medium');
+    assert.deepEqual(reads, []);
+  }
+  // A changed cache file still refreshes the result.
+  store.updateSettings({ defaultEffort: 'max' });
+  write('low', 'medium', 'high', 'max');
+  assert.deepEqual([(await codex()).defaultEffort, reads.length], ['max', 2]);
 });
 
 test('effort selection defaults to high and honors user settings and overrides', async t => {

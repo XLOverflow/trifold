@@ -115,19 +115,23 @@ export function agyModelEffort(model: string): ReasoningEffort | 'none' | null {
   return (/-(none|low|medium|high|xhigh|max)$/i.exec(model)?.[1].toLowerCase() as ReasoningEffort | 'none') ?? null;
 }
 
-export function supportedEfforts(harness: HarnessKind, model: string): ReasoningEffort[] {
+type CodexModels = ReturnType<typeof discoverCodexModels>;
+
+export function supportedEfforts(harness: HarnessKind, model: string, codex?: CodexModels): ReasoningEffort[] {
   if (harness === 'agy') {
     const fixed = agyModelEffort(model);
     return REASONING_EFFORTS.filter(effort => !fixed || effort === fixed);
   }
-  const { efforts, defaultModel } = discoverCodexModels();
+  const { efforts, defaultModel } = codex ?? discoverCodexModels();
   return efforts[!model || model === 'default' ? defaultModel : model]
     ?? REASONING_EFFORTS.filter(effort => effort !== 'max');
 }
 
 /** The default effort is one setting for all models: use it, or the nearest level the model supports. */
-export function resolveEffort(harness: HarnessKind, model: string, wanted: ReasoningEffort): ReasoningEffort {
-  const supported = supportedEfforts(harness, model);
+export function resolveEffort(
+  harness: HarnessKind, model: string, wanted: ReasoningEffort, codex?: CodexModels,
+): ReasoningEffort {
+  const supported = supportedEfforts(harness, model, codex);
   const rank = REASONING_EFFORTS.indexOf(wanted);
   return supported.findLast(effort => REASONING_EFFORTS.indexOf(effort) <= rank) ?? supported[0] ?? wanted;
 }
@@ -153,7 +157,8 @@ const HARNESS_CACHE_TTL_MS = 10 * 60 * 1000;
 interface RawHarnessProbe {
   kind: HarnessKind;
   models: string[];
-  discoveredDefaultModel: string;
+  /** Codex models and efforts read with this probe, so cached results need no file reads. */
+  codex?: CodexModels;
   available: boolean;
   binaryPath: string | null;
   version: string | null;
@@ -211,7 +216,7 @@ async function discoverAgyModels(bin: string): Promise<string[]> {
 
 async function probeHarness(kind: HarnessKind, bin: string | null): Promise<RawHarnessProbe> {
   const raw: RawHarnessProbe = {
-    kind, models: [], discoveredDefaultModel: '',
+    kind, models: [], ...(kind === 'codex' ? { codex: discoverCodexModels() } : {}),
     available: false, binaryPath: bin, version: null,
   };
   const hint = `Check PATH or set TRIFOLD_${kind.toUpperCase()}_BIN to the ${kind} executable.`;
@@ -221,13 +226,7 @@ async function probeHarness(kind: HarnessKind, bin: string | null): Promise<RawH
     raw.version = versionOut.split('\n')[0] || null;
     raw.available = Boolean(raw.version);
     if (raw.available) {
-      if (kind === 'codex') {
-        const discovered = discoverCodexModels();
-        raw.models = discovered.models;
-        raw.discoveredDefaultModel = discovered.defaultModel;
-      } else {
-        raw.models = await discoverAgyModels(bin);
-      }
+      raw.models = raw.codex ? raw.codex.models : await discoverAgyModels(bin);
     } else {
       raw.detail = 'No output from --version. ' + hint;
     }
@@ -250,9 +249,9 @@ function runAndCacheProbe(kind: HarnessKind, bin: string | null, key: string): P
 
 function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): HarnessStatus {
   const configured = settings?.defaultModels?.[raw.kind] || 'default';
-  const effort = resolveEffort(raw.kind, configured, settings?.defaultEffort ?? 'high');
-  const discoveredDefault = raw.kind === 'codex'
-    ? raw.discoveredDefaultModel
+  const effort = resolveEffort(raw.kind, configured, settings?.defaultEffort ?? 'high', raw.codex);
+  const discoveredDefault = raw.codex
+    ? raw.codex.defaultModel
     : pickDefaultModelForEffort(raw.models, effort);
   // Without a configured model AGY gets only the effort, so do not name a model of another effort.
   const misleading = raw.kind === 'agy' && (agyModelEffort(discoveredDefault) ?? effort) !== effort;
@@ -263,7 +262,7 @@ function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): Harnes
     version: raw.version,
     models: raw.models,
     defaultEffort: (raw.kind === 'agy' && agyModelEffort(configured)) || effort,
-    efforts: supportedEfforts(raw.kind, configured),
+    efforts: supportedEfforts(raw.kind, configured, raw.codex),
     defaultModel: raw.available ? (settings?.defaultModels?.[raw.kind] || (misleading ? '' : discoveredDefault)) : '',
     ...(raw.detail ? { detail: raw.detail } : {}),
   };
