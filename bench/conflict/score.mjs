@@ -101,8 +101,8 @@ export function score(out, pair) {
   }
   const mergedTestPassed = conflicts ? null : check(merged, roles, meta.taskType);
   const trifoldWarned = calls.some(c => c.status !== 'done' || c.staleReason || c.pendingQuestion)
-    || events.flat().some(e => e.kind === 'error' || e.status === 'error'
-      || (e.kind === 'system' && /conflict|overwrit|overlap|warning|冲突|覆盖|警告/i.test(e.title + ' ' + e.text)));
+    || events.flat().some(e => e.kind === 'error' || (e.status === 'error' && e.kind !== 'tool_result')
+      || (e.kind === 'system' && e.title !== 'Codex notice' && /conflict|overwrit|overlap|warning|冲突|覆盖|警告/i.test(e.title + ' ' + e.text)));
   const completed = calls.every(c => c.status === 'done' && c.runStatus === 'done');
   const error = !completed ? 'Incomplete worker' : individualTests.includes(false) ? 'Individual test failed'
     : conflicts ? 'Unresolved Git conflict' : missing.length ? 'Missing edit: ' + missing.join(',')
