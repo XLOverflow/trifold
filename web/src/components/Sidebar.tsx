@@ -37,6 +37,7 @@ import {
   type SseConnectionState,
 } from '../lib/api.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
+import type { SettingsTab } from './SettingsModal.tsx';
 
 interface SidebarProps {
   open: boolean;
@@ -66,7 +67,7 @@ interface SidebarProps {
   onDeleteTask: (taskId: string) => Promise<void>;
   onOpenCreatePoint: (taskId?: string) => void;
   onOpenImportSession: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (tab: SettingsTab) => void;
 }
 
 export function TrifoldLogo({ size = 20 }: { size?: number }) {
@@ -468,7 +469,7 @@ export function Sidebar({
             harnesses={harnesses}
             loaded={Boolean(health)}
             hasError={Boolean(healthError)}
-            onOpenSettings={onOpenSettings}
+            onOpenSettings={() => onOpenSettings('harnesses')}
           />
           {healthError && (
             <div
@@ -1390,7 +1391,7 @@ export function Sidebar({
               type="button"
               className="tf-btn"
               style={{ flexShrink: 0 }}
-              onClick={onOpenSettings}
+              onClick={() => onOpenSettings('run')}
               aria-label="打开设置"
               title="全局默认与当前目标设置"
             >

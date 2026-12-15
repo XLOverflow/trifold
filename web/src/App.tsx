@@ -63,7 +63,7 @@ import { ListView, summarizeTokens } from './components/ListView.tsx';
 import { PointDrawer } from './components/PointDrawer.tsx';
 import { ImportSessionModal, type ImportMode } from './components/ImportSessionModal.tsx';
 import { CreatePointModal } from './components/CreatePointModal.tsx';
-import { SettingsModal } from './components/SettingsModal.tsx';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal.tsx';
 
 type ViewMode = 'graph' | 'inbox' | 'list';
 
@@ -131,7 +131,7 @@ export function App() {
     continueFromPointId?: string | null;
   }>({ open: false });
   const [importMode, setImportMode] = useState<ImportMode | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
 
   // Planning can outlive a goal switch, so a preview belongs to the goal it was made for.
   const [preview, setPreview] = useState<{ goalId: string; plan: PlanResult } | null>(null);
@@ -289,8 +289,8 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (importMode) return; // The native dialog handles Escape and guards in-flight writes.
-      if (settingsOpen) {
-        setSettingsOpen(false);
+      if (settingsTab) {
+        setSettingsTab(null);
         return;
       }
       if (createPointModal.open) {
@@ -308,7 +308,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [importMode, settingsOpen, createPointModal.open, selectedPointId, previewPlan]);
+  }, [importMode, settingsTab, createPointModal.open, selectedPointId, previewPlan]);
 
   // Derived graph collections
   const tasks = snapshot?.tasks ?? [];
@@ -892,9 +892,9 @@ export function App() {
           setSidebarOpen(false);
           setImportMode('organize');
         }}
-        onOpenSettings={() => {
+        onOpenSettings={(tab) => {
           setSidebarOpen(false);
-          setSettingsOpen(true);
+          setSettingsTab(tab);
         }}
       />
 
@@ -1286,8 +1286,9 @@ export function App() {
       )}
 
       <SettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        tab={settingsTab}
+        onTabChange={setSettingsTab}
+        onClose={() => setSettingsTab(null)}
         health={health}
         healthError={healthError}
         refreshingHealth={refreshingHealth}
