@@ -1,10 +1,12 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 // Keep the snapshot's session, model and effort flags. Its normal workspace-write
 // policy permits host reads and local API calls, both of which would leak answers.
-export function isolatedArgs(harness, args, investigate) {
+// Codex runs its own binary inside the sandbox, so that install folder must be readable.
+export function isolatedArgs(harness, args, investigate, install) {
   if (args[0] === '--version') return args;
   if (harness === 'claude') {
     const flags = [...args];
@@ -23,13 +25,15 @@ export function isolatedArgs(harness, args, investigate) {
   return ['exec', '--strict-config', '--ignore-user-config', '--ignore-rules',
     '--enable', 'skip_host_skill_discovery', ...off.flatMap(f => ['--disable', f]),
     '-c', 'mcp_servers={}', '-c', 'web_search="disabled"', '-c', 'default_permissions="bench"',
-    '-c', 'permissions={bench={filesystem={":minimal"="read",":workspace_roots"="read"},network={enabled=false}}}',
+    '-c', `permissions={bench={filesystem={":minimal"="read",":workspace_roots"="read"${install ? `,${JSON.stringify(install)}="read"` : ''}},network={enabled=false}}}`,
     ...flags];
 }
 
 if (import.meta.main) {
   const { BENCH_HARNESS: harness, BENCH_MODE: mode, HOME, PATH, CODEX_HOME, CLAUDE_CONFIG_DIR } = process.env;
-  const args = isolatedArgs(harness, process.argv.slice(2), existsSync('evidence'));
+  const binary = mode === 'real' && harness === 'codex'
+    ? realpathSync(execFileSync('/usr/bin/which', ['codex'], { encoding: 'utf8' }).trim()) : harness;
+  const args = isolatedArgs(harness, process.argv.slice(2), existsSync('evidence'), binary === harness ? null : dirname(dirname(binary)));
   let prompt = '';
   for await (const chunk of process.stdin.setEncoding('utf8')) prompt += chunk;
   if (!args.includes('--version') && !args.includes('--input-format')) {
@@ -42,7 +46,7 @@ if (import.meta.main) {
     await stub(harness, args, prompt);
   } else if (mode === 'real') {
     const env = { HOME, PATH, ...(harness === 'codex' ? { CODEX_HOME } : { CLAUDE_CONFIG_DIR }) };
-    const child = spawn(harness, args, { env, stdio: ['pipe', 'inherit', 'inherit'] });
+    const child = spawn(binary, args, { env, stdio: ['pipe', 'inherit', 'inherit'] });
     child.stdin.end(prompt);
     child.on('exit', code => { process.exitCode = code ?? 1; });
   } else throw new Error('Explicit benchmark mode required');
