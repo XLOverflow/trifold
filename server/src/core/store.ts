@@ -13,7 +13,10 @@ import {
   type CrossReadRecord, type Edge, type Goal, type GoalGraphSnapshot, type HarnessKind,
   type PermissionMode, type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings,
 } from '../../../shared/types.ts';
+import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
 import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, wouldCreateCycle } from './graph.ts';
+
+export { InvalidRemoteConfigError };
 
 export class TargetGoalNotFoundError extends Error {}
 export class InvalidTargetTaskError extends Error {}
@@ -21,7 +24,7 @@ export class InvalidEdgeEndpointError extends Error {}
 
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
-const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage', 'upstreamVersions']);
+const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage', 'upstreamVersions', 'remote']);
 const goalFlags = ['autoAdvance', 'pinned', 'archived'] as const;
 const harnessCheck = `CHECK(harness IN (${HARNESSES.map(kind => `'${kind}'`).join(',')}))`;
 const defaultMaxAutoSpawns = 4;
@@ -106,7 +109,7 @@ export class TrifoldStore implements StoreLike {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS goals (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
-        cwd TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
+        cwd TEXT NOT NULL, remote TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
         autoAdvance INTEGER NOT NULL DEFAULT 0,
         ${spawnLimitColumn},
         pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0
@@ -159,6 +162,7 @@ export class TrifoldStore implements StoreLike {
       if (!goalColumns.has(key)) this.db.exec(`ALTER TABLE goals ADD COLUMN ${key} INTEGER NOT NULL DEFAULT 0`);
     }
     if (!goalColumns.has('maxAutoSpawns')) this.db.exec(`ALTER TABLE goals ADD COLUMN ${spawnLimitColumn}`);
+    if (!goalColumns.has('remote')) this.db.exec('ALTER TABLE goals ADD COLUMN remote TEXT');
     if (goalColumns.has('version')) this.db.exec('ALTER TABLE goals DROP COLUMN version');
     const pointColumns = this.columns('points');
     if (!pointColumns.has('spawnedByRunId')) this.db.exec('ALTER TABLE points ADD COLUMN spawnedByRunId TEXT');
@@ -406,14 +410,38 @@ export class TrifoldStore implements StoreLike {
 
   createGoal(input: CreateGoalInput): Goal {
     const timestamp = now();
+    const goalId = id('g');
+    const remote = normalizeGoalRemote(input.remote);
+    let cwd = input.cwd?.trim() || '';
+    if (!cwd) {
+      if (remote) {
+        cwd = join(this.dataDir, 'remote-workspaces', goalId);
+        mkdirSync(cwd, { recursive: true });
+      } else {
+        cwd = process.cwd();
+      }
+    }
     return this.one<Goal>(`
-      INSERT INTO goals (id, title, description, cwd, createdAt, updatedAt, maxAutoSpawns)
-      VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('g'), input.title, input.description ?? '',
-      input.cwd ?? process.cwd(), timestamp, timestamp, input.maxAutoSpawns ?? defaultMaxAutoSpawns)!;
+      INSERT INTO goals (id, title, description, cwd, remote, createdAt, updatedAt, maxAutoSpawns)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, goalId, input.title, input.description ?? '',
+      cwd, remote ? JSON.stringify(remote) : null, timestamp, timestamp, input.maxAutoSpawns ?? defaultMaxAutoSpawns)!;
   }
 
   updateGoal(key: string, input: UpdateGoalInput): Goal | null {
-    return this.update<Goal>('goals', key, input, ['title', 'description', 'cwd', 'maxAutoSpawns', ...goalFlags]);
+    const patch: UpdateGoalInput = { ...input };
+    if (input.remote !== undefined) {
+      patch.remote = normalizeGoalRemote(input.remote);
+    }
+    if (patch.remote && patch.cwd !== undefined && !patch.cwd.trim()) {
+      const scratch = join(this.dataDir, 'remote-workspaces', key);
+      mkdirSync(scratch, { recursive: true });
+      patch.cwd = scratch;
+    } else if (patch.cwd !== undefined) {
+      const trimmed = patch.cwd.trim();
+      if (!trimmed) delete patch.cwd;
+      else patch.cwd = trimmed;
+    }
+    return this.update<Goal>('goals', key, patch, ['title', 'description', 'cwd', 'remote', 'maxAutoSpawns', ...goalFlags]);
   }
 
   deleteGoal(key: string): boolean {

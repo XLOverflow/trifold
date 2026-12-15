@@ -13,7 +13,8 @@ import type {
   Task,
   UpstreamContextItem,
 } from '../../../shared/types.ts';
-import { GOAL_CWD_CHANGED, GOAL_DESCRIPTION_CHANGED, TASK_DESCRIPTION_CHANGED } from './graph.ts';
+import { formatRemoteCd } from '../harnesses/ssh.ts';
+import { GOAL_CWD_CHANGED, GOAL_DESCRIPTION_CHANGED, GOAL_REMOTE_CHANGED, TASK_DESCRIPTION_CHANGED } from './graph.ts';
 
 function hasContextReason(reason: string | null | undefined, token: string): boolean {
   return Boolean(reason?.split('；').some((part) => {
@@ -371,10 +372,26 @@ export function planPointContext(args: {
     needsTrifoldContext ||
     hasContextReason(point.staleReason, GOAL_DESCRIPTION_CHANGED) ||
     hasContextReason(inheritBase?.staleReason, GOAL_DESCRIPTION_CHANGED);
+  const remoteChanged =
+    hasContextReason(point.staleReason, GOAL_REMOTE_CHANGED) ||
+    hasContextReason(inheritBase?.staleReason, GOAL_REMOTE_CHANGED);
   const includeCwd =
     needsTrifoldContext ||
     hasContextReason(point.staleReason, GOAL_CWD_CHANGED) ||
-    hasContextReason(inheritBase?.staleReason, GOAL_CWD_CHANGED);
+    hasContextReason(inheritBase?.staleReason, GOAL_CWD_CHANGED) ||
+    remoteChanged;
+  const workspaceBlock = !includeCwd
+    ? ''
+    : goal.remote
+      ? [
+          `Remote SSH target: ${goal.remote.sshTarget}`,
+          `Remote working directory: ${goal.remote.remoteCwd}`,
+          `Local scratch cwd: ${goal.cwd}`,
+          `Remote execution rule: The codebase and runtime live on the remote host (no local mirror). Run file reads, edits, git, builds, and tests via non-interactive SSH: ssh -o BatchMode=yes -- ${goal.remote.sshTarget} "${formatRemoteCd(goal.remote.remoteCwd)} && <cmd>". Batch independent read-only checks into one SSH call when possible. Keep Trifold CLI calls (node "$TRIFOLD_CLI" ...) local; $TRIFOLD_SSH_TARGET and $TRIFOLD_REMOTE_CWD are exported.`,
+        ].join('\n')
+      : remoteChanged
+        ? `Workspace cwd: ${goal.cwd}\nRemote SSH target: none (local workspace)`
+        : `Workspace cwd: ${goal.cwd}`;
   const includeTask =
     needsTrifoldContext ||
     Boolean(inheritBase && inheritBase.taskId !== point.taskId) ||
@@ -384,7 +401,7 @@ export function planPointContext(args: {
   const compiledPrompt = [
     includeGoal && `Goal: ${goal.title} (${goal.id})`,
     includeGoal && (goal.description || '(no description)'),
-    includeCwd && `Workspace cwd: ${goal.cwd}`,
+    workspaceBlock,
     inheritBase && `Continuing from upstream session "${inheritBase.title}" (${inheritBase.id}).`,
     isResumeSelf && `Resume point ${point.id}.${lock}`,
     syncDeltaBlock,
