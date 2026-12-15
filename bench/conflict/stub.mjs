@@ -1,0 +1,44 @@
+#!/usr/bin/env node
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+if (process.argv.includes('--version')) {
+  console.log('conflict-stub/1');
+  process.exit(0);
+}
+if (process.argv[2] !== 'exec') process.exit(1);
+
+const prompt = readFileSync(0, 'utf8');
+const [, key, file] = /Increment ([AB]) in ([AB]|pools)\.json\./.exec(prompt);
+const target = file + '.json';
+if (existsSync(join(key, '.git'))) process.chdir(key);
+
+const { BENCH_SYNC: sync, BENCH_ORDER: order } = process.env;
+const deadline = Date.now() + 10000;
+async function wait(marker) {
+  while (!existsSync(join(sync, marker))) {
+    if (Date.now() > deadline) throw new Error('Barrier timed out: ' + marker);
+    await sleep(10);
+  }
+}
+function signal(action, content) {
+  appendFileSync(join(sync, 'trace.jsonl'), JSON.stringify({ key, action, target, content }) + '\n');
+  writeFileSync(join(sync, key + '.' + action), '');
+}
+
+// A.read -> B.read -> first.write -> second.write. Never reread to construct the write.
+if (key === 'B') await wait('A.read');
+const before = readFileSync(target, 'utf8');
+signal('read', before);
+const data = JSON.parse(before);
+data[key]++;
+const after = prompt.includes('Preserve paragraphs.')
+  ? before.replace('"' + key + '":1', '"' + key + '":' + data[key])
+  : JSON.stringify(data) + '\n';
+await wait(key === order[0] ? 'B.read' : order[0] + '.write');
+writeFileSync(target, after);
+signal('write', readFileSync(target, 'utf8'));
+
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Updated ' + target } }));
+console.log(JSON.stringify({ type: 'turn.completed' }));
