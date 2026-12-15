@@ -585,11 +585,26 @@ export function App() {
     }
   };
 
+  /** Asks before a run whose result would go stale because its inputs are unfinished. */
+  const confirmRun = (pointId: string): boolean => {
+    const unfinished = edges
+      .filter((e) => e.toPointId === pointId)
+      .map((e) => pointsById.get(e.fromPointId))
+      .filter((p) => p && p.status !== 'done');
+    return (
+      unfinished.length === 0 ||
+      window.confirm(
+        `以下上游还没完成：\n${unfinished.map((p) => `· ${p?.title}`).join('\n')}\n\n现在运行会消耗额度，且结果会被标为过期。仍要运行吗？`,
+      )
+    );
+  };
+
+  /** Resolves to false when the user declines the run, so the form keeps its draft. */
   const handleAnswerPoint = async (
     pointId: string,
     body: { answer: string; rerunPoint?: boolean },
-  ) => {
-    if (!selectedGoalId) return;
+  ): Promise<boolean> => {
+    if (!selectedGoalId || (body.rerunPoint && !confirmRun(pointId))) return false;
     try {
       const res = await answerPoint(pointId, body);
       await refreshGraph(selectedGoalId, { silent: true });
@@ -601,6 +616,7 @@ export function App() {
       } else {
         pushToast(body.rerunPoint ? '已确认决定并继续执行' : '已记录决定并锁定节点');
       }
+      return true;
     } catch (err) {
       pushToast(`提交决定失败：${getErrorMessage(err)}`, 'error');
       throw err;
@@ -617,16 +633,7 @@ export function App() {
     },
   ) => {
     if (!selectedGoalId) return;
-    const unfinished = edges
-      .filter((e) => e.toPointId === pointId)
-      .map((e) => pointsById.get(e.fromPointId))
-      .filter((p) => p && p.status !== 'done');
-    if (
-      unfinished.length > 0 &&
-      !window.confirm(
-        `以下上游还没完成：\n${unfinished.map((p) => `· ${p?.title}`).join('\n')}\n\n现在运行会消耗额度，且结果会被标为过期。仍要运行吗？`,
-      )
-    ) return;
+    if (!confirmRun(pointId)) return;
     try {
       await runPoint(pointId, body);
       await refreshGraph(selectedGoalId, { silent: true });

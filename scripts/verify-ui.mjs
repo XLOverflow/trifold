@@ -638,8 +638,8 @@ async function inspectPage(fixture, width, height) {
     await closeDrawer();
   });
 
+  const view = name => click('.tf-topbar [role="tab"]', name);
   await scenario('views', async () => {
-    const view = name => click('.tf-topbar [role="tab"]', name);
     await view('列表');
     await audit('list', () => all('.tf-workspace-body tbody tr').length === fixture.count);
     await view('待拍板');
@@ -670,6 +670,46 @@ async function inspectPage(fixture, width, height) {
       await click('.tf-point-actions button', '运行');
       check(asked.includes(fixture.gate.title) && runs === 0, `expected a declined warning, asked=${asked}, runs=${runs}`);
       await closeDrawer();
+    } finally { Object.assign(window, { confirm, fetch }); }
+  });
+
+  await scenario('answer with unfinished upstream', async () => {
+    const { confirm, fetch } = window;
+    const answers = [];
+    let asked = 0, runs = 0;
+    window.confirm = message => { asked += message.includes('Publish'); return false; };
+    window.fetch = (url, init) => {
+      runs += /\/run$/.test(url);
+      if (!/\/answer$/.test(url)) return fetch(url, init);
+      answers.push(JSON.parse(init.body));
+      return Promise.resolve(Response.json({ staledPointIds: [] }));
+    };
+    const submit = async (form, button) => {
+      const input = $(form + ' textarea, ' + form + ' input:not([type="radio"])');
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, 'Yes');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await click(form + ' button', button);
+      return input;
+    };
+    try {
+      await drawer({ title: 'Monitor' });
+      const form = '.tf-drawer form:has(button[type="submit"])';
+      const input = await submit(form, '确认并继续执行');
+      check(asked === 1 && answers.length === 0 && runs === 0,
+        `declined drawer answer: asked=${asked}, answers=${answers.length}, runs=${runs}`);
+      check(input.value === 'Yes', 'declining should keep the typed answer');
+      await submit(form, '确认决定');
+      await wait(() => input.value === '', 'saved answer cleared');
+      check(asked === 1 && answers.length === 1 && answers[0].rerunPoint === false,
+        `saving only should not warn: asked=${asked}, answers=${JSON.stringify(answers)}`);
+      await closeDrawer();
+      await view('待拍板');
+      all('form').find(el => el.textContent.includes('Keep monitoring?')).dataset.test = 'monitor';
+      const inboxInput = await submit('form[data-test="monitor"]', '确认并继续执行');
+      check(asked === 2 && answers.length === 1 && runs === 0 && inboxInput.value === 'Yes',
+        `declined inbox answer: asked=${asked}, answers=${answers.length}, runs=${runs}`);
+      await view('图谱');
+      await wait(() => cards() === fixture.count, 'graph');
     } finally { Object.assign(window, { confirm, fetch }); }
   });
 
