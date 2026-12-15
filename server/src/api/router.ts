@@ -10,7 +10,8 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  isHarness, REASONING_EFFORTS, type Edge, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort, type Run, type SessionEvent,
+  isHarness, PERMISSION_MODES, REASONING_EFFORTS,
+  type Edge, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort, type Run, type SessionEvent,
 } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
 import {
@@ -366,6 +367,12 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         ) {
           return sendError(res, 400, `defaultEffort must be one of: ${REASONING_EFFORTS.join(', ')}`);
         }
+        if (
+          body.permissionMode !== undefined &&
+          !(PERMISSION_MODES as readonly string[]).includes(body.permissionMode)
+        ) {
+          return sendError(res, 400, `permissionMode must be one of: ${PERMISSION_MODES.join(', ')}`);
+        }
         if (body.defaultModels !== undefined) {
           if (!body.defaultModels || typeof body.defaultModels !== 'object' || Array.isArray(body.defaultModels)) {
             return sendError(res, 400, 'defaultModels must be an object');
@@ -379,8 +386,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             }
           }
         }
-        for (const key of ['claudeSandbox', 'claudeUserConfig'] as const) {
-          if (body[key] !== undefined && typeof body[key] !== 'boolean') return sendError(res, 400, `${key} must be a boolean`);
+        if (body.claudeUserConfig !== undefined && typeof body.claudeUserConfig !== 'boolean') {
+          return sendError(res, 400, 'claudeUserConfig must be a boolean');
         }
         const settings = store.updateSettings(body);
         const harnesses = await runner.detectHarnesses(settings);

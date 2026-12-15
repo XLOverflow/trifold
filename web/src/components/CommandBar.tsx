@@ -13,13 +13,14 @@ import {
 } from 'lucide-react';
 import {
   HARNESSES,
+  type Edge,
   type Goal,
   type GraphPatchOp,
   type HarnessKind,
   type PlanResult,
   type Point,
 } from '../../../shared/types.ts';
-import { getHarnessShortName } from '../lib/layout.ts';
+import { getHarnessShortName, isActiveHumanGate } from '../lib/layout.ts';
 
 interface CommandBarProps {
   disabled: boolean;
@@ -29,6 +30,7 @@ interface CommandBarProps {
   readyCount: number;
   staleCount: number;
   pointsById: Map<string, Point>;
+  edges: Edge[];
   previewPlan: PlanResult | null;
   planning: boolean;
   applyingPreview: boolean;
@@ -36,6 +38,7 @@ interface CommandBarProps {
   onPlan: (instruction: string, harness: HarnessKind) => Promise<void>;
   onApplyPreview: (plan: PlanResult) => Promise<void>;
   onDismissPreview: () => void;
+  onOpenInbox: () => void;
   onOpenCreatePoint: () => void;
   onRunReady: (includeStale: boolean) => Promise<void>;
 }
@@ -48,6 +51,7 @@ export function CommandBar({
   readyCount,
   staleCount,
   pointsById,
+  edges,
   previewPlan,
   planning,
   applyingPreview,
@@ -55,6 +59,7 @@ export function CommandBar({
   onPlan,
   onApplyPreview,
   onDismissPreview,
+  onOpenInbox,
   onOpenCreatePoint,
   onRunReady,
 }: CommandBarProps) {
@@ -68,6 +73,14 @@ export function CommandBar({
       setHarness(defaultHarness);
     }
   }, [defaultHarness, harnessTouched]);
+
+  // Mirrors maybeAutoAdvance on the server: these points pause new automatic starts.
+  const blockers = goal.autoAdvance ? [...pointsById.values()] : [];
+  const gates = blockers.filter((p) => isActiveHumanGate(p, pointsById, edges)).length;
+  const failures = blockers.filter((p) => p.status === 'failed').length;
+  const pausedBy = [gates && `${gates} 个点待拍板`, failures && `${failures} 个点执行失败`]
+    .filter(Boolean)
+    .join('，');
 
   const canSubmit = !disabled && !planning && instruction.trim().length > 0;
 
@@ -223,6 +236,26 @@ export function CommandBar({
           )}
         </div>
       </div>
+
+      {pausedBy && (
+        <div
+          role="status"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            marginTop: 8,
+            fontSize: 'var(--text-caption)',
+            color: 'var(--color-stale)',
+          }}
+        >
+          <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+          <span>自动推进已暂停：{pausedBy}。处理完才会继续。</span>
+          <button type="button" className="tf-btn tf-btn-sm" onClick={onOpenInbox}>
+            去处理
+          </button>
+        </div>
+      )}
 
       {/* Plan Preview Drawer — Appears ONLY when a preview plan exists */}
       {previewPlan && (

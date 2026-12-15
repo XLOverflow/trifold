@@ -12,6 +12,7 @@ import type {
   OrganizedGoalDraft,
   OrganizeSessionItem,
   OrganizeSessionsPlan,
+  PermissionMode,
   PlanResult,
   Point,
   PointConclusion,
@@ -190,6 +191,7 @@ export function createPoint(
     harness?: HarnessKind;
     model?: string | null;
     dependsOn?: string[];
+    insertBefore?: string[];
   },
 ): Promise<{ point: Point; edges: Edge[] }> {
   return requestJson<{ point: Point; edges: Edge[] }>(

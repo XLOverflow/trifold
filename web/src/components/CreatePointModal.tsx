@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Loader2, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Loader2, Play, X } from 'lucide-react';
 import {
   HARNESSES,
   type HarnessKind,
@@ -17,6 +17,7 @@ interface CreatePointModalProps {
   harnesses: HarnessStatus[];
   defaultEffort?: ReasoningEffort;
   defaultTaskId?: string | null;
+  continueFromPoint?: Point | null;
   onClose: () => void;
   onCreate: (data: {
     taskId?: string;
@@ -26,6 +27,8 @@ interface CreatePointModalProps {
     harness: HarnessKind;
     model?: string | null;
     dependsOn: string[];
+    insertBefore: string[];
+    autoRun?: boolean;
   }) => Promise<void>;
 }
 
@@ -47,6 +50,7 @@ export function CreatePointModal({
   harnesses,
   defaultEffort = 'high',
   defaultTaskId,
+  continueFromPoint = null,
   onClose,
   onCreate,
 }: CreatePointModalProps) {
@@ -57,12 +61,15 @@ export function CreatePointModal({
   const [harness, setHarness] = useState<HarnessKind>('codex');
   const [model, setModel] = useState<string>('');
   const [dependsOn, setDependsOn] = useState<string[]>([]);
-  const [submitting, setSubmitting] = useState(false);
+  const [insertBefore, setInsertBefore] = useState<string[]>([]);
+  const [linkTab, setLinkTab] = useState<'dependsOn' | 'insertBefore'>('dependsOn');
+  const [submittingMode, setSubmittingMode] = useState<'create' | 'run' | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    if (defaultTaskId && tasks.some((t) => t.id === defaultTaskId)) {
-      setTaskId(defaultTaskId);
+    const preferredTaskId = continueFromPoint?.taskId ?? defaultTaskId;
+    if (preferredTaskId && tasks.some((t) => t.id === preferredTaskId)) {
+      setTaskId(preferredTaskId);
       setNewTaskTitle('');
     } else if (tasks[0]) {
       setTaskId(tasks[0].id);
@@ -73,33 +80,54 @@ export function CreatePointModal({
     }
     setTitle('');
     setPrompt('');
-    setModel('');
-    setDependsOn([]);
-  }, [open, defaultTaskId, tasks]);
+    setHarness(continueFromPoint?.harness ?? 'codex');
+    setModel(continueFromPoint?.model ?? '');
+    setDependsOn(continueFromPoint ? [continueFromPoint.id] : []);
+    setInsertBefore([]);
+    setLinkTab('dependsOn');
+  }, [open, defaultTaskId, continueFromPoint?.id, tasks]);
+
+  const orderedPoints = useMemo(() => {
+    if (!continueFromPoint) return points;
+    const pinned = points.find((p) => p.id === continueFromPoint.id);
+    if (!pinned) return points;
+    return [pinned, ...points.filter((p) => p.id !== continueFromPoint.id)];
+  }, [points, continueFromPoint?.id]);
 
   if (!open) return null;
 
+  const submitting = submittingMode !== null;
   const creatingNewTask = tasks.length === 0 || taskId === NEW_TASK_OPTION;
   const harnessInfo = harnesses.find((h) => h.kind === harness);
   const availableModels = harnessInfo?.models ?? [];
+  const pointsById = new Map(points.map((p) => [p.id, p]));
+  const canRunNow = dependsOn.every((id) => pointsById.get(id)?.status === 'done');
+  const primaryAutoRun = Boolean(continueFromPoint) && canRunNow;
 
-  const toggleDep = (id: string) => {
-    setDependsOn((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
-    );
+  const toggleLink = (id: string) => {
+    if (linkTab === 'dependsOn') {
+      setDependsOn((prev) =>
+        prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+      );
+      setInsertBefore((prev) => prev.filter((item) => item !== id));
+    } else {
+      setInsertBefore((prev) =>
+        prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+      );
+      setDependsOn((prev) => prev.filter((item) => item !== id));
+    }
   };
 
   const trimmedTitle = title.trim();
   const trimmedPrompt = prompt.trim();
   const hasBrief = Boolean(trimmedTitle || trimmedPrompt);
+  const canSubmit = hasBrief && !(creatingNewTask && !newTaskTitle.trim()) && !submitting;
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!hasBrief || submitting) return;
-    if (creatingNewTask && !newTaskTitle.trim()) return;
+  const submitWith = async (autoRun: boolean) => {
+    if (!canSubmit) return;
     const finalTitle = trimmedTitle || deriveTitleFromPrompt(trimmedPrompt);
     const finalPrompt = trimmedPrompt || finalTitle;
-    setSubmitting(true);
+    setSubmittingMode(autoRun ? 'run' : 'create');
     try {
       await onCreate({
         taskId: creatingNewTask ? undefined : taskId || undefined,
@@ -109,10 +137,24 @@ export function CreatePointModal({
         harness,
         model: model || null,
         dependsOn,
+        insertBefore,
+        autoRun,
       });
       onClose();
     } finally {
-      setSubmitting(false);
+      setSubmittingMode(null);
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void submitWith(primaryAutoRun);
+  };
+
+  const handleShortcutKeyDown = (e: React.KeyboardEvent) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      void submitWith(primaryAutoRun);
     }
   };
 
@@ -121,12 +163,12 @@ export function CreatePointModal({
       className="tf-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="新建探索点"
+      aria-label={continueFromPoint ? '续接探索点' : '新建探索点'}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <form className="tf-modal" onSubmit={handleSubmit}>
+      <form className="tf-modal" onSubmit={handleSubmit} onKeyDown={handleShortcutKeyDown}>
         {/* Header */}
         <div
           style={{
@@ -135,11 +177,23 @@ export function CreatePointModal({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
+            gap: 10,
           }}
         >
-          <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
-            新建探索点
-          </h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600, flexShrink: 0 }}>
+              {continueFromPoint ? '续接探索点' : '新建探索点'}
+            </h2>
+            {continueFromPoint && (
+              <span
+                className="tf-badge tf-clamp-1"
+                title={`承接：${continueFromPoint.title}`}
+                style={{ maxWidth: 280 }}
+              >
+                承接 · {continueFromPoint.title}
+              </span>
+            )}
+          </div>
           <button
             type="button"
             className="tf-icon-btn"
@@ -264,10 +318,10 @@ export function CreatePointModal({
             <input
               id="cp-title"
               className="tf-input"
-              placeholder="简明标题（留空则自动取意图首行）"
+              placeholder="简明标题"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              autoFocus
+              autoFocus={!continueFromPoint}
             />
           </div>
 
@@ -282,24 +336,58 @@ export function CreatePointModal({
               id="cp-prompt"
               className="tf-textarea"
               rows={4}
-              placeholder="补充背景、约束与产出要求（留空则直接沿用标题）"
+              placeholder="补充背景、约束与期望产出…"
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
+              autoFocus={Boolean(continueFromPoint)}
             />
           </div>
 
-          {/* Upstream Dependencies */}
+          {/* Upstream / Downstream Links */}
           {points.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <span
+              <div
                 style={{
-                  fontSize: 'var(--text-caption)',
-                  color: 'var(--color-body)',
-                  fontWeight: 500,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
                 }}
               >
-                前置节点（可选）
-              </span>
+                <span
+                  style={{
+                    fontSize: 'var(--text-caption)',
+                    color: 'var(--color-body)',
+                    fontWeight: 500,
+                  }}
+                >
+                  上下游关联（可选）
+                </span>
+                <div className="tf-segmented" role="tablist" aria-label="关联方向">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={linkTab === 'dependsOn'}
+                    className="tf-segmented-item"
+                    data-active={linkTab === 'dependsOn' ? 'true' : 'false'}
+                    style={{ height: 24, padding: '0 8px', fontSize: 'var(--text-caption)' }}
+                    onClick={() => setLinkTab('dependsOn')}
+                  >
+                    前置{dependsOn.length > 0 ? ` (${dependsOn.length})` : ''}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={linkTab === 'insertBefore'}
+                    className="tf-segmented-item"
+                    data-active={linkTab === 'insertBefore' ? 'true' : 'false'}
+                    style={{ height: 24, padding: '0 8px', fontSize: 'var(--text-caption)' }}
+                    onClick={() => setLinkTab('insertBefore')}
+                  >
+                    下游{insertBefore.length > 0 ? ` (${insertBefore.length})` : ''}
+                  </button>
+                </div>
+              </div>
               <div
                 style={{
                   maxHeight: 148,
@@ -312,8 +400,11 @@ export function CreatePointModal({
                   gap: 2,
                 }}
               >
-                {points.map((p) => {
-                  const checked = dependsOn.includes(p.id);
+                {orderedPoints.map((p) => {
+                  const activeList = linkTab === 'dependsOn' ? dependsOn : insertBefore;
+                  const oppositeList = linkTab === 'dependsOn' ? insertBefore : dependsOn;
+                  const checked = activeList.includes(p.id);
+                  const onOpposite = oppositeList.includes(p.id);
                   const taskName =
                     tasks.find((t) => t.id === p.taskId)?.title ?? '';
                   return (
@@ -334,12 +425,22 @@ export function CreatePointModal({
                       <input
                         type="checkbox"
                         checked={checked}
-                        onChange={() => toggleDep(p.id)}
+                        onChange={() => toggleLink(p.id)}
                       />
                       <span className="tf-clamp-1" style={{ flex: 1 }}>
                         {p.title}
                       </span>
-                      {taskName && (
+                      {onOpposite ? (
+                        <span
+                          style={{
+                            fontSize: 'var(--text-caption)',
+                            color: 'var(--color-muted)',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {linkTab === 'dependsOn' ? '已选下游' : '已选前置'}
+                        </span>
+                      ) : taskName ? (
                         <span
                           style={{
                             fontSize: 'var(--text-caption)',
@@ -349,7 +450,7 @@ export function CreatePointModal({
                         >
                           {taskName}
                         </span>
-                      )}
+                      ) : null}
                     </label>
                   );
                 })}
@@ -376,14 +477,58 @@ export function CreatePointModal({
           >
             取消
           </button>
-          <button
-            type="submit"
-            className="tf-btn tf-btn-primary"
-            disabled={!hasBrief || (creatingNewTask && !newTaskTitle.trim()) || submitting}
-          >
-            {submitting ? <Loader2 size={14} className="animate-spin" /> : null}
-            <span>创建探索点</span>
-          </button>
+          {primaryAutoRun ? (
+            <>
+              <button
+                type="button"
+                className="tf-btn"
+                disabled={!canSubmit}
+                onClick={() => void submitWith(false)}
+              >
+                {submittingMode === 'create' ? <Loader2 size={14} className="animate-spin" /> : null}
+                <span>仅创建</span>
+              </button>
+              <button
+                type="submit"
+                className="tf-btn tf-btn-primary"
+                disabled={!canSubmit}
+                title="创建并立即续跑（⌘/Ctrl+Enter）"
+              >
+                {submittingMode === 'run' ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <Play size={13} />
+                )}
+                <span>创建并运行</span>
+              </button>
+            </>
+          ) : (
+            <>
+              {canRunNow && (
+                <button
+                  type="button"
+                  className="tf-btn"
+                  disabled={!canSubmit}
+                  onClick={() => void submitWith(true)}
+                >
+                  {submittingMode === 'run' ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <Play size={13} />
+                  )}
+                  <span>创建并运行</span>
+                </button>
+              )}
+              <button
+                type="submit"
+                className="tf-btn tf-btn-primary"
+                disabled={!canSubmit}
+              >
+                {submittingMode === 'create' ? <Loader2 size={14} className="animate-spin" /> : null}
+                <span>创建探索点</span>
+              </button>
+            </>
+          )}
         </div>
       </form>
     </div>

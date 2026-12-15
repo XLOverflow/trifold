@@ -94,6 +94,10 @@ function seed({ store, eventBus }) {
   for (const title of ['Stress test', 'Rebalance', 'Reconcile', 'Validate', 'Publish', 'Monitor']) {
     parent = point(title, delivery, parent);
   }
+  // An untouched gate with unfinished inputs must not count as pausing auto-advance.
+  store.updatePoint(parent.id, {
+    status: 'needs_human', pendingQuestion: { question: 'Keep monitoring?', options: [], askedAt: now },
+  });
 
   const run = (p, nativeSessionId, mode = 'fresh') => store.createRun({
     goalId: main.id, pointId: p.id, harness: p.harness, mode, model: 'default',
@@ -420,15 +424,52 @@ async function inspectPage(fixture, width, height) {
       el.dispatchEvent(new Event('input', { bubbles: true }));
     };
     setVal($(cp + ' input[aria-label="新任务名称"]'), 'Temp lane');
+    check(!$(cp + ' #cp-title')?.placeholder.includes('留空') && !$(cp + ' #cp-prompt')?.placeholder.includes('留空'),
+      'title/prompt placeholders should stay concise without fallback prose');
     setVal($(cp + ' #cp-title'), 'Temporary check');
     check(!$(cp + ' button[type="submit"]')?.disabled, 'title-only should enable creating a Point without requiring prompt');
     setVal($(cp + ' #cp-title'), '');
     setVal($(cp + ' #cp-prompt'), 'Temporary check\nVerify temporary task lifecycle.');
     check(!$(cp + ' button[type="submit"]')?.disabled, 'prompt-only should enable creating a Point without requiring title');
+    await click(cp + ' [role="tab"]', '下游');
+    const gateLabel = all(cp + ' label').find(el => el.textContent.includes(fixture.gate.title));
+    check(!!gateLabel, 'create point modal should allow choosing a downstream Point');
+    gateLabel.click();
+    await audit('downstream selected in modal', () => !!find(cp + ' [role="tab"]', '下游 (1)'));
     await click(cp + ' button[type="submit"]', '创建探索点');
     await audit('created point in new task', () => !$(cp) && cards() === fixture.count + 1 &&
-      $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check');
+      $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check' &&
+      !!find('.tf-drawer', '下游') && !!find('.tf-drawer', fixture.gate.title));
+    choose('.tf-drawer select[aria-label="关联方向"]', 'downstream');
+    await audit('drawer downstream picker', () => !!$('.tf-drawer select[aria-label="选择下游探索点"]'));
+    choose('.tf-drawer select[aria-label="选择下游探索点"]', fixture.interrupted.id);
+    await click('.tf-drawer form button[type="submit"]', '关联');
+    await audit('drawer downstream added', () => !!find('.tf-drawer', fixture.interrupted.title));
+    await click('.tf-drawer button[aria-label="续接新探索点"]');
+    const contModal = modal + '[aria-label="续接探索点"]';
+    await audit('continue modal from drawer', () => !!$(contModal + ' .tf-modal') &&
+      !!find(contModal, '承接 · Temporary check') && !!find(contModal + ' [role="tab"]', '前置 (1)') &&
+      !!find(contModal + ' button[type="submit"]', '创建探索点'));
+    await click(contModal + ' button', '取消');
+    await audit('continue modal closed', () => !$(contModal));
     await closeDrawer();
+    await click('.tf-node-card', fixture.rich.title);
+    await wait(() => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：' + fixture.rich.title,
+      'select rich point for canvas continue');
+    const canvasContinueBtn = `.tf-node-continue-btn[aria-label="在「${fixture.rich.title}」后续接探索点"]`;
+    await wait(() => visible($(canvasContinueBtn)), 'canvas continue + handle should appear for selected node');
+    await click(canvasContinueBtn);
+    await audit('continue modal from canvas', () => !!$(contModal + ' .tf-modal') &&
+      !!find(contModal, `承接 · ${fixture.rich.title}`) && !!find(contModal + ' [role="tab"]', '前置 (1)') &&
+      !!find(contModal + ' button', '仅创建') && !!find(contModal + ' button[type="submit"]', '创建并运行'));
+    setVal($(contModal + ' #cp-prompt'), 'Follow-up after rich');
+    await click(contModal + ' button', '仅创建');
+    await audit('continued point created', () => !$(contModal) && cards() === fixture.count + 2 &&
+      $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Follow-up after rich' &&
+      !!find('.tf-drawer', '前置') && !!find('.tf-drawer', fixture.rich.title));
+    await click('[aria-label="删除探索点"]');
+    await click('[aria-label="确认删除探索点"] button', '确认删除');
+    await audit('continued point deleted', () => !$('.tf-drawer') && cards() === fixture.count + 1);
     await openSidebar();
     await click(action('编辑任务 Temp lane'));
     await audit('edit task inline', () => !!$('.tf-sidebar input[placeholder="任务名称"]'));
@@ -509,8 +550,19 @@ async function inspectPage(fixture, width, height) {
       `expected refreshed harness summary showing Codex · AGY +1 and 3/3, got ${$(summaryBar)?.textContent}`);
     await click('.tf-sidebar button[aria-label="打开设置"]');
     const inputSelector = dialog + ' input[aria-label="Agent 自动派生上限"]';
+    const permGroup = dialog + ' [aria-label="执行权限"]';
     await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' [aria-label="默认思考强度"]') &&
+      !!$(permGroup) && find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
       $(inputSelector)?.value === '4' && !!find(dialog, '已派生 1 / 4'));
+    await click(permGroup + ' button', '完全权限');
+    await audit('permission mode full-access', () =>
+      find(permGroup + ' button', '完全权限')?.getAttribute('aria-pressed') === 'true' &&
+      !!find(dialog, 'full-access'));
+    checkDiagnostics();
+    await click(permGroup + ' button', '工作区沙盒');
+    await audit('permission mode workspace-write', () =>
+      find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
+      !!find(dialog, 'workspace-write'));
     const input = $(inputSelector);
     input.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true }));
     await audit('wheel quota', () => $(inputSelector)?.value === '5' && !!find(dialog, '已派生 1 / 5'));
@@ -634,8 +686,8 @@ async function inspectPage(fixture, width, height) {
     await closeDrawer();
   });
 
+  const view = name => click('.tf-topbar [role="tab"]', name);
   await scenario('views', async () => {
-    const view = name => click('.tf-topbar [role="tab"]', name);
     await view('列表');
     await audit('list', () => all('.tf-workspace-body tbody tr').length === fixture.count);
     await view('待拍板');
@@ -644,6 +696,98 @@ async function inspectPage(fixture, width, height) {
     resume(failed);
     await view('图谱');
     await wait(() => cards() === fixture.count, 'graph');
+  });
+
+  await scenario('auto-advance pause', async () => {
+    const button = '.tf-commandbar-wrap button';
+    const notice = '.tf-commandbar-wrap [role="status"]';
+    check(!$(notice), 'pause notice shown while auto-advance is off');
+    await click(button, '自动推进');
+    await audit('auto-advance paused', () => !!find(notice, '1 个点待拍板，1 个点执行失败'));
+    await click(button, '自动推进');
+    await wait(() => !$(notice), 'pause notice cleared');
+  });
+
+  await scenario('unfinished upstream', async () => {
+    const { confirm, fetch } = window;
+    let asked = '', runs = 0;
+    window.confirm = message => { asked = message; return false; };
+    window.fetch = (url, init) => { runs += /\/run$/.test(url); return fetch(url, init); };
+    try {
+      await drawer({ title: 'Stress test' });
+      await click('.tf-point-actions button', '运行');
+      check(asked.includes(fixture.gate.title) && runs === 0, `expected a declined warning, asked=${asked}, runs=${runs}`);
+      await closeDrawer();
+    } finally { Object.assign(window, { confirm, fetch }); }
+  });
+
+  await scenario('answer with unfinished upstream', async () => {
+    const { confirm, fetch } = window;
+    const answers = [];
+    let asked = 0, runs = 0;
+    window.confirm = message => { asked += message.includes('Publish'); return false; };
+    window.fetch = (url, init) => {
+      runs += /\/run$/.test(url);
+      if (!/\/answer$/.test(url)) return fetch(url, init);
+      answers.push(JSON.parse(init.body));
+      return Promise.resolve(Response.json({ staledPointIds: [] }));
+    };
+    const submit = async (form, button) => {
+      const input = $(form + ' textarea, ' + form + ' input:not([type="radio"])');
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, 'Yes');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await click(form + ' button', button);
+      return input;
+    };
+    try {
+      await drawer({ title: 'Monitor' });
+      const form = '.tf-drawer form:has(button[type="submit"])';
+      const input = await submit(form, '确认并继续执行');
+      check(asked === 1 && answers.length === 0 && runs === 0,
+        `declined drawer answer: asked=${asked}, answers=${answers.length}, runs=${runs}`);
+      check(input.value === 'Yes', 'declining should keep the typed answer');
+      await submit(form, '确认决定');
+      await wait(() => input.value === '', 'saved answer cleared');
+      check(asked === 1 && answers.length === 1 && answers[0].rerunPoint === false,
+        `saving only should not warn: asked=${asked}, answers=${JSON.stringify(answers)}`);
+      await closeDrawer();
+      await view('待拍板');
+      all('form').find(el => el.textContent.includes('Keep monitoring?')).dataset.test = 'monitor';
+      const inboxInput = await submit('form[data-test="monitor"]', '确认并继续执行');
+      check(asked === 2 && answers.length === 1 && runs === 0 && inboxInput.value === 'Yes',
+        `declined inbox answer: asked=${asked}, answers=${answers.length}, runs=${runs}`);
+      await view('图谱');
+      await wait(() => cards() === fixture.count, 'graph');
+    } finally { Object.assign(window, { confirm, fetch }); }
+  });
+
+  await scenario('plan preview after goal switch', async () => {
+    const { fetch } = window;
+    const reply = Promise.withResolvers();
+    window.fetch = (url, init) => /\/plan$/.test(url) ? reply.promise : fetch(url, init);
+    const goal = async title => {
+      await openSidebar();
+      await click(`${nav} button[title="${title}"]`);
+      await closeSidebar();
+    };
+    const preview = '[aria-label="图谱改动预览"]';
+    const main = $(nav + ' button[aria-current="true"]').title;
+    try {
+      const input = $('.tf-command-form input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Split');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await click('.tf-command-form button', '生成改动预览');
+      await goal(fixture.target.title);
+      reply.resolve(Response.json({
+        summary: 'Split', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [],
+        ops: [{ op: 'create_task', title: 'Planned task' }],
+      }));
+      await audit('preview ready elsewhere', () => !!find('.tf-toast', '切回该目标查看'));
+      check(!$(preview), 'preview leaked into another goal');
+      await goal(main);
+      await audit('preview restored', () => !!find(preview, 'Planned task') && cards() === fixture.count);
+      await click(preview + ' button', '取消');
+    } finally { window.fetch = fetch; }
   });
 
   function checkMarkdown() {

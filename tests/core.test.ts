@@ -1560,32 +1560,39 @@ test('settings default to high effort, persist updates, and validate API inputs'
 
   const initial = await request('GET', 'settings');
   assert.equal(initial.settings.defaultEffort, 'high');
+  assert.equal(initial.settings.permissionMode, 'workspace-write');
   assert.deepEqual(initial.settings.defaultModels, {});
-  assert.equal(initial.settings.claudeSandbox, true);
   assert.equal(initial.settings.claudeUserConfig, false);
-  const flags = await request('PATCH', 'settings', { claudeSandbox: false, claudeUserConfig: true });
-  assert.deepEqual([flags.settings.claudeSandbox, flags.settings.claudeUserConfig], [false, true]);
-  await request('PATCH', 'settings', { claudeSandbox: 'false' }, 400);
+  const flags = await request('PATCH', 'settings', { claudeUserConfig: true });
+  assert.equal(flags.settings.claudeUserConfig, true);
+  await request('PATCH', 'settings', { claudeUserConfig: 'false' }, 400);
 
   const health = await request('GET', 'health');
   assert.equal(health.settings.defaultEffort, 'high');
+  assert.equal(health.settings.permissionMode, 'workspace-write');
 
   const updated = await request('PATCH', 'settings', {
     defaultEffort: 'xhigh',
+    permissionMode: 'full-access',
     defaultModels: { codex: 'custom-codex', agy: 'custom-agy' },
   });
   assert.equal(updated.settings.defaultEffort, 'xhigh');
+  assert.equal(updated.settings.permissionMode, 'full-access');
   assert.deepEqual(updated.settings.defaultModels, { codex: 'custom-codex', agy: 'custom-agy' });
 
   const cleared = await request('PATCH', 'settings', {
     defaultEffort: 'medium',
+    permissionMode: 'workspace-write',
     defaultModels: { agy: null },
   });
   assert.equal(cleared.settings.defaultEffort, 'medium');
+  assert.equal(cleared.settings.permissionMode, 'workspace-write');
   assert.deepEqual(cleared.settings.defaultModels, { codex: 'custom-codex' });
 
   await request('PATCH', 'settings', { defaultEffort: 'invalid' }, 400);
+  await request('PATCH', 'settings', { permissionMode: 'root' }, 400);
   await request('PATCH', 'settings', { defaultModels: { unknown: 'x' } }, 400);
+  assert.equal((await request('GET', 'settings')).settings.permissionMode, 'workspace-write');
 });
 
 test('adding a prerequisite to a completed Point invalidates it and blocks downstream readiness across all mutation paths', async t => {

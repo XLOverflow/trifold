@@ -517,7 +517,7 @@ if (claude) {
 }
 `, { mode: 0o755 });
   const { stdout } = await promisify(execFile)(process.execPath, [
-    'scripts/bench-kv-cache.mjs', '--harness', 'all', '--trials', '2', '--effort', 'low', '--no-claude-sandbox', '--json',
+    'scripts/bench-kv-cache.mjs', '--harness', 'all', '--trials', '2', '--effort', 'low', '--full-access', '--json',
   ], { env: { ...process.env, HOME: store.dataDir, TRIFOLD_AGY_BIN: bin, TRIFOLD_CLAUDE_BIN: bin }, timeout: 20_000 });
   assert.ok(!stdout.includes(store.dataDir));
   const report = JSON.parse(stdout);
@@ -1155,10 +1155,10 @@ console.log(JSON.stringify({type:'result',result:'OK'}));
   };
   const refused = await run();
   assert.equal(refused.status, 'failed');
-  assert.match(refused.error!, /sandbox only works with Trifold on macOS.*claudeSandbox: false/);
+  assert.match(refused.error!, /only on macOS.*permissionMode: full-access/);
   assert.equal(store.getPoint(point.id)!.status, 'failed');
   assert.ok(!existsSync(launched), 'nothing may start');
-  store.updateSettings({ claudeSandbox: false });
+  store.updateSettings({ permissionMode: 'full-access' });
   assert.equal((await run()).status, 'done');
   assert.doesNotMatch(readFileSync(launched, 'utf8'), /"sandbox"/);
 });
@@ -1166,7 +1166,7 @@ console.log(JSON.stringify({type:'result',result:'OK'}));
 test('Claude Code hides the cost when a turn that used tokens did not report one', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
   isolateHome(t, store.dataDir);
-  store.updateSettings({ claudeSandbox: false });
+  store.updateSettings({ permissionMode: 'full-access' });
   const turn = (inputTokens: number, costUSD?: number) => ({ m: { inputTokens, costUSD } });
   for (const [turns, tokens, cost] of [
     [[turn(100, 0.5), turn(20)], 120, undefined],
@@ -1245,7 +1245,7 @@ for (const since of [spent(100, 0.5), {}, spent(20, 0.25)]) send({type:'result',
     return { point, strategy: final.sessionStrategy, args: JSON.parse(point.conclusion!.summary) as string[] };
   };
 
-  store.updateSettings({ claudeSandbox: true });
+  store.updateSettings({ permissionMode: 'workspace-write' });
   const a = create('A'), b = create('B', a);
   const fresh = await run(a);
   assert.deepEqual(deltas, ['Work']);
@@ -1263,7 +1263,7 @@ for (const since of [spent(100, 0.5), {}, spent(20, 0.25)]) send({type:'result',
   assert.deepEqual(append.args.slice(-2), ['--resume', fresh.point.nativeSessionId]);
   assert.equal(append.point.nativeSessionId, fresh.point.nativeSessionId);
 
-  store.updateSettings({ claudeSandbox: false, claudeUserConfig: true });
+  store.updateSettings({ permissionMode: 'full-access', claudeUserConfig: true });
   const root = create('Root'), left = create('Left', root);
   create('Right', root);
   const source = await run(root), fork = await run(left);
@@ -2049,5 +2049,121 @@ send({event:'result',result:{status:'SUCCESS',response:JSON.stringify(process.ar
     const argsOverride = await runAndRead(pSuffixed.id, { effort: 'medium' });
     assert.equal(argsOverride[argsOverride.indexOf('--effort') + 1], 'medium');
     assert.equal(seenArgs.length, 4);
+  }
+});
+
+test('permissionMode controls Codex and AGY execution flags while keeping planners read-only', async t => {
+  // Codex: workspace-write by default; full-access switches fresh/resume/fork to bypass flag; planner stays read-only
+  {
+    const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CODEX_BIN');
+    isolateHome(t, store.dataDir);
+    const seen: string[][] = [];
+    const logPath = join(store.dataDir, 'codex-args.jsonl');
+    writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, path: process.env.PATH }) + '\\n');
+const send = v => console.log(JSON.stringify(v));
+if (args.includes('--ephemeral')) {
+  send({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ summary: 'ok', ops: [] }) } });
+} else {
+  send({ type: 'thread.started', thread_id: 'codex-perm-thread' });
+  send({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(args) } });
+}
+`, { mode: 0o755 });
+
+    const runPointAndArgs = async (pointId: string, opts?: { mode?: 'auto' | 'fresh' | 'resume'; inheritStrategy?: 'fork' }) => {
+      const done = new Promise<void>(resolve => {
+        const orig = bus.publish.bind(bus);
+        bus.publish = ev => {
+          orig(ev);
+          if (ev.type === 'run.completed' && ev.pointId === pointId) resolve();
+        };
+      });
+      await runner.startPointRun({ pointId, ...opts });
+      await done;
+      const args = JSON.parse(store.getPoint(pointId)!.conclusion!.summary) as string[];
+      seen.push(args);
+      return args;
+    };
+
+    const p1 = store.createPoint({ goalId, taskId, title: 'C1', prompt: 'Hi', harness: 'codex' }).point;
+    const defaultArgs = await runPointAndArgs(p1.id);
+    assert.ok(defaultArgs.includes('sandbox_mode="workspace-write"'));
+    assert.ok(defaultArgs.includes('approval_policy="never"'));
+    assert.ok(defaultArgs.includes('--sandbox'));
+    assert.ok(!defaultArgs.includes('--dangerously-bypass-approvals-and-sandbox'));
+
+    store.updateSettings({ permissionMode: 'full-access' });
+    const fullFreshArgs = await runPointAndArgs(p1.id, { mode: 'fresh' });
+    assert.ok(fullFreshArgs.includes('--dangerously-bypass-approvals-and-sandbox'));
+    assert.ok(!fullFreshArgs.includes('--sandbox'));
+    assert.ok(!fullFreshArgs.some(a => a.includes('sandbox_mode=')));
+    assert.ok(!fullFreshArgs.some(a => a.includes('approval_policy=')));
+
+    const fullResumeArgs = await runPointAndArgs(p1.id, { mode: 'resume' });
+    assert.equal(fullResumeArgs[0], 'exec');
+    assert.equal(fullResumeArgs[1], 'resume');
+    assert.ok(fullResumeArgs.includes('--dangerously-bypass-approvals-and-sandbox'));
+    assert.ok(!fullResumeArgs.some(a => a.includes('sandbox_mode=')));
+
+    const p2 = store.createPoint({ goalId, taskId, title: 'C2', prompt: 'Fork', harness: 'codex', dependsOn: [p1.id] }).point;
+    const fullForkArgs = await runPointAndArgs(p2.id, { inheritStrategy: 'fork' });
+    assert.equal(fullForkArgs[0], 'exec');
+    assert.equal(fullForkArgs[1], 'fork');
+    assert.ok(fullForkArgs.includes('--dangerously-bypass-approvals-and-sandbox'));
+
+    await runner.planGraph({ goalId, instruction: 'noop', harness: 'codex' });
+    const records = readFileSync(logPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { args: string[]; path: string });
+    const plannerArgs = records.at(-1)!.args;
+    assert.ok(plannerArgs.includes('sandbox_mode="read-only"'));
+    assert.ok(plannerArgs.includes('--sandbox'));
+    assert.ok(!plannerArgs.includes('--dangerously-bypass-approvals-and-sandbox'));
+    assert.ok(records[0].path.split(':').includes('/opt/homebrew/bin'));
+    assert.ok(records[0].path.split(':').includes('/usr/local/bin'));
+    assert.equal(seen.length, 4);
+  }
+
+  // AGY: workspace-write passes --sandbox; full-access omits --sandbox; planner stays plan + --sandbox
+  {
+    const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
+    const agyLog = join(store.dataDir, 'agy-args.jsonl');
+    writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(agyLog)}, JSON.stringify(args) + '\\n');
+const response = args.includes('plan') ? JSON.stringify({ summary: 'ok', ops: [] }) : JSON.stringify(args);
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response } }));
+`, { mode: 0o755 });
+    const runAndRead = async (pointId: string) => {
+      const done = new Promise<void>(resolve => {
+        const orig = bus.publish.bind(bus);
+        bus.publish = ev => {
+          orig(ev);
+          if (ev.type === 'run.completed' && ev.pointId === pointId) resolve();
+        };
+      });
+      await runner.startPointRun({ pointId });
+      await done;
+      return JSON.parse(store.getPoint(pointId)!.conclusion!.summary) as string[];
+    };
+
+    const p1 = store.createPoint({ goalId, taskId, title: 'A1', prompt: 'Hi', harness: 'agy' }).point;
+    const sandboxArgs = await runAndRead(p1.id);
+    assert.ok(sandboxArgs.includes('--sandbox'));
+    assert.ok(sandboxArgs.includes('--dangerously-skip-permissions'));
+
+    store.updateSettings({ permissionMode: 'full-access' });
+    const p2 = store.createPoint({ goalId, taskId, title: 'A2', prompt: 'Hi', harness: 'agy' }).point;
+    const fullArgs = await runAndRead(p2.id);
+    assert.ok(!fullArgs.includes('--sandbox'));
+    assert.ok(fullArgs.includes('--dangerously-skip-permissions'));
+
+    const plan = await runner.planGraph({ goalId, instruction: 'noop', harness: 'agy' });
+    assert.equal(plan.summary, 'ok');
+    const plannerArgs = readFileSync(agyLog, 'utf8').trim().split('\n').map(l => JSON.parse(l) as string[]).at(-1)!;
+    assert.ok(plannerArgs.includes('plan'));
+    assert.ok(plannerArgs.includes('--sandbox'));
+    assert.ok(!plannerArgs.includes('--dangerously-skip-permissions'));
   }
 });

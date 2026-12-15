@@ -39,6 +39,7 @@ interface GraphCanvasProps {
   focusedTaskId: string | null;
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
   onOpenCreatePoint: (taskId?: string) => void;
+  onContinuePoint: (point: Point) => void;
 }
 
 interface ViewportTransform {
@@ -62,6 +63,7 @@ export function GraphCanvas({
   focusedTaskId,
   onSelectPoint,
   onOpenCreatePoint,
+  onContinuePoint,
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [transform, setTransform] = useState<ViewportTransform>({
@@ -691,156 +693,185 @@ export function GraphCanvas({
             point.status === 'failed' ||
             point.status === 'running';
 
+          const continueVisible = hoveredPointId === point.id || selected;
+
           return (
-            <button
-              key={point.id}
-              type="button"
-              className="tf-node-card"
-              data-status={point.status}
-              data-live={live ? 'true' : 'false'}
-              data-selected={selected ? 'true' : 'false'}
-              data-dimmed={isDimmed ? 'true' : 'false'}
-              data-blast={isBlast ? 'true' : 'false'}
-              data-upstream={isUpstream ? 'true' : 'false'}
-              style={{
-                left: node.x,
-                top: node.y,
-                width: node.width,
-                height: node.height,
-              }}
-              onClick={() => onSelectPoint(point.id)}
-              onMouseEnter={() => setHoveredPointId(point.id)}
-              onMouseLeave={() =>
-                setHoveredPointId((cur) => (cur === point.id ? null : cur))
-              }
-              onFocus={() => setHoveredPointId(point.id)}
-              onBlur={() =>
-                setHoveredPointId((cur) => (cur === point.id ? null : cur))
-              }
-            >
-              {/* Card Top Meta Row */}
-              <div
+            <div key={point.id} style={{ display: 'contents' }}>
+              <button
+                type="button"
+                className="tf-node-card"
+                data-status={point.status}
+                data-live={live ? 'true' : 'false'}
+                data-selected={selected ? 'true' : 'false'}
+                data-dimmed={isDimmed ? 'true' : 'false'}
+                data-blast={isBlast ? 'true' : 'false'}
+                data-upstream={isUpstream ? 'true' : 'false'}
                 style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 6,
-                  width: '100%',
+                  left: node.x,
+                  top: node.y,
+                  width: node.width,
+                  height: node.height,
                 }}
+                onClick={() => onSelectPoint(point.id)}
+                onMouseEnter={() => setHoveredPointId(point.id)}
+                onMouseLeave={() =>
+                  setHoveredPointId((cur) => (cur === point.id ? null : cur))
+                }
+                onFocus={() => setHoveredPointId(point.id)}
+                onBlur={() =>
+                  setHoveredPointId((cur) => (cur === point.id ? null : cur))
+                }
               >
+                {/* Card Top Meta Row */}
                 <div
                   style={{
-                    display: 'inline-flex',
+                    display: 'flex',
                     alignItems: 'center',
+                    justifyContent: 'space-between',
                     gap: 6,
-                    minWidth: 0,
+                    width: '100%',
                   }}
                 >
-                  <span
-                    className={`tf-dot ${statusMeta.dotClass}`}
-                    title={statusMeta.label}
-                  />
-                  {showStatusText && (
-                    <span
-                      style={{
-                        fontSize: 'var(--text-caption)',
-                        fontWeight: 500,
-                        color:
-                          point.status === 'failed'
-                            ? 'var(--color-danger)'
-                            : point.status === 'needs_human' ||
-                                point.status === 'stale'
-                              ? 'var(--color-stale)'
-                              : live
-                                ? 'var(--color-running)'
-                                : 'var(--color-muted)',
-                      }}
-                    >
-                      {statusMeta.shortLabel}
-                    </span>
-                  )}
-                </div>
-
-                <div
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 4,
-                    flexShrink: 0,
-                  }}
-                >
-                  {point.spawnedByRunId && (
-                    <span className="tf-badge tf-badge-spawned">自动派生</span>
-                  )}
-                  {point.lockedByHuman && (
-                    <span
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        color: 'var(--color-muted)',
-                        padding: '0 2px',
-                      }}
-                      title="人工已锁定"
-                      aria-label="人工已锁定"
-                    >
-                      <Lock size={12} />
-                    </span>
-                  )}
-                  {xReadCount > 0 && (
-                    <span
-                      className="tf-badge tf-badge-xread tf-mono"
-                      style={{ height: 20, padding: '0 5px' }}
-                      title={`已读取 ${xReadCount} 个上游 Session`}
-                    >
-                      <BookOpen size={11} />
-                      <span>{xReadCount}</span>
-                    </span>
-                  )}
-                  <span
-                    className="tf-badge tf-mono"
-                    style={{ height: 20, padding: '0 6px' }}
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      minWidth: 0,
+                    }}
                   >
-                    {getHarnessShortName(point.harness)}
-                  </span>
+                    <span
+                      className={`tf-dot ${statusMeta.dotClass}`}
+                      title={statusMeta.label}
+                    />
+                    {showStatusText && (
+                      <span
+                        style={{
+                          fontSize: 'var(--text-caption)',
+                          fontWeight: 500,
+                          color:
+                            point.status === 'failed'
+                              ? 'var(--color-danger)'
+                              : point.status === 'needs_human' ||
+                                  point.status === 'stale'
+                                ? 'var(--color-stale)'
+                                : live
+                                  ? 'var(--color-running)'
+                                  : 'var(--color-muted)',
+                        }}
+                      >
+                        {statusMeta.shortLabel}
+                      </span>
+                    )}
+                  </div>
+
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      flexShrink: 0,
+                    }}
+                  >
+                    {point.spawnedByRunId && (
+                      <span className="tf-badge tf-badge-spawned">自动派生</span>
+                    )}
+                    {point.lockedByHuman && (
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          color: 'var(--color-muted)',
+                          padding: '0 2px',
+                        }}
+                        title="人工已锁定"
+                        aria-label="人工已锁定"
+                      >
+                        <Lock size={12} />
+                      </span>
+                    )}
+                    {xReadCount > 0 && (
+                      <span
+                        className="tf-badge tf-badge-xread tf-mono"
+                        style={{ height: 20, padding: '0 5px' }}
+                        title={`已读取 ${xReadCount} 个上游 Session`}
+                      >
+                        <BookOpen size={11} />
+                        <span>{xReadCount}</span>
+                      </span>
+                    )}
+                    <span
+                      className="tf-badge tf-mono"
+                      style={{ height: 20, padding: '0 6px' }}
+                    >
+                      {getHarnessShortName(point.harness)}
+                    </span>
+                  </div>
                 </div>
-              </div>
 
-              {/* Card Title */}
-              <div
-                className="tf-clamp-2"
-                style={{
-                  fontWeight: 600,
-                  color: 'var(--color-ink)',
-                  fontSize: 'var(--text-body)',
-                  lineHeight: 'var(--leading-body)',
-                  marginTop: 'auto',
-                  textWrap: 'balance',
-                  width: '100%',
-                }}
-              >
-                {point.title}
-              </div>
+                {/* Card Title */}
+                <div
+                  className="tf-clamp-2"
+                  style={{
+                    fontWeight: 600,
+                    color: 'var(--color-ink)',
+                    fontSize: 'var(--text-body)',
+                    lineHeight: 'var(--leading-body)',
+                    marginTop: 'auto',
+                    textWrap: 'balance',
+                    width: '100%',
+                  }}
+                >
+                  {point.title}
+                </div>
 
-              {/* Conclusion / Question / Prompt Preview */}
-              <div
-                className="tf-clamp-2"
+                {/* Conclusion / Question / Prompt Preview */}
+                <div
+                  className="tf-clamp-2"
+                  style={{
+                    fontSize: 'var(--text-caption)',
+                    lineHeight: 'var(--leading-caption)',
+                    marginBottom: 'auto',
+                    width: '100%',
+                    color:
+                      previewTone === 'warning' || previewTone === 'stale'
+                        ? 'var(--color-stale)'
+                        : previewTone === 'default'
+                          ? 'var(--color-body)'
+                          : 'var(--color-muted)',
+                  }}
+                >
+                  {previewText || '—'}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                className="tf-node-continue-btn"
+                data-visible={continueVisible ? 'true' : 'false'}
                 style={{
-                  fontSize: 'var(--text-caption)',
-                  lineHeight: 'var(--leading-caption)',
-                  marginBottom: 'auto',
-                  width: '100%',
-                  color:
-                    previewTone === 'warning' || previewTone === 'stale'
-                      ? 'var(--color-stale)'
-                      : previewTone === 'default'
-                        ? 'var(--color-body)'
-                        : 'var(--color-muted)',
+                  left: node.x + node.width - 10,
+                  top: node.y + node.height / 2 - 11,
                 }}
+                aria-label={`在「${point.title}」后续接探索点`}
+                title="在此节点后续接新探索点"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onContinuePoint(point);
+                }}
+                onMouseEnter={() => setHoveredPointId(point.id)}
+                onMouseLeave={() =>
+                  setHoveredPointId((cur) => (cur === point.id ? null : cur))
+                }
+                onFocus={() => setHoveredPointId(point.id)}
+                onBlur={() =>
+                  setHoveredPointId((cur) => (cur === point.id ? null : cur))
+                }
               >
-                {previewText || '—'}
-              </div>
-            </button>
+                <Plus size={13} />
+              </button>
+            </div>
           );
         })}
       </div>

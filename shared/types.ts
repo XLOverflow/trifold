@@ -11,11 +11,13 @@ export function isHarness(value: unknown): value is HarnessKind {
 export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
+export const PERMISSION_MODES = ['workspace-write', 'full-access'] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+
 export interface TrifoldSettings {
   defaultEffort: ReasoningEffort;
   defaultModels: Partial<Record<HarnessKind, string>>;
-  /** Limit writes by Claude Code shell commands and built-in file tools to the Goal folder. Workers only start with it on macOS. */
-  claudeSandbox: boolean;
+  permissionMode: PermissionMode;
   /** Load the user's own Claude Code hooks, plugins, MCP servers and instructions into workers. */
   claudeUserConfig: boolean;
 }

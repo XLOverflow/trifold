@@ -14,7 +14,7 @@ const { values } = parseArgs({ options: {
   trials: { type: 'string', default: '1' },
   effort: { type: 'string', default: 'low' },
   model: { type: 'string' },
-  'no-claude-sandbox': { type: 'boolean' },
+  'full-access': { type: 'boolean' },
   json: { type: 'boolean' },
 } });
 const trials = Number(values.trials);
@@ -26,7 +26,7 @@ const append = { strategy: 'append_upstream', options: { mode: 'auto', inheritSt
 const arms = { codex: [fresh, fork, append], agy: [fresh, append], claude: [fresh, fork, append] };
 if (![...Object.keys(arms), 'all'].includes(values.harness) ||
     !['low', 'medium', 'high'].includes(effort) || !Number.isSafeInteger(trials) || trials < 1) {
-  console.error('Usage: node scripts/bench-kv-cache.mjs --harness codex|agy|claude|all --trials N --effort low|medium|high [--model ID] [--no-claude-sandbox] [--json]');
+  console.error('Usage: node scripts/bench-kv-cache.mjs --harness codex|agy|claude|all --trials N --effort low|medium|high [--model ID] [--full-access] [--json]');
   process.exit(2);
 }
 const harnesses = values.harness === 'all' ? Object.keys(arms) : [values.harness];
@@ -90,7 +90,7 @@ async function benchmark(root) {
   }
   Object.assign(process.env, { TRIFOLD_PORT: String(port), TRIFOLD_HOST: host, TRIFOLD_DATA_DIR: dataDir });
   const { server, store, runner, apiUrl } = startServer({ host, port, dataDir, seed: false });
-  if (values['no-claude-sandbox']) store.updateSettings({ claudeSandbox: false });
+  if (values['full-access']) store.updateSettings({ permissionMode: 'full-access' });
   const warmups = [], samples = [];
   let activePoint;
   const interrupt = new AbortController();

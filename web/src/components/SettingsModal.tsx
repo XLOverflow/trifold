@@ -3,8 +3,10 @@ import { Minus, Plus, RefreshCw, X } from 'lucide-react';
 import type { UpdateSettingsInput } from '../../../shared/interfaces.ts';
 import {
   HARNESSES,
+  PERMISSION_MODES,
   REASONING_EFFORTS,
   type Goal,
+  type PermissionMode,
   type ReasoningEffort,
 } from '../../../shared/types.ts';
 import type { HealthResponse } from '../lib/api.ts';
@@ -12,6 +14,17 @@ import { getHarnessShortName } from '../lib/layout.ts';
 
 const MIN_AUTO_SPAWNS = 0;
 const MAX_AUTO_SPAWNS = 20;
+
+const PERMISSION_MODE_META: Record<PermissionMode, { label: string; title: string }> = {
+  'workspace-write': {
+    label: '工作区沙盒',
+    title: '限制在工作区沙盒内执行（Codex workspace-write / AGY --sandbox / Claude Code 沙箱），规划类调用始终只读。Claude Code 的限制只覆盖 Shell 命令和内置文件工具，不含 hooks 和 MCP，且仅支持 macOS，其他系统会拒绝启动',
+  },
+  'full-access': {
+    label: '完全权限',
+    title: '跳过沙盒与命令审批（Codex --dangerously-bypass-approvals-and-sandbox / AGY 无 --sandbox / Claude Code 不启用沙箱），允许调用本机 gh / Keychain / 浏览器等；规划类调用仍保持只读',
+  },
+};
 
 interface SettingsModalProps {
   open: boolean;
@@ -55,6 +68,8 @@ export function SettingsModal({
   const settingsBusy = savingSettings || refreshingHealth;
   const defaultEffort: ReasoningEffort = health?.settings?.defaultEffort ?? 'high';
   const defaultModels = health?.settings?.defaultModels ?? {};
+  const permissionMode: PermissionMode = health?.settings?.permissionMode ?? 'workspace-write';
+  const modelHarnesses = harnesses.filter(({ kind, info }) => (info?.models?.length ?? 0) > 0 || Boolean(defaultModels[kind]));
   const goalDisabled = !goal || goal.archived || savingLimit;
 
   useEffect(() => {
@@ -206,10 +221,10 @@ export function SettingsModal({
         {/* Body */}
         <div
           style={{
-            padding: '12px 18px',
+            padding: '8px 18px',
             display: 'flex',
             flexDirection: 'column',
-            gap: 14,
+            gap: 10,
             overflowY: 'auto',
           }}
         >
@@ -265,7 +280,21 @@ export function SettingsModal({
             style={{ gap: 8, paddingTop: 10, borderTop: '1px solid var(--color-border)' }}
             aria-label="全局默认配置"
           >
-            <div className="tf-settings-heading">全局默认</div>
+            <div className="tf-settings-label-row">
+              <span className="tf-settings-heading">全局默认</span>
+              <label
+                title="加载你自己的 hooks、插件、MCP、全局说明和自动记忆，会增加 Token 用量。项目内的配置始终加载。"
+                style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-caption)' }}
+              >
+                <input
+                  type="checkbox"
+                  disabled={settingsBusy || !health?.settings}
+                  checked={health?.settings?.claudeUserConfig ?? false}
+                  onChange={(e) => void handleSaveSettings({ claudeUserConfig: e.target.checked })}
+                />
+                <span>Claude 加载个人配置</span>
+              </label>
+            </div>
 
             <div className="tf-settings-field">
               <div className="tf-settings-label-row">
@@ -302,56 +331,83 @@ export function SettingsModal({
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8 }}>
-            {harnesses.map(({ kind, label, info }) => {
-              const models = info?.models ?? [];
-              const current = defaultModels[kind] ?? '';
-              if (!models.length && !current) return null;
-              return (
-                <label key={kind} className="tf-settings-field">
-                  <span className="tf-settings-label" style={{ fontSize: 'var(--text-caption)' }}>{label} 默认模型</span>
-                  <select
-                    className="tf-select tf-mono"
-                    disabled={settingsBusy}
-                    value={current}
-                    onChange={(e) =>
-                      void handleSaveSettings({
-                        defaultModels: { [kind]: e.target.value || null },
-                      })
-                    }
-                  >
-                    <option value="">自动（CLI 默认）</option>
-                    {models.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                    {current && !models.includes(current) && (
-                      <option value={current}>{current}</option>
-                    )}
-                  </select>
-                </label>
-              );
-            })}
-
+            <div className="tf-settings-field">
+              <div className="tf-settings-label-row">
+                <span className="tf-settings-label">执行权限</span>
+                <span className="tf-mono" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
+                  {permissionMode}
+                </span>
+              </div>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(2, 1fr)',
+                  gap: 6,
+                }}
+                role="group"
+                aria-label="执行权限"
+              >
+                {PERMISSION_MODES.map((mode) => {
+                  const active = permissionMode === mode;
+                  const meta = PERMISSION_MODE_META[mode];
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      disabled={settingsBusy}
+                      aria-pressed={active}
+                      title={meta.title}
+                      onClick={() => void handleSaveSettings({ permissionMode: mode })}
+                      className={active ? 'tf-btn tf-btn-sm tf-btn-primary' : 'tf-btn tf-btn-sm'}
+                      style={{ width: '100%' }}
+                    >
+                      {meta.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 14px', fontSize: 'var(--text-caption)' }}>
-            {([
-              ['claudeSandbox', 'Claude 沙箱：限制命令和文件写入', 'Claude Code 的 Shell 命令和内置文件工具只能写目标工作目录。不限制联网，也不覆盖 hooks 和 MCP。目前仅支持 macOS，其他系统开启时不会启动。关闭后可写任意位置。'],
-              ['claudeUserConfig', 'Claude 加载个人配置', '加载你自己的 hooks、插件、MCP、全局说明和自动记忆，会增加 Token 用量。项目内的配置始终加载。'],
-            ] as const).map(([key, label, title]) => (
-              <label key={key} title={title} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input
-                  type="checkbox"
-                  disabled={settingsBusy || !health?.settings}
-                  checked={health?.settings?.[key] ?? false}
-                  onChange={(e) => void handleSaveSettings({ [key]: e.target.checked })}
-                />
-                <span>{label}</span>
-              </label>
-            ))}
-            </div>
+            {modelHarnesses.length > 0 && (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                  gap: 8,
+                }}
+              >
+                {modelHarnesses.map(({ kind, label, info }) => {
+                  const models = info?.models ?? [];
+                  const current = defaultModels[kind] ?? '';
+                  return (
+                    <label key={kind} className="tf-settings-field" style={{ minWidth: 0 }}>
+                      <span className="tf-settings-label" style={{ fontSize: 'var(--text-caption)' }}>{label} 默认模型</span>
+                      <select
+                        className="tf-select tf-mono"
+                        style={{ width: '100%', minWidth: 0 }}
+                        disabled={settingsBusy}
+                        value={current}
+                        onChange={(e) =>
+                          void handleSaveSettings({
+                            defaultModels: { [kind]: e.target.value || null },
+                          })
+                        }
+                      >
+                        <option value="">自动（CLI 默认）</option>
+                        {models.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                        {current && !models.includes(current) && (
+                          <option value={current}>{current}</option>
+                        )}
+                      </select>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
           </section>
 
           {goal && (

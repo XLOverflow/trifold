@@ -27,8 +27,15 @@ function binCandidates(name: HarnessKind) {
 }
 
 export function harnessPath(bin: string): string {
-  return [dirname(process.execPath), dirname(bin), join(homedir(), '.local/bin'), process.env.PATH]
-    .filter(Boolean).join(delimiter);
+  const dirs = [
+    dirname(process.execPath),
+    dirname(bin),
+    join(homedir(), '.local/bin'),
+    ...(process.env.PATH ?? '').split(delimiter),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+  ].filter(Boolean);
+  return [...new Set(dirs)].join(delimiter);
 }
 
 export function resolveCodexBin(): string | null {

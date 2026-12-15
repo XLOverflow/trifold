@@ -58,13 +58,13 @@ const CLAUDE_SANDBOX = {
   permissions: { blockWritesOutsideWorkingDirectories: true },
 };
 
-function claudeSettings(planning: boolean, { claudeSandbox, claudeUserConfig }: TrifoldSettings): string[] {
+function claudeSettings(planning: boolean, { permissionMode, claudeUserConfig }: TrifoldSettings): string[] {
   const settings = {
     // A plan is only a preview, so project hooks must not act on the workspace.
     ...(planning && { disableAllHooks: true }),
     // --setting-sources does not cover the user's automatic memory.
     ...(!claudeUserConfig && { autoMemoryEnabled: false }),
-    ...(!planning && claudeSandbox && CLAUDE_SANDBOX),
+    ...(!planning && permissionMode !== 'full-access' && CLAUDE_SANDBOX),
   };
   return Object.keys(settings).length ? ['--settings', JSON.stringify(settings)] : [];
 }
@@ -153,12 +153,18 @@ function sessionDigests(sessions: OrganizeSessionItem[]): NativeSessionSummary[]
 
 function command(args: Invocation, plain: boolean, noEphemeral = false) {
   const { harness, model, effort, explicitEffort, prompt, resumeId, forkId, cwd, planning, settings } = args;
+  const fullAccess = !planning && settings.permissionMode === 'full-access';
   const useModel = Boolean(model && model !== 'default');
   if (harness === 'agy') {
     const modelHasEffortSuffix = useModel && /-(?:none|low|medium|high|xhigh|max)$/i.test(model);
     const effortArgs = (!modelHasEffortSuffix || explicitEffort) ? ['--effort', effort] : [];
+    const modeArgs = planning
+      ? ['plan', '--sandbox', '--disable-slash-commands']
+      : fullAccess
+        ? ['auto', '--dangerously-skip-permissions']
+        : ['auto', '--sandbox', '--dangerously-skip-permissions'];
     return ['--output-format', 'stream-json', ...(useModel ? ['--model', model] : []), ...effortArgs, '--mode',
-      ...(planning ? ['plan', '--sandbox', '--disable-slash-commands'] : ['auto', '--dangerously-skip-permissions']),
+      ...modeArgs,
       ...(resumeId ? ['--conversation', resumeId] : []), '-p=' + prompt];
   }
   if (harness === 'claude') {
@@ -172,15 +178,19 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
       ...(sessionId ? ['--resume', sessionId] : []), ...(forkId ? ['--fork-session'] : [])];
   }
   const modelArgs = useModel ? ['-m', model] : [];
-  const approval = [
-    '-c', 'approval_policy="never"',
-    '-c', `sandbox_mode="${planning ? 'read-only' : 'workspace-write'}"`,
-    '-c', 'sandbox_workspace_write.network_access=true',
-    '-c', `model_reasoning_effort="${effort}"`,
-  ];
+  const effortArgs = ['-c', `model_reasoning_effort="${effort}"`];
+  const approval = fullAccess
+    ? ['--dangerously-bypass-approvals-and-sandbox', ...effortArgs]
+    : [
+      '-c', 'approval_policy="never"',
+      '-c', `sandbox_mode="${planning ? 'read-only' : 'workspace-write'}"`,
+      '-c', 'sandbox_workspace_write.network_access=true',
+      ...effortArgs,
+    ];
   if (forkId) return ['exec', 'fork', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), forkId, '-'];
   if (resumeId) return ['exec', 'resume', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), resumeId, '-'];
-  return ['exec', ...modelArgs, ...approval, '--sandbox', planning ? 'read-only' : 'workspace-write',
+  return ['exec', ...modelArgs, ...approval,
+    ...(fullAccess ? [] : ['--sandbox', planning ? 'read-only' : 'workspace-write']),
     ...(planning && !noEphemeral ? ['--ephemeral'] : []),
     '--skip-git-repo-check', '--json', '-C', cwd, '-'];
 }
@@ -276,9 +286,9 @@ async function execute(
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
   // Elsewhere the sandbox has its own loopback, so a worker could not reach the Trifold API. Never drop the limit silently.
-  if (harness === 'claude' && !planning && args.settings.claudeSandbox && process.platform !== 'darwin') {
-    throw new Error('The Claude Code sandbox only works with Trifold on macOS, so this run was not started. ' +
-      'To run Claude Code without write limits, turn off the Claude sandbox in Settings (claudeSandbox: false).');
+  if (harness === 'claude' && !planning && args.settings.permissionMode !== 'full-access' && process.platform !== 'darwin') {
+    throw new Error('Trifold can limit Claude Code writes to the workspace only on macOS, so this run was not started. ' +
+      'To run it without write limits, choose full access in Settings (permissionMode: full-access).');
   }
   const bin = resolveHarnessBin(harness);
   if (!bin) throw new Error(`${harness} executable not found`);
