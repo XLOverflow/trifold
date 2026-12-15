@@ -1,0 +1,47 @@
+{
+  "harness": "dsh",
+  "arm": "live",
+  "commit": "57adb8f",
+  "model": "<MODEL>",
+  "effort": null,
+  "probes": {
+    "version": {
+      "args": [
+        "--version"
+      ],
+      "status": 0,
+      "stdout": "0.3.0-rc.2\n",
+      "stderr": "",
+      "error": null
+    },
+    "help": {
+      "args": [
+        "--help"
+      ],
+      "status": 0,
+      "stdout": "Usage: dsh [--profile] <name> [options] [app-args...]\n       dsh plugin --profile <name> <pnpm-args...>\n\ndsh: boot a DeepSeek Harness profile — an ordered stack of plugin-bundle patch\nlayers under your own overrides.\n\nArguments:\n  args                           arguments for the booted profile's app (see:\n                                 dsh --profile <name> --help)\n\nOptions:\n  -V, --version                  output the version number\n  --profile <name>               the profile under $DSH_HOME/profiles to boot\n  --from-default-profile <name>  replace a custom profile with a fresh copy of a\n                                 shipped profile template\n  --patch <path>                 extra patch-list overlay applied after the\n                                 profile layer (repeatable)\n  --dump-config                  print the composed profile tree and exit\n  --dump-config-schema           print JSON Schema for profile entries and\n                                 patches without mounting\n  --dump-default-config          print the profile tree without its user layer\n                                 or --patch overlays and exit\n\nExamples:\n  dsh web                                   boot the web profile (same as: dsh --profile web)\n  dsh rescue --from-default-profile web\n                                            recreate rescue from the shipped web template, then boot it\n  dsh headless \"run the tests\"              answer one task, print the result, and exit\n  dsh tui --patch ./extra.yml               boot a custom profile with one extra overlay\n  dsh tui --resume <session>                arguments after the launcher flags reach the app\n  dsh web --help                            the web app's own flags and help\n  dsh plugin --profile tui add <package>    install a plugin into the tui profile\n\nUsage: dsh --profile headless [options] [task...]\n\nAnswer one task and exit; the answer goes to stdout and diagnostics to stderr.\n\nArguments:\n  task                        the task text; multiple words are joined by\n                              spaces, and `-` reads stdin\n\nOptions:\n  --json                      write newline-delimited run events to stdout\n                              instead of the final message\n  --session-id <id>           adopt the persisted Session with this id; an\n                              unknown id is an error\n  --permission-mode <preset>  select a configured permission preset for this\n                              task, including on resume\n  --approval-policy <policy>  set approval behavior after selecting the\n                              permission preset (choices: \"ask\", \"never\")\n  --add-dir <path>            allow an additional physical absolute directory\n                              under workspace-write (repeatable)\n  -h, --help                  show this help\n\nExamples:\n  dsh --profile headless \"run the tests\"          answer one task and exit\n  echo \"run the tests\" | dsh --profile headless   read the task from stdin\n  dsh --profile headless --json \"run the tests\"   emit machine-readable run events\n  dsh --profile headless --session-id session-… \"continue\"   resume an existing Session\n  dsh --profile headless --permission-mode workspace-write --add-dir /repo/.git \"commit the fix\"\n                                                        grant shared Git metadata for this task\n\n",
+      "stderr": "",
+      "error": null
+    },
+    "modelSource": "headless profile"
+  },
+  "flags": [],
+  "planned": 1,
+  "active": true,
+  "simulated": false,
+  "inPoint": false,
+  "budget": {
+    "tokens": 100000,
+    "usd": null,
+    "calls": 1
+  },
+  "cases": [
+    "stop"
+  ],
+  "contract": [
+    "**Execution.** Append uses `codex exec resume <upstreamId> -`, `agy --conversation <upstreamId> ...`, `claude -p --resume <upstreamId> ...` or `dsh --profile headless ... --session-id <upstreamId> -` and writes to the same thread, allowing immediate prefix reuse. Fork uses `codex exec fork <upstreamId> -` or `claude -p --resume <upstreamId> --fork-session ...` and leaves the original thread unchanged; reuse in the new thread is measured independently. Self-resume targets the Point's own ID. All three set `kvCacheAttempted: true` and use persisted `Run.mode: \"resume\"` with valid IDs; `fresh` sets it to false and uses `Run.mode: \"fresh\"`.",
+    "- **AGY worker**: `agy --output-format stream-json [--model <model>] [--effort <effort>] --mode <mode> ... [--conversation <id>] -p=<prompt>`. Under `permissionMode: \"workspace-write\"` the mode is `accept-edits` with `--sandbox` and session-only `--settings` that allow reads and web reads. AGY's sandbox blocks this machine's ports, so six more rules let only the worker commands of `node \"$TRIFOLD_CLI\"` run outside it: `graph`, `read-session`, `spawn-point`, `link`, `ask-human` and `commit`. AGY refuses everything else that would need approval, including MCP tools and `install-skill`. Never add `--dangerously-skip-permissions` here: it also approves leaving the sandbox. The sandbox blocks SSH, so AGY needs `\"full-access\"` for a Goal with `Goal.remote`. Under `\"full-access\"` the mode is `auto` with `--dangerously-skip-permissions` (`--effort <effort>` is passed by default unless the selected model already encodes a tier suffix and no explicit per-run `effort` override was given).",
+    "The minimum is `0.2.2-rc.1`: Trifold needs [explicit permission and approval options](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.1/packages/bundle/headless/README.md) on both new and resumed runs. For new installations we recommend `npm install -g @deepseek-ai/<EMAIL>`. Configure the [headless profile](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/bundle/headless/README.md) in the server environment, including `DEEPSEEK_API_KEY` for the shipped route. Set `TRIFOLD_DSH_BIN` to an executable or put `dsh` on PATH. Detection checks the CLI version, not credentials. Omit `effort` and use the default model: the profile owns both.",
+    "- **Launch:** `dsh --profile headless --patch <policy> --json --permission-mode <mode> --approval-policy never [--session-id <id>] -` reads the prompt from stdin in the Goal workspace. Fresh runs omit the ID. Resume and append require the exact ID. There is no native fork; a fork request starts fresh with cards and on-demand reads."
+  ]
+}

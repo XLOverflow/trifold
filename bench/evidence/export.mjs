@@ -15,7 +15,7 @@ const pretty = value => JSON.stringify(value, null, 2) + '\n';
 const jsonl = rows => rows.map(row => JSON.stringify(row) + '\n').join('');
 const uuid = /\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi;
 const mail = /[\w.+%-]+@[\w.-]+/gi;
-const path = /(?<![\w./])(?:~?\/(?:Users|home|private|var|tmp|opt|usr|bin|etc|root|Volumes|Applications|Library|mnt|srv|workspace|data|System|\.codex|\.claude)\/|[a-z]:[\\/]|~\/|(?:[.\w-]+\/)*sessions\/)[^\s"'\x60,;:<>]+/gi;
+const path = /(?<![\w./])(?:file:\/\/)?(?:~?\/(?:Users|home|private|var|tmp|opt|usr|bin|etc|root|Volumes|Applications|Library|mnt|srv|workspace|data|System|\.codex|\.claude)\/|[a-z]:[\\/]|~\/|(?:[.\w-]+\/)*sessions\/)[^\s"'\x60,;:<>]+/gi;
 const identity = /(?:\b(user(?:name|[_-]?id)?|login|account(?:[_-]?id)?|email)|(账号|用户名))\s*[:=：]\s*["']?[\w@.+%\p{L}-]+/giu;
 const privateKey = /^(?:user(?:name|[_-]?id)?|login|account(?:[_-]?id)?|email|账号|用户名|(?:native)?session[_-]?(?:path|file(?:[_-]?path)?))$/i;
 const secret = /\0|-----BEGIN [\w ]*PRIVATE KEY|\b(?:bearer|basic)\s+[\w+./=-]{6,}|(?:api[_-]?key|password|passwd|authorization|cookie|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|\btoken)\\?["']?\s*[:=]|\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_\w+|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)|:\/\/[^/\s]+:[^/\s]+@/i;
@@ -69,7 +69,7 @@ function format(file, text, transform) {
 
 export function scan(file, text, models = []) {
   checkSecrets(text);
-  if (redact(text, models) !== text || /\brollout-[^\s"]+\.jsonl|(?:^|["'\s])\/(?:[^\s/"']+\/)+[^\s"']+/i.test(text))
+  if (redact(text, models) !== text || /\brollout-[^\s"]+\.jsonl|(?:^|["'\s])\/(?:[^\s/"']+\/)+[^\s"']+/i.test(text.replaceAll('/repo/.git', ''))) // Sample path in DSH's public help.
     throw Error('Sensitive text in ' + file);
   const normalized = format(file, text, (value, key) => redact(value, models, key));
   if (normalized !== text) throw Error('Noncanonical or sensitive data in ' + file);

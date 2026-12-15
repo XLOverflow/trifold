@@ -22,6 +22,10 @@ test('recompute every published claim without runs, snapshots, a server or a CLI
   assert.deepEqual(results.get('C2').lost, ['B','B']);
 });
 
+test('file URLs in stack traces lose their path', () => {
+  assert.equal(redact('at run (file:///Users/someone/.local/x.js:3:1)'), 'at run (<PATH>:3:1)');
+});
+
 test('stub with isolated HOME, redaction, allowlist, read-back, refusal to overwrite or follow links', t => {
   const root = temp(t), id = 'handoff/stub-test', source = join(root, id), out = join(root, 'out');
   mkdirSync(dirname(source));
