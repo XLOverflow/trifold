@@ -14,6 +14,7 @@ import type {
   Goal,
   GoalGraphSnapshot,
   HarnessKind,
+  PermissionMode,
   PlanResult,
   Point,
   PointConclusion,
@@ -124,6 +125,7 @@ export function App() {
   const [createPointModal, setCreatePointModal] = useState<{
     open: boolean;
     taskId?: string | null;
+    continueFromPointId?: string | null;
   }>({ open: false });
   const [importMode, setImportMode] = useState<ImportMode | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -501,6 +503,8 @@ export function App() {
     harness: HarnessKind;
     model?: string | null;
     dependsOn: string[];
+    insertBefore: string[];
+    autoRun?: boolean;
   }) => {
     if (!selectedGoalId) return;
     try {
@@ -519,9 +523,17 @@ export function App() {
         harness: data.harness,
         model: data.model ?? undefined,
         dependsOn: data.dependsOn,
+        insertBefore: data.insertBefore,
       });
+      if (data.autoRun) {
+        try {
+          await runPoint(res.point.id, { mode: 'auto' });
+        } catch (runErr) {
+          pushToast(`节点已创建，但启动运行失败：${getErrorMessage(runErr)}`, 'error');
+        }
+      }
       await refreshGraph(selectedGoalId, { silent: true });
-      handleSelectPoint(res.point.id, 'overview');
+      handleSelectPoint(res.point.id, data.autoRun ? 'session' : 'overview');
     } catch (err) {
       pushToast(`创建探索点失败：${getErrorMessage(err)}`, 'error');
       throw err;
@@ -789,6 +801,7 @@ export function App() {
     async (body: {
       defaultEffort?: ReasoningEffort;
       defaultModels?: Partial<Record<HarnessKind, string | null>>;
+      permissionMode?: PermissionMode;
     }) => {
       try {
         const res = await updateSettings(body);
@@ -798,7 +811,12 @@ export function App() {
             ? { ...prev, settings: res.settings, harnesses: res.harnesses }
             : { ok: true, settings: res.settings, harnesses: res.harnesses, dataDir: '' },
         );
-        pushToast(`已更新默认配置（强度：${res.settings.defaultEffort}）`);
+        const modeLabel = res.settings.permissionMode === 'full-access' ? '完全权限' : '工作区沙盒';
+        pushToast(
+          body.permissionMode !== undefined
+            ? `已切换执行权限为「${modeLabel}」`
+            : `已更新默认配置（强度：${res.settings.defaultEffort}）`,
+        );
       } catch (err) {
         pushToast(`更新配置失败：${getErrorMessage(err)}`, 'error');
       }
@@ -1092,6 +1110,13 @@ export function App() {
                   onOpenCreatePoint={(taskId) =>
                     setCreatePointModal({ open: true, taskId })
                   }
+                  onContinuePoint={(point) =>
+                    setCreatePointModal({
+                      open: true,
+                      taskId: point.taskId,
+                      continueFromPointId: point.id,
+                    })
+                  }
                 />
               )}
 
@@ -1161,6 +1186,13 @@ export function App() {
                   onAnswerPoint={handleAnswerPoint}
                   onRunPoint={handleRunPoint}
                   onStopPoint={handleStopPoint}
+                  onContinuePoint={(point) =>
+                    setCreatePointModal({
+                      open: true,
+                      taskId: point.taskId,
+                      continueFromPointId: point.id,
+                    })
+                  }
                   onForkPoint={handleForkPoint}
                   onCreateEdge={handleCreateEdge}
                   onDeleteEdge={handleDeleteEdge}
@@ -1179,6 +1211,11 @@ export function App() {
         harnesses={health?.harnesses ?? []}
         defaultEffort={health?.settings?.defaultEffort ?? 'high'}
         defaultTaskId={createPointModal.taskId}
+        continueFromPoint={
+          createPointModal.continueFromPointId
+            ? points.find((p) => p.id === createPointModal.continueFromPointId) ?? null
+            : null
+        }
         onClose={() => setCreatePointModal({ open: false })}
         onCreate={handleCreatePoint}
       />

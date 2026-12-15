@@ -12,6 +12,7 @@ import type {
   OrganizedGoalDraft,
   OrganizeSessionItem,
   OrganizeSessionsPlan,
+  PermissionMode,
   PlanResult,
   Point,
   PointConclusion,
@@ -89,6 +90,7 @@ export function fetchHealth(opts?: { refresh?: boolean }): Promise<HealthRespons
 export function updateSettings(body: {
   defaultEffort?: ReasoningEffort;
   defaultModels?: Partial<Record<HarnessKind, string | null>>;
+  permissionMode?: PermissionMode;
 }): Promise<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }> {
   return requestJson<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }>(
     '/api/settings',
@@ -193,6 +195,7 @@ export function createPoint(
     harness?: HarnessKind;
     model?: string | null;
     dependsOn?: string[];
+    insertBefore?: string[];
   },
 ): Promise<{ point: Point; edges: Edge[] }> {
   return requestJson<{ point: Point; edges: Edge[] }>(

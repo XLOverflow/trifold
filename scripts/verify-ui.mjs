@@ -420,15 +420,52 @@ async function inspectPage(fixture, width, height) {
       el.dispatchEvent(new Event('input', { bubbles: true }));
     };
     setVal($(cp + ' input[aria-label="新任务名称"]'), 'Temp lane');
+    check(!$(cp + ' #cp-title')?.placeholder.includes('留空') && !$(cp + ' #cp-prompt')?.placeholder.includes('留空'),
+      'title/prompt placeholders should stay concise without fallback prose');
     setVal($(cp + ' #cp-title'), 'Temporary check');
     check(!$(cp + ' button[type="submit"]')?.disabled, 'title-only should enable creating a Point without requiring prompt');
     setVal($(cp + ' #cp-title'), '');
     setVal($(cp + ' #cp-prompt'), 'Temporary check\nVerify temporary task lifecycle.');
     check(!$(cp + ' button[type="submit"]')?.disabled, 'prompt-only should enable creating a Point without requiring title');
+    await click(cp + ' [role="tab"]', '下游');
+    const gateLabel = all(cp + ' label').find(el => el.textContent.includes(fixture.gate.title));
+    check(!!gateLabel, 'create point modal should allow choosing a downstream Point');
+    gateLabel.click();
+    await audit('downstream selected in modal', () => !!find(cp + ' [role="tab"]', '下游 (1)'));
     await click(cp + ' button[type="submit"]', '创建探索点');
     await audit('created point in new task', () => !$(cp) && cards() === fixture.count + 1 &&
-      $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check');
+      $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check' &&
+      !!find('.tf-drawer', '下游') && !!find('.tf-drawer', fixture.gate.title));
+    choose('.tf-drawer select[aria-label="关联方向"]', 'downstream');
+    await audit('drawer downstream picker', () => !!$('.tf-drawer select[aria-label="选择下游探索点"]'));
+    choose('.tf-drawer select[aria-label="选择下游探索点"]', fixture.interrupted.id);
+    await click('.tf-drawer form button[type="submit"]', '关联');
+    await audit('drawer downstream added', () => !!find('.tf-drawer', fixture.interrupted.title));
+    await click('.tf-drawer button[aria-label="续接新探索点"]');
+    const contModal = modal + '[aria-label="续接探索点"]';
+    await audit('continue modal from drawer', () => !!$(contModal + ' .tf-modal') &&
+      !!find(contModal, '承接 · Temporary check') && !!find(contModal + ' [role="tab"]', '前置 (1)') &&
+      !!find(contModal + ' button[type="submit"]', '创建探索点'));
+    await click(contModal + ' button', '取消');
+    await audit('continue modal closed', () => !$(contModal));
     await closeDrawer();
+    await click('.tf-node-card', fixture.rich.title);
+    await wait(() => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：' + fixture.rich.title,
+      'select rich point for canvas continue');
+    const canvasContinueBtn = `.tf-node-continue-btn[aria-label="在「${fixture.rich.title}」后续接探索点"]`;
+    await wait(() => visible($(canvasContinueBtn)), 'canvas continue + handle should appear for selected node');
+    await click(canvasContinueBtn);
+    await audit('continue modal from canvas', () => !!$(contModal + ' .tf-modal') &&
+      !!find(contModal, `承接 · ${fixture.rich.title}`) && !!find(contModal + ' [role="tab"]', '前置 (1)') &&
+      !!find(contModal + ' button', '仅创建') && !!find(contModal + ' button[type="submit"]', '创建并运行'));
+    setVal($(contModal + ' #cp-prompt'), 'Follow-up after rich');
+    await click(contModal + ' button', '仅创建');
+    await audit('continued point created', () => !$(contModal) && cards() === fixture.count + 2 &&
+      $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Follow-up after rich' &&
+      !!find('.tf-drawer', '前置') && !!find('.tf-drawer', fixture.rich.title));
+    await click('[aria-label="删除探索点"]');
+    await click('[aria-label="确认删除探索点"] button', '确认删除');
+    await audit('continued point deleted', () => !$('.tf-drawer') && cards() === fixture.count + 1);
     await openSidebar();
     await click(action('编辑任务 Temp lane'));
     await audit('edit task inline', () => !!$('.tf-sidebar input[placeholder="任务名称"]'));
@@ -509,8 +546,19 @@ async function inspectPage(fixture, width, height) {
       `expected refreshed harness summary showing Codex · AGY and 2/2, got ${$(summaryBar)?.textContent}`);
     await click('.tf-sidebar button[aria-label="打开设置"]');
     const inputSelector = dialog + ' input[aria-label="Agent 自动派生上限"]';
+    const permGroup = dialog + ' [aria-label="执行权限"]';
     await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' [aria-label="默认思考强度"]') &&
+      !!$(permGroup) && find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
       $(inputSelector)?.value === '4' && !!find(dialog, '已派生 1 / 4'));
+    await click(permGroup + ' button', '完全权限');
+    await audit('permission mode full-access', () =>
+      find(permGroup + ' button', '完全权限')?.getAttribute('aria-pressed') === 'true' &&
+      !!find(dialog, 'full-access'));
+    checkDiagnostics();
+    await click(permGroup + ' button', '工作区沙盒');
+    await audit('permission mode workspace-write', () =>
+      find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
+      !!find(dialog, 'workspace-write'));
     const input = $(inputSelector);
     input.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true }));
     await audit('wheel quota', () => $(inputSelector)?.value === '5' && !!find(dialog, '已派生 1 / 5'));
