@@ -14,7 +14,7 @@ export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 export interface TrifoldSettings {
   defaultEffort: ReasoningEffort;
   defaultModels: Partial<Record<HarnessKind, string>>;
-  /** Confine Claude Code workers to the Goal folder. Codex always is; AGY has no equivalent here. */
+  /** Limit writes by Claude Code shell commands and built-in file tools to the Goal folder. Workers only start with it on macOS. */
   claudeSandbox: boolean;
   /** Load the user's own Claude Code hooks, plugins, MCP servers and instructions into workers. */
   claudeUserConfig: boolean;

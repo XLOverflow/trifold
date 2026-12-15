@@ -338,7 +338,7 @@ export function SettingsModal({
 
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 14px', fontSize: 'var(--text-caption)' }}>
             {([
-              ['claudeSandbox', 'Claude 沙箱：只能改目标目录', '限制 Claude Code 节点只能写目标工作目录，联网不受限。关闭后可写任意位置。'],
+              ['claudeSandbox', 'Claude 沙箱：限制命令和文件写入', 'Claude Code 的 Shell 命令和内置文件工具只能写目标工作目录。不限制联网，也不覆盖 hooks 和 MCP。目前仅支持 macOS，其他系统开启时不会启动。关闭后可写任意位置。'],
               ['claudeUserConfig', 'Claude 加载个人配置', '加载你自己的 hooks、插件、MCP、全局说明和自动记忆，会增加 Token 用量。项目内的配置始终加载。'],
             ] as const).map(([key, label, title]) => (
               <label key={key} title={title} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>

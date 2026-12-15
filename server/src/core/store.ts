@@ -338,8 +338,7 @@ export class TrifoldStore implements StoreLike {
     const flag = (key: string, fallback: boolean) => map.has(key) ? map.get(key) === 'true' : fallback;
     return {
       defaultEffort, defaultModels,
-      // Linux sandboxes have their own loopback, so workers there could not reach the Trifold API.
-      claudeSandbox: flag('claudeSandbox', process.platform === 'darwin'),
+      claudeSandbox: flag('claudeSandbox', true),
       claudeUserConfig: flag('claudeUserConfig', false),
     };
   }

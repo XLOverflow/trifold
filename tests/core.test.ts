@@ -1561,7 +1561,7 @@ test('settings default to high effort, persist updates, and validate API inputs'
   const initial = await request('GET', 'settings');
   assert.equal(initial.settings.defaultEffort, 'high');
   assert.deepEqual(initial.settings.defaultModels, {});
-  assert.equal(initial.settings.claudeSandbox, process.platform === 'darwin');
+  assert.equal(initial.settings.claudeSandbox, true);
   assert.equal(initial.settings.claudeUserConfig, false);
   const flags = await request('PATCH', 'settings', { claudeSandbox: false, claudeUserConfig: true });
   assert.deepEqual([flags.settings.claudeSandbox, flags.settings.claudeUserConfig], [false, true]);

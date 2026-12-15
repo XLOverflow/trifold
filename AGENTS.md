@@ -51,7 +51,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 ### Canonical Enums & TypeScript Rules
 - `HarnessKind`: `'codex' | 'agy' | 'claude'` (default `'codex'`). `HARNESSES` in `shared/types.ts` is the single list; changing it makes the store rebuild the `points` and `runs` CHECK constraints on next start.
 - `ReasoningEffort`: `'low' | 'medium' | 'high' | 'xhigh'` (default `'high'`, configurable via `PATCH /api/settings` or `TRIFOLD_DEFAULT_EFFORT`).
-- Claude Code workers: `TrifoldSettings.claudeSandbox` (default on for macOS) confines writes to `goal.cwd`; `claudeUserConfig` (default off) loads the user's own hooks, plugins and instructions. See [worker commands](docs/agent-playbook.md#12-context-compilation--kv-cache-reuse-get-apipointsidcontext).
+- Claude Code workers: `TrifoldSettings.claudeSandbox` (default on) limits writes by shell commands and built-in file tools to `goal.cwd`, not hooks or MCP servers. Outside macOS a run is refused until the user turns it off; `claudeUserConfig` (default off) loads the user's own hooks, plugins and instructions. See [worker commands](docs/agent-playbook.md#12-context-compilation--kv-cache-reuse-get-apipointsidcontext).
 - `PointStatus`: `'pending' | 'running' | 'needs_human' | 'done' | 'stale' | 'failed'`.
 - `RunStatus`: `'running' | 'done' | 'failed' | 'stopped' | 'interrupted'`.
 - `tsconfig.json`: `strict: true`, `allowImportingTsExtensions: true`, `verbatimModuleSyntax: true`, `isolatedModules: true`. Use explicit `.ts` extensions in `server/`, `shared/`, and `tests/` imports, and `import type` for type-only imports (required by Node `--experimental-strip-types`).

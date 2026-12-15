@@ -69,6 +69,8 @@ function claudeSettings(planning: boolean, { claudeSandbox, claudeUserConfig }: 
   return Object.keys(settings).length ? ['--settings', JSON.stringify(settings)] : [];
 }
 
+const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const;
+
 const now = () => new Date().toISOString();
 
 const sessionFinders = { codex: findCodexSessionFile, agy: findAgySessionFile, claude: findClaudeSessionFile };
@@ -189,6 +191,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let sessionId: string | undefined;
   let lastError = '';
   let seen = false;
+  let unpriced = false;
 
   function emit(e: Event) {
     if (e.kind === 'message' && e.text.trim()) result.message = e.text;
@@ -219,10 +222,13 @@ function stream(args: Invocation, markFirstEvent: () => void) {
       result.usage = { ...frame.usage };
       // Claude Code takes another turn, with its own result row, when a background task ends.
       if (args.harness === 'claude' && previous) {
-        for (const key of ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens', 'costUsd'] as const) {
+        for (const key of [...tokenKeys, 'costUsd'] as const) {
           if (previous[key] !== undefined) result.usage[key] = previous[key] + (frame.usage[key] ?? 0);
         }
       }
+      // One turn without a price makes the total unknown, whatever the order.
+      unpriced ||= args.harness === 'claude' && frame.usage.costUsd === undefined && tokenKeys.some(key => frame.usage![key]);
+      if (unpriced) delete result.usage.costUsd;
     }
     if (frame.failure) result.error = frame.failure;
     if (frame.events.length || frame.step || sessionId) seen = true;
@@ -268,6 +274,11 @@ async function execute(
   const noEphemeral = Boolean(retry.noEphemeral);
   if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error(`Working directory does not exist: ${cwd}`);
+  }
+  // Elsewhere the sandbox has its own loopback, so a worker could not reach the Trifold API. Never drop the limit silently.
+  if (harness === 'claude' && !planning && args.settings.claudeSandbox && process.platform !== 'darwin') {
+    throw new Error('The Claude Code sandbox only works with Trifold on macOS, so this run was not started. ' +
+      'To run Claude Code without write limits, turn off the Claude sandbox in Settings (claudeSandbox: false).');
   }
   const bin = resolveHarnessBin(harness);
   if (!bin) throw new Error(`${harness} executable not found`);

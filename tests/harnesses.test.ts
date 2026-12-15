@@ -517,7 +517,7 @@ if (claude) {
 }
 `, { mode: 0o755 });
   const { stdout } = await promisify(execFile)(process.execPath, [
-    'scripts/bench-kv-cache.mjs', '--harness', 'all', '--trials', '2', '--effort', 'low', '--json',
+    'scripts/bench-kv-cache.mjs', '--harness', 'all', '--trials', '2', '--effort', 'low', '--no-claude-sandbox', '--json',
   ], { env: { ...process.env, HOME: store.dataDir, TRIFOLD_AGY_BIN: bin, TRIFOLD_CLAUDE_BIN: bin }, timeout: 20_000 });
   assert.ok(!stdout.includes(store.dataDir));
   const report = JSON.parse(stdout);
@@ -1128,9 +1128,74 @@ send({event:'result',result:{status:'SUCCESS',response:'Hi'}});
   assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
+function setPlatform(t: TestContext, value: NodeJS.Platform) {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...original, value });
+  t.after(() => Object.defineProperty(process, 'platform', original));
+}
+
+test('outside macOS, Claude Code workers are refused until the user turns the sandbox off', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  setPlatform(t, 'linux');
+  const launched = join(store.dataDir, 'launched');
+  writeFileSync(bin, `#!/usr/bin/env node
+require('node:fs').writeFileSync(${JSON.stringify(launched)}, process.argv.slice(2).join(' '));
+console.log(JSON.stringify({type:'result',result:'OK'}));
+`, { mode: 0o755 });
+  const { point } = store.createPoint({ goalId, taskId, title: 'Linux', prompt: 'Test', harness: 'claude' });
+  const run = async () => {
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => { publish(event); if (event.type === 'run.completed') resolve(); };
+    });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    await done;
+    return store.getRun(run.id)!;
+  };
+  const refused = await run();
+  assert.equal(refused.status, 'failed');
+  assert.match(refused.error!, /sandbox only works with Trifold on macOS.*claudeSandbox: false/);
+  assert.equal(store.getPoint(point.id)!.status, 'failed');
+  assert.ok(!existsSync(launched), 'nothing may start');
+  store.updateSettings({ claudeSandbox: false });
+  assert.equal((await run()).status, 'done');
+  assert.doesNotMatch(readFileSync(launched, 'utf8'), /"sandbox"/);
+});
+
+test('Claude Code hides the cost when a turn that used tokens did not report one', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  store.updateSettings({ claudeSandbox: false });
+  const turn = (inputTokens: number, costUSD?: number) => ({ m: { inputTokens, costUSD } });
+  for (const [turns, tokens, cost] of [
+    [[turn(100, 0.5), turn(20)], 120, undefined],
+    [[turn(20), turn(100, 0.5)], 120, undefined],
+    [[turn(100, 0.5), {}], 100, 0.5],
+    [[{}, turn(100, 0.5)], 100, 0.5],
+    [[turn(100, 0.5), turn(20, 0)], 120, 0.5],
+  ] as const) {
+    writeFileSync(bin, `#!/usr/bin/env node
+for (const since of ${JSON.stringify(turns)}) {
+  console.log(JSON.stringify({type:'result',result:'OK',usage:{},duration_ms:1,model_usage_since_last_result:since}));
+}
+`, { mode: 0o755 });
+    const { point } = store.createPoint({ goalId, taskId, title: 'Cost', prompt: 'Test', harness: 'claude' });
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => { publish(event); if (event.type === 'run.completed') resolve(); };
+    });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    await done;
+    const usage = store.getRun(run.id)!.usage!;
+    assert.deepEqual([usage.inputTokens, usage.costUsd], [tokens, cost], JSON.stringify(turns));
+  }
+});
+
 test('Claude Code runs fresh, append and fork with the matching session flags, and plans without tools', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
   isolateHome(t, store.dataDir);
+  setPlatform(t, 'darwin');
   const projects = join(store.dataDir, '.claude/projects/workspace');
   mkdirSync(projects, { recursive: true });
   writeFileSync(bin, `#!/usr/bin/env node
