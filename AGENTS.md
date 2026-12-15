@@ -50,7 +50,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 
 ### Canonical Enums & TypeScript Rules
 - `HarnessKind`: `'codex' | 'agy' | 'claude'` (default `'codex'`). `HARNESSES` in `shared/types.ts` is the single list; changing it makes the store rebuild the `points` and `runs` CHECK constraints on next start.
-- `ReasoningEffort`: `'low' | 'medium' | 'high' | 'xhigh'` (default `'high'`, configurable via `PATCH /api/settings` or `TRIFOLD_DEFAULT_EFFORT`).
+- `ReasoningEffort`: `'low' | 'medium' | 'high' | 'xhigh' | 'max'` (default `'high'`, configurable via `PATCH /api/settings` or `TRIFOLD_DEFAULT_EFFORT`). A default the model does not support falls back to the nearest level it does (`resolveEffort` in `detect.ts`).
 - `PermissionMode`: `'workspace-write' | 'full-access'` (default `'workspace-write'`, configurable via `PATCH /api/settings` or `TRIFOLD_PERMISSION_MODE`; planner calls always remain read-only and sandboxed).
 - Claude Code workers follow `permissionMode` too. `workspace-write` covers shell commands and built-in file tools, not hooks or MCP servers. It is refused outside macOS, and when the user's own Claude Code settings allow writes outside `goal.cwd`. Like the other harnesses, they load the user's own configuration. See [worker commands](docs/agent-playbook.md#12-context-compilation--kv-cache-reuse-get-apipointsidcontext).
 - `GoalRemoteConfig`: optional `{ sshTarget, remoteCwd }` on `Goal.remote` (default `null`) for SSH-only remote workspaces (local CLI + non-interactive `ssh -o BatchMode=yes`). Changing `Goal.remote` invalidates completed work and refreshes inherited context via `GOAL_REMOTE_CHANGED`; `startPointRun` runs an SSH pre-flight check before launching a worker.

@@ -3,7 +3,8 @@ import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import type { HarnessDetectionOptions } from '../../../shared/interfaces.ts';
-import { HARNESSES, type HarnessKind, type HarnessStatus, type ReasoningEffort, type TrifoldSettings } from '../../../shared/types.ts';
+import { HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
+import type { HarnessKind, HarnessStatus, ReasoningEffort, TrifoldSettings } from '../../../shared/types.ts';
 
 function executable(candidates: (string | undefined)[]): string | null {
   for (const path of candidates) {
@@ -68,6 +69,7 @@ export function resolveHarnessBin(kind: HarnessKind): string | null {
 interface KnownModels {
   models: string[];
   defaultModel: string;
+  efforts: Record<string, ReasoningEffort[]>;
   labels: Record<string, string>;
 }
 
@@ -77,6 +79,7 @@ export function discoverCodexModels(
   home = codexHome(),
 ): KnownModels {
   const found: string[] = [];
+  const efforts: KnownModels['efforts'] = {};
   const labels: KnownModels['labels'] = {};
   const add = (value: unknown) => {
     if (typeof value !== 'string') return;
@@ -105,6 +108,14 @@ export function discoverCodexModels(
   try {
     const parsed = JSON.parse(readFileSync(join(home, 'models_cache.json'), 'utf8')) as { models?: unknown };
     if (Array.isArray(parsed?.models)) {
+      // Hidden models can still be configured, so read their efforts too.
+      for (const item of parsed.models) {
+        if (typeof item?.slug !== 'string' || !Array.isArray(item.supported_reasoning_levels)) continue;
+        const listed = item.supported_reasoning_levels.map((level: { effort?: unknown } | null) => level?.effort);
+        // Codex also lists modes such as task delegation here. Those are not reasoning depths.
+        const known = REASONING_EFFORTS.filter(effort => listed.includes(effort));
+        if (known.length) efforts[item.slug] = known;
+      }
       const listed = parsed.models
         .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
         .filter((item) => item.visibility !== 'hide' && item.supported_in_api !== false)
@@ -119,7 +130,36 @@ export function discoverCodexModels(
       }
     }
   } catch { /* Missing or unreadable local models_cache.json; keep config.toml models. */ }
-  return { models: found, defaultModel: defaultModel || found[0] || '', labels };
+  return { models: found, defaultModel: defaultModel || found[0] || '', efforts, labels };
+}
+
+/** AGY puts the effort in most model names, for example `model-low`. */
+export function agyModelEffort(model: string): ReasoningEffort | 'none' | null {
+  return (/-(none|low|medium|high|xhigh|max)$/i.exec(model)?.[1].toLowerCase() as ReasoningEffort | 'none') ?? null;
+}
+
+export function supportedEfforts(harness: HarnessKind, model: string, known?: KnownModels): ReasoningEffort[] {
+  if (harness === 'agy') {
+    const fixed = agyModelEffort(model);
+    // AGY does not list efforts for other models, and it refuses a run with an unsupported one.
+    return REASONING_EFFORTS.filter(effort => fixed ? effort === fixed : effort !== 'max');
+  }
+  if (harness === 'claude') {
+    // Claude Code lowers an unsupported level itself, so an unknown model can take any.
+    return (known ?? detectCache.get('claude')?.raw.known)?.efforts[model] ?? [...REASONING_EFFORTS];
+  }
+  const { efforts, defaultModel } = known ?? discoverCodexModels();
+  return efforts[!model || model === 'default' ? defaultModel : model]
+    ?? REASONING_EFFORTS.filter(effort => effort !== 'max');
+}
+
+/** The default effort is one setting for all models: use it, or the nearest level the model supports. */
+export function resolveEffort(
+  harness: HarnessKind, model: string, wanted: ReasoningEffort, known?: KnownModels,
+): ReasoningEffort {
+  const supported = supportedEfforts(harness, model, known);
+  const rank = REASONING_EFFORTS.indexOf(wanted);
+  return supported.findLast(effort => REASONING_EFFORTS.indexOf(effort) <= rank) ?? supported[0] ?? wanted;
 }
 
 function runCli(bin: string, args: string[], timeout: number, input?: string): Promise<string> {
@@ -146,11 +186,12 @@ const HARNESS_CACHE_TTL_MS = 10 * 60 * 1000;
 interface RawHarnessProbe {
   kind: HarnessKind;
   models: string[];
-  discoveredDefaultModel: string;
+  labels?: Record<string, string>;
+  /** Codex and Claude Code models and efforts read with this probe, so cached results need no new reads. */
+  known?: KnownModels;
   available: boolean;
   binaryPath: string | null;
   version: string | null;
-  labels?: Record<string, string>;
   detail?: string;
 }
 
@@ -207,7 +248,7 @@ async function discoverAgyModels(bin: string): Promise<Pick<KnownModels, 'models
 
 /** Claude Code lists its models in reply to the `initialize` request of its stream-json protocol. No model runs. */
 async function discoverClaudeModels(bin: string): Promise<KnownModels> {
-  const known: KnownModels = { models: [], defaultModel: '', labels: {} };
+  const known: KnownModels = { models: [], defaultModel: '', efforts: {}, labels: {} };
   try {
     const out = await runCli(bin, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
       '--no-session-persistence', '--settings', '{"disableAllHooks":true}'], 8000,
@@ -220,6 +261,8 @@ async function discoverClaudeModels(bin: string): Promise<KnownModels> {
       if (typeof item?.value !== 'string' || !item.value || item.value === 'default') continue;
       known.models.push(item.value);
       if (typeof item.displayName === 'string' && item.displayName) known.labels[item.value] = item.displayName;
+      const levels: unknown = item.supportedEffortLevels;
+      known.efforts[item.value] = REASONING_EFFORTS.filter(effort => Array.isArray(levels) && levels.includes(effort));
     }
   } catch { /* An older CLI does not answer. The automatic choice still works. */ }
   return known;
@@ -227,7 +270,7 @@ async function discoverClaudeModels(bin: string): Promise<KnownModels> {
 
 async function probeHarness(kind: HarnessKind, bin: string | null): Promise<RawHarnessProbe> {
   const raw: RawHarnessProbe = {
-    kind, models: [], discoveredDefaultModel: '',
+    kind, models: [], ...(kind === 'codex' ? { known: discoverCodexModels() } : {}),
     available: false, binaryPath: bin, version: null,
   };
   const hint = `Check PATH or set TRIFOLD_${kind.toUpperCase()}_BIN to the ${kind} executable.`;
@@ -237,14 +280,8 @@ async function probeHarness(kind: HarnessKind, bin: string | null): Promise<RawH
     raw.version = versionOut.split('\n')[0] || null;
     raw.available = Boolean(raw.version);
     if (raw.available) {
-      if (kind !== 'agy') {
-        const discovered = kind === 'codex' ? discoverCodexModels() : await discoverClaudeModels(bin);
-        raw.models = discovered.models;
-        raw.labels = discovered.labels;
-        raw.discoveredDefaultModel = discovered.defaultModel;
-      } else {
-        ({ models: raw.models, labels: raw.labels } = await discoverAgyModels(bin));
-      }
+      if (kind === 'claude') raw.known = await discoverClaudeModels(bin);
+      ({ models: raw.models, labels: raw.labels } = raw.known ?? await discoverAgyModels(bin));
     } else {
       raw.detail = 'No output from --version. ' + hint;
     }
@@ -266,10 +303,14 @@ function runAndCacheProbe(kind: HarnessKind, bin: string | null, key: string): P
 }
 
 function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): HarnessStatus {
-  const effort: ReasoningEffort = settings?.defaultEffort ?? 'high';
-  const discoveredDefault = raw.kind !== 'agy'
-    ? raw.discoveredDefaultModel
+  const configured = settings?.defaultModels?.[raw.kind] || 'default';
+  const effort = resolveEffort(raw.kind, configured, settings?.defaultEffort ?? 'high', raw.known);
+  const efforts = supportedEfforts(raw.kind, configured, raw.known);
+  const discoveredDefault = raw.known
+    ? raw.known.defaultModel
     : pickDefaultModelForEffort(raw.models, effort);
+  // Without a configured model AGY gets only the effort, so do not name a model of another effort.
+  const misleading = raw.kind === 'agy' && (agyModelEffort(discoveredDefault) ?? effort) !== effort;
   return {
     kind: raw.kind,
     available: raw.available,
@@ -277,7 +318,9 @@ function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): Harnes
     version: raw.version,
     models: raw.models,
     ...(raw.labels ? { modelLabels: raw.labels } : {}),
-    defaultModel: raw.available ? (settings?.defaultModels?.[raw.kind] || discoveredDefault) : '',
+    defaultEffort: (raw.kind === 'agy' && agyModelEffort(configured)) || (efforts.length ? effort : 'none'),
+    efforts,
+    defaultModel: raw.available ? (settings?.defaultModels?.[raw.kind] || (misleading ? '' : discoveredDefault)) : '',
     ...(raw.detail ? { detail: raw.detail } : {}),
   };
 }

@@ -16,7 +16,7 @@ import {
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { TargetGoalNotFoundError } from '../core/store.ts';
-import { detectHarnesses, harnessPath, resolveHarnessBin } from './detect.ts';
+import { agyModelEffort, detectHarnesses, harnessPath, resolveEffort, resolveHarnessBin } from './detect.ts';
 import {
   extractNativeSessionDigest, findAgySessionFile, findClaudeSessionFile, findCodexSessionFile, listNativeSessions,
 } from './native-sessions.ts';
@@ -213,8 +213,7 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
   const fullAccess = !planning && settings.permissionMode === 'full-access';
   const useModel = Boolean(model && model !== 'default');
   if (harness === 'agy') {
-    const modelHasEffortSuffix = useModel && /-(?:none|low|medium|high|xhigh|max)$/i.test(model);
-    const effortArgs = (!modelHasEffortSuffix || explicitEffort) ? ['--effort', effort] : [];
+    const effortArgs = (!agyModelEffort(model) || explicitEffort) ? ['--effort', effort] : [];
     const modeArgs = planning
       ? ['plan', '--sandbox', '--disable-slash-commands']
       : fullAccess
@@ -519,9 +518,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
     const point = applyAnswer ? applyAnswer() : current;
     const settings = store.getSettings();
-    const effort: ReasoningEffort = args.effort ?? settings.defaultEffort;
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
+    const effort = args.effort ?? resolveEffort(harness, model, settings.defaultEffort);
     const plan = planPointContext({
       goal, task, point, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
@@ -806,6 +805,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   private async planJson(harness: HarnessKind, prompt: string, cwd: string, timeoutMs: number, model?: string) {
     const settings = this.options.store.getSettings();
     if (this.shutdownPromise) throw new Error('Server is shutting down');
+    const plannerModel = model || settings.defaultModels[harness] || 'default';
     const result = await execute({
       harness, prompt, cwd, planning: { timeoutMs },
       onSpawn: child => {
@@ -813,8 +813,8 @@ export class HarnessRunner implements HarnessRunnerLike {
         child.once('close', () => this.plannerProcesses.delete(child));
         if (this.shutdownPromise) terminate(child, 'SIGKILL');
       },
-      model: model || settings.defaultModels[harness] || 'default',
-      effort: settings.defaultEffort, settings,
+      model: plannerModel,
+      effort: resolveEffort(harness, plannerModel, settings.defaultEffort), settings,
     });
     if (result.error) throw new Error(result.error);
     return extractJsonFromText(result.message);

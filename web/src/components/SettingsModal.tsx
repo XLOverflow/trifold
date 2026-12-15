@@ -66,6 +66,8 @@ export function SettingsModal({
   const settingsBusy = savingSettings || refreshingHealth;
   const defaultEffort: ReasoningEffort = health?.settings?.defaultEffort ?? 'high';
   const defaultModels = health?.settings?.defaultModels ?? {};
+  const effortLevels = REASONING_EFFORTS.filter(level => level !== 'max' || defaultEffort === level ||
+    harnesses.some(({ info }) => info?.available && info.efforts.includes(level)));
   const permissionMode: PermissionMode = health?.settings?.permissionMode ?? 'workspace-write';
   const modelHarnesses = harnesses.filter(({ kind, info }) => (info?.models?.length ?? 0) > 0 || Boolean(defaultModels[kind]));
   const goalDisabled = !goal || goal.archived || savingLimit;
@@ -192,7 +194,7 @@ export function SettingsModal({
         if (e.target === e.currentTarget) handleClose();
       }}
     >
-      <div className="tf-modal" style={{ maxWidth: 460 }}>
+      <div className="tf-modal" style={{ maxWidth: 540 }}>
         {/* Header */}
         <div
           style={{
@@ -290,13 +292,13 @@ export function SettingsModal({
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(4, 1fr)',
+                  gridTemplateColumns: `repeat(${effortLevels.length}, 1fr)`,
                   gap: 6,
                 }}
                 role="group"
                 aria-label="默认思考强度"
               >
-                {REASONING_EFFORTS.map((level) => {
+                {effortLevels.map((level) => {
                   const active = defaultEffort === level;
                   return (
                     <button
@@ -365,10 +367,19 @@ export function SettingsModal({
                   const current = defaultModels[kind] ?? '';
                   return (
                     <label key={kind} className="tf-settings-field" style={{ minWidth: 0 }}>
-                      <span className="tf-settings-label" style={{ fontSize: 'var(--text-caption)' }}>{label} 默认模型</span>
+                      <span className="tf-settings-label-row">
+                        <span className="tf-settings-label">{label}</span>
+                        {info?.available && (
+                          <span className="tf-mono" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
+                            实际强度 {info.defaultEffort}
+                          </span>
+                        )}
+                      </span>
                       <select
                         className="tf-select tf-mono"
                         style={{ width: '100%', minWidth: 0 }}
+                        aria-label={`${label} 默认模型`}
+                        title={`${label} 默认模型`}
                         disabled={settingsBusy}
                         value={current}
                         onChange={(e) =>

@@ -613,7 +613,8 @@ async function inspectPage(fixture, width, height) {
     const permGroup = dialog + ' [aria-label="执行权限"]';
     await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' [aria-label="默认思考强度"]') &&
       !!$(permGroup) && find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
-      $(inputSelector)?.value === '20' && !!find(dialog, '已派生 1 / 20'));
+      $(inputSelector)?.value === '20' && !!find(dialog, '已派生 1 / 20') &&
+      !!find(dialog + ' [aria-label="默认思考强度"] button', 'max') && !!find(dialog, '实际强度 medium'));
     await click(permGroup + ' button', '完全权限');
     await audit('permission mode full-access', () =>
       find(permGroup + ' button', '完全权限')?.getAttribute('aria-pressed') === 'true' &&
@@ -1000,7 +1001,8 @@ fi
   runner.detectHarnesses = async (_settings, opts) => ['codex', 'agy', 'claude'].map(kind => {
     const available = kind === 'codex' || opts?.forceRefresh === true;
     return {
-      kind, available, defaultModel: '', models: available ? ['default'] : [],
+      kind, available, defaultModel: '', defaultEffort: kind === 'codex' ? 'medium' : 'max',
+      efforts: kind === 'codex' ? ['low', 'medium'] : ['low', 'medium', 'high', 'xhigh', 'max'], models: available ? ['default'] : [],
       binaryPath: available ? join(home, 'local-harness-installation'.repeat(4), 'bin', kind) : null,
       version: available ? (kind === 'codex' ? '1.0' : '2.0') : null,
     };

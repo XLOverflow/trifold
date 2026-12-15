@@ -7,7 +7,7 @@ import fs, {
 import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -15,8 +15,9 @@ import { promisify } from 'node:util';
 import { zstdCompressSync } from 'node:zlib';
 import type {
   CommitOrganizedGoalsResult, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizeSessionItem, OrganizeSessionsPlan,
-  SessionEvent, SessionView,
+  SessionEvent, SessionView, ReasoningEffort,
 } from '../shared/types.ts';
+import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler } from '../server/src/api/router.ts';
 import { planPointContext } from '../server/src/core/context-compiler.ts';
 import { getReadyPoints } from '../server/src/core/graph.ts';
@@ -25,7 +26,7 @@ import { extractNativeSessionDigest, findCodexSessionFile } from '../server/src/
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin,
+  detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveEffort,
 } from '../server/src/harnesses/detect.ts';
 import {
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
@@ -308,7 +309,7 @@ test('Codex reads single-quoted TOML defaults and double-quoted profile models',
 model = "secondary"
 [profiles.empty]
 model = "" # use "default"`);
-  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'], labels: {} });
+  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'], efforts: {}, labels: {} });
 });
 
 test('common bin directories resolve both harnesses outside PATH', t => {
@@ -2048,12 +2049,57 @@ test('native batch failure rolls back earlier goals, staged logs and notificatio
   }
 });
 
-test('Claude Code models and names come from its CLI', async t => {
+test('the default effort follows what each model supports', async t => {
+  const { goalId, taskId, store, bin, runner, completed } = fixture(t);
+  isolateHome(t, store.dataDir);
+  mkdirSync(join(store.dataDir, '.codex'), { recursive: true });
+  const levels = (...efforts: string[]) => efforts.map(effort => ({ effort }));
+  writeFileSync(join(store.dataDir, '.codex/models_cache.json'), JSON.stringify({ models: [
+    { slug: 'model-deep', priority: 1, supported_reasoning_levels: levels('low', 'high', 'max', 'delegate') },
+    { slug: 'model-small', priority: 2, supported_reasoning_levels: levels('low', 'medium') },
+    { slug: 'model-broken', priority: 3, supported_reasoning_levels: [null, {}] },
+  ] }));
+  assert.equal(resolveEffort('codex', 'default', 'max'), 'max');
+  assert.equal(resolveEffort('codex', 'model-deep', 'xhigh'), 'high');
+  assert.equal(resolveEffort('codex', 'model-small', 'max'), 'medium');
+  assert.equal(resolveEffort('codex', 'model-broken', 'max'), 'xhigh');
+  assert.equal(resolveEffort('codex', 'unlisted', 'max'), 'xhigh');
+  assert.equal(resolveEffort('agy', 'model-low', 'high'), 'low');
+  assert.equal(resolveEffort('agy', 'model-max', 'high'), 'max');
+  assert.equal(resolveEffort('agy', 'default', 'max'), 'xhigh');
+  assert.equal(resolveEffort('agy', 'custom-agent', 'max'), 'xhigh');
+  assert.equal(resolveEffort('claude', 'default', 'max'), 'max');
+
+  // Health reports what a run will really use.
+  writeFileSync(bin, '#!/bin/sh\nif [ "$1" = models ]; then echo model-high; else echo 1.0; fi\n', { mode: 0o755 });
+  setEnv(t, 'TRIFOLD_AGY_BIN', bin);
+  const status = async () => Object.fromEntries((await runner.detectHarnesses(store.getSettings())).map(h => [h.kind, h]));
+  store.updateSettings({ defaultEffort: 'max', defaultModels: { codex: 'model-small', agy: 'model-low' } });
+  let { codex, agy } = await status();
+  assert.deepEqual([codex.defaultEffort, codex.efforts], ['medium', ['low', 'medium']]);
+  assert.deepEqual([agy.defaultEffort, agy.defaultModel], ['low', 'model-low']);
+  store.updateSettings({ defaultModels: { agy: 'model-none' } });
+  ({ agy } = await status());
+  assert.deepEqual([agy.defaultEffort, agy.efforts], ['none', []]);
+  store.updateSettings({ defaultModels: { agy: null } });
+  ({ agy } = await status());
+  assert.deepEqual([agy.defaultEffort, agy.defaultModel], ['xhigh', '']);
+
+  writeFileSync(bin, `#!/usr/bin/env node
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:process.argv.slice(2).join(' ')}}));
+`, { mode: 0o755 });
+  const p = store.createPoint({ goalId, taskId, title: 'C', prompt: 'Hi', harness: 'codex' }).point;
+  await runner.startPointRun({ pointId: p.id });
+  await completed;
+  assert.match(store.getPoint(p.id)!.conclusion!.summary, /model_reasoning_effort="medium"/);
+});
+
+test('Claude Code models, names and efforts come from its CLI', async t => {
   const { store, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
   isolateHome(t, store.dataDir);
   const models = [
-    { value: 'default', displayName: 'Default' },
-    { value: 'alias', displayName: 'Model 2' },
+    { value: 'default', displayName: 'Default', supportedEffortLevels: ['low'] },
+    { value: 'alias', displayName: 'Model 2', supportedEffortLevels: ['low', 'high', 'max', 'other'] },
     { value: 'old', displayName: 'Model 1' },
     null,
   ];
@@ -2064,15 +2110,24 @@ else process.stdin.once('data', data => {
   console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', response: { models: ${JSON.stringify(models)} } } }));
 });
 `, { mode: 0o755 });
-  const claude = async () => (await runner.detectHarnesses(store.getSettings())).find(h => h.kind === 'claude')!;
-  const auto = await claude();
+  const claude = async (model: string | null) => {
+    store.updateSettings({ defaultEffort: 'xhigh', defaultModels: { claude: model } });
+    return (await runner.detectHarnesses(store.getSettings())).find(h => h.kind === 'claude')!;
+  };
+  const auto = await claude(null);
   assert.deepEqual(auto.models, ['alias', 'old']);
   assert.deepEqual(auto.modelLabels, { alias: 'Model 2', old: 'Model 1' });
-  assert.equal(auto.defaultModel, '');
+  assert.deepEqual([auto.defaultModel, auto.defaultEffort], ['', 'xhigh']);
+  const alias = await claude('alias');
+  assert.deepEqual([alias.defaultEffort, alias.efforts], ['high', ['low', 'high', 'max']]);
+  const old = await claude('old');
+  assert.deepEqual([old.defaultEffort, old.efforts], ['none', []]);
+  // Runs use the same list.
+  assert.equal(resolveEffort('claude', 'alias', 'xhigh'), 'high');
 
   writeFileSync(bin, '#!/bin/sh\necho 1.0.1\n', { mode: 0o755 });
-  const silent = await claude();
-  assert.deepEqual([silent.available, silent.models], [true, []]);
+  const silent = await claude(null);
+  assert.deepEqual([silent.available, silent.models, silent.defaultEffort], [true, [], 'xhigh']);
 });
 
 test('every harness names the command or file in its tool call titles, and Codex notices are not errors', () => {
@@ -2086,6 +2141,106 @@ test('every harness names the command or file in its tool call titles, and Codex
     item: { type: 'mcp_tool_call', tool: 'search', arguments: { query: 'abc' } } }))), 'search: abc');
   const notice = parseCodexStreamLine(JSON.stringify({ type: 'item.completed', item: { type: 'error', message: 'plugin config skipped' } }));
   assert.equal(notice.events[0].kind, 'system');
+});
+
+test('each harness gets its own effort for default, explicit and planner runs', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t);
+  isolateHome(t, store.dataDir);
+  for (const key of ['TRIFOLD_AGY_BIN', 'TRIFOLD_CLAUDE_BIN']) setEnv(t, key, bin);
+  const log = join(store.dataDir, 'args.jsonl');
+  // One stub for all three: it records its arguments and replies in the format of the harness that called it.
+  writeFileSync(bin, `#!/usr/bin/env node
+const args = process.argv.slice(2), text = JSON.stringify({ summary: 'ok', ops: [] });
+require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+console.log(JSON.stringify(args[0] === 'exec' ? { type: 'item.completed', item: { type: 'agent_message', text } }
+  : args[0] === '-p' ? { type: 'result', is_error: false, result: text }
+  : { event: 'result', result: { status: 'SUCCESS', response: text } }));
+`, { mode: 0o755 });
+  const lastArgs = () => JSON.parse(readFileSync(log, 'utf8').trim().split('\n').at(-1)!) as string[];
+  const effortOf = (args: string[]) => args[0] === 'exec'
+    ? /model_reasoning_effort="(\w+)"/.exec(args.join(' '))![1] : args[args.indexOf('--effort') + 1];
+  const run = async (harness: HarnessKind, effort?: ReasoningEffort) => {
+    const { point } = store.createPoint({ goalId, taskId, title: harness, prompt: 'Hi', harness });
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => { publish(event); if (event.type === 'run.completed' && event.pointId === point.id) resolve(); };
+    });
+    const { run } = await runner.startPointRun({ pointId: point.id, effort });
+    await done;
+    assert.equal(store.getRun(run.id)!.error, null);
+    return effortOf(lastArgs());
+  };
+  const codexCache = (...efforts: string[]) => {
+    mkdirSync(join(store.dataDir, '.codex'), { recursive: true });
+    writeFileSync(join(store.dataDir, '.codex/config.toml'), 'model = "shared-name"');
+    writeFileSync(join(store.dataDir, '.codex/models_cache.json'), JSON.stringify({ models: [
+      { slug: 'shared-name', supported_reasoning_levels: efforts.map(effort => ({ effort })) },
+    ] }));
+  };
+
+  // Full access applies to workers only, so planners must still be limited.
+  store.updateSettings({ defaultEffort: 'max', permissionMode: 'full-access' });
+  const planner: Record<HarnessKind, (args: string[]) => boolean> = {
+    codex: args => args.includes('sandbox_mode="read-only"') && args.includes('--ephemeral'),
+    agy: args => args.includes('plan') && args.includes('--sandbox'),
+    claude: args => args[args.indexOf('--tools') + 1] === '' && args.join(' ').includes('"disableAllHooks":true'),
+  };
+  for (const [levels, codex] of [[['low'], 'low'], [['low', 'medium'], 'medium']] as const) {
+    codexCache(...levels);
+    // The same name in the Codex cache must not matter to Claude Code.
+    for (const model of [null, 'shared-name']) {
+      store.updateSettings({ defaultModels: { claude: model } });
+      const expected = { codex, agy: 'xhigh', claude: 'max' };
+      for (const harness of HARNESSES) {
+        assert.equal(await run(harness), expected[harness], `${harness} default`);
+        assert.equal(await run(harness, 'high'), 'high', `${harness} explicit`);
+        await runner.planGraph({ goalId, instruction: 'x', harness });
+        const args = lastArgs();
+        assert.equal(effortOf(args), expected[harness], `${harness} planner`);
+        assert.ok(planner[harness](args), `${harness} planner stays limited: ${args.join(' ')}`);
+        assert.ok(!/dangerously|bypassPermissions/.test(args.join(' ')), harness);
+      }
+    }
+  }
+});
+
+test('a cached Codex probe answers effort questions without reading its files again', async t => {
+  const { store, bin, runner } = fixture(t);
+  isolateHome(t, store.dataDir);
+  const home = join(store.dataDir, '.codex');
+  mkdirSync(home);
+  const cache = join(home, 'models_cache.json');
+  const write = (...efforts: string[]) => writeFileSync(cache, JSON.stringify({ models: [
+    { slug: 'model-one', supported_reasoning_levels: efforts.map(effort => ({ effort })) },
+  ] }));
+  writeFileSync(join(home, 'config.toml'), 'model = "model-one"');
+  write('low', 'medium');
+  let reads: string[] = [];
+  const { readFileSync: read } = fs;
+  t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof read>) => {
+    if (String(args[0]).startsWith(home)) reads.push(basename(String(args[0])));
+    return read(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const codex = async () => {
+    reads = [];
+    return (await runner.detectHarnesses(store.getSettings())).find(h => h.kind === 'codex')!;
+  };
+  setEnv(t, 'TRIFOLD_AGY_BIN', bin);
+  for (const available of [false, true]) {
+    writeFileSync(bin, available ? '#!/bin/sh\necho 1.0\n' : '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const cold = await codex();
+    assert.deepEqual([cold.available, cold.defaultEffort], [available, 'medium']);
+    assert.deepEqual(reads, ['config.toml', 'models_cache.json']);
+    store.updateSettings({ defaultEffort: available ? 'low' : 'high' });
+    assert.equal((await codex()).defaultEffort, available ? 'low' : 'medium');
+    assert.deepEqual(reads, []);
+  }
+  // A changed cache file still refreshes the result.
+  store.updateSettings({ defaultEffort: 'max' });
+  write('low', 'medium', 'high', 'max');
+  assert.deepEqual([(await codex()).defaultEffort, reads.length], ['max', 2]);
 });
 
 test('effort selection defaults to high and honors user settings and overrides', async t => {
