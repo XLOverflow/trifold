@@ -1862,8 +1862,9 @@ test('POST points accepts title-only or prompt-only briefs and rejects when both
   assert.equal(promptOnly.point.prompt, 'Investigate latency spike\nCompare p95 before and after.');
 });
 
-test('SSH connection test distinguishes a live master from settings without exposing SSH config', async t => {
-  const { store, request } = apiFixture(t);
+function sshApiFixture(t: TestContext, script: string) {
+  const setup = apiFixture(t);
+  const { store } = setup;
   const bin = join(store.dataDir, 'ssh');
   const previous = process.env.TRIFOLD_SSH_BIN;
   t.after(() => {
@@ -1871,7 +1872,45 @@ test('SSH connection test distinguishes a live master from settings without expo
     else process.env.TRIFOLD_SSH_BIN = previous;
   });
   process.env.TRIFOLD_SSH_BIN = bin;
-  writeFileSync(bin, `#!/bin/sh
+  writeFileSync(bin, '#!/bin/sh\n' + script, { mode: 0o755 });
+  return setup;
+}
+
+test('SSH directory browsing lists only direct folders, quotes paths and bounds output', async t => {
+  const { store, request } = sshApiFixture(t, `
+if [ "$6" = "broken" ]; then printf 'private output'; exit 0; fi
+test "$1 $2 $3 $4 $5 $6" = "-o BatchMode=yes -o ConnectTimeout=5 -- devbox" || exit 1
+export HOME="$(dirname "$0")"
+cd "$HOME" || exit 1
+printf 'welcome\\n'
+exec /bin/sh -c "$7"
+`);
+  const dir = "work '$(touch unexpected)";
+  const root = join(store.dataDir, dir);
+  mkdirSync(root);
+  for (const name of ['repo one', "a'b", '.hidden', 'bad\nname']) mkdirSync(join(root, name));
+  mkdirSync(join(root, 'repo one', 'nested'));
+  writeFileSync(join(root, 'file'), '');
+  const browse = (remoteCwd: string, status = 200, sshTarget = 'devbox') =>
+    request('POST', 'system/ssh-directories', { sshTarget, remoteCwd }, status);
+  await browse('~', 400, '-bad');
+  await browse('bad\npath', 400);
+  await browse('~/missing', 502);
+  assert.doesNotMatch((await browse('~', 502, 'broken')).error, /private output/);
+  const result = await browse('~/' + dir);
+  assert.equal(result.path, root);
+  assert.deepEqual(result.directories.sort(), ["a'b", 'repo one']);
+  assert.equal(result.truncated, false);
+  assert.equal(existsSync(join(store.dataDir, 'unexpected')), false);
+  assert.deepEqual((await browse(join(root, 'repo one', 'nested'))).directories, []);
+  for (let i = 0; i < 110; i++) mkdirSync(join(root, 'repo one', 'repo-' + i));
+  const large = await browse(join(root, 'repo one'));
+  assert.equal(large.directories.length, 100);
+  assert.equal(large.truncated, true);
+});
+
+test('SSH connection test distinguishes a live master from settings without exposing SSH config', async t => {
+  const { request } = sshApiFixture(t, `
 case " $* " in
   *" -G "*)
     case "$*" in
@@ -1885,7 +1924,7 @@ case " $* " in
   *unreachable*) echo 'Connection refused' >&2; exit 255 ;;
   *) echo /srv/repo ;;
 esac
-`, { mode: 0o755 });
+`);
   const probe = (sshTarget: string) => request('POST', 'system/test-ssh', { sshTarget, remoteCwd: '/srv/repo' });
   for (const [host, expected] of Object.entries({
     live: 'available', idle: 'configured', off: 'disabled', 'no-path': 'disabled',

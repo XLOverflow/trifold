@@ -22,6 +22,7 @@ import type {
   ReasoningEffort,
   Run,
   SessionView,
+  SshDirectoryListing,
   SshHostEntry,
   SshTestResult,
   Task,
@@ -114,6 +115,13 @@ export function pickDirectory(
 
 export function fetchSshHosts(): Promise<{ hosts: SshHostEntry[] }> {
   return requestJson<{ hosts: SshHostEntry[] }>('/api/system/ssh-hosts');
+}
+
+export function fetchSshDirectories(body: GoalRemoteConfig): Promise<SshDirectoryListing> {
+  return requestJson<SshDirectoryListing>('/api/system/ssh-directories', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
 }
 
 export function testSshConnection(body: GoalRemoteConfig): Promise<SshTestResult> {

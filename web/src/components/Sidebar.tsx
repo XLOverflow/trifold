@@ -38,6 +38,7 @@ import {
 } from '../lib/api.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
 import type { SettingsTab } from './SettingsModal.tsx';
+import { SshDirectoryField } from './SshDirectoryField.tsx';
 
 interface SidebarProps {
   open: boolean;
@@ -126,6 +127,7 @@ function SshConnectionTest({ sshTarget, remoteCwd }: GoalRemoteConfig) {
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<SshTestResult | null>(null);
   const [copyLabel, setCopyLabel] = useState('复制配置');
+  const slow = result?.ok && result.latencyMs >= 1_000;
 
   async function testConnection() {
     setTesting(true);
@@ -161,14 +163,16 @@ function SshConnectionTest({ sshTarget, remoteCwd }: GoalRemoteConfig) {
         )}
       </div>
       {result && !result.ok && <div style={{ color: 'var(--color-danger)' }}>{result.error}</div>}
-      {result?.reuse === 'available' && (result.latencyMs >= 1000
-        ? '主连接可用。本次较慢，可再测一次对比。' : '主连接可用')}
+      {result?.reuse === 'available' && '主连接可用'}
       {result?.reuse === 'configured' && '已配置复用，未确认主连接。请检查 ControlPath 目录和权限。'}
       {result?.reuse === 'unknown' && '无法检测 SSH 复用配置。'}
-      {result?.reuse === 'disabled' && (
+      {slow && <div>本次较慢，建议再测一次对比耗时。</div>}
+      {(result?.reuse === 'disabled' || slow) && (
         <details style={{ marginTop: 4 }}>
-          <summary style={{ cursor: 'pointer' }}>未启用自动复用 · 查看配置</summary>
-          将以下选项放在 ~/.ssh/config 对应 Host 段开头，再测试两次对比耗时。
+          <summary style={{ cursor: 'pointer' }}>
+            {result.reuse === 'disabled' ? '未启用自动复用 · 查看配置' : '对照复用配置'}
+          </summary>
+          若未启用，将以下选项放在 ~/.ssh/config 对应 Host 段开头。已启用则无需重复添加。
           <pre className="tf-mono" style={{ whiteSpace: 'pre-wrap', userSelect: 'text', margin: '4px 0' }}>
             {reuseConfig}
           </pre>
@@ -687,15 +691,8 @@ export function Sidebar({
                         )}
                       </div>
                     )}
-                    <input
-                      className="tf-input tf-mono"
-                      style={{ fontSize: 'var(--text-caption)' }}
-                      placeholder="远端目录 (/path/to/repo)"
-                      aria-label="远端目录"
-                      value={goalRemoteCwd}
-                      onChange={(e) => setGoalRemoteCwd(e.target.value)}
-                      required
-                    />
+                    <SshDirectoryField goals={goals} sshTarget={goalSshTarget.trim()}
+                      remoteCwd={goalRemoteCwd} onChange={setGoalRemoteCwd} />
                     <SshConnectionTest
                       key={JSON.stringify([goalSshTarget, goalRemoteCwd])}
                       sshTarget={goalSshTarget.trim()}
@@ -912,15 +909,8 @@ export function Sidebar({
                                 )}
                               </div>
                             )}
-                            <input
-                              className="tf-input tf-mono"
-                              style={{ fontSize: 'var(--text-caption)' }}
-                              placeholder="远端目录 (/path/to/repo)"
-                              aria-label="远端目录"
-                              value={editGoalRemoteCwd}
-                              onChange={(e) => setEditGoalRemoteCwd(e.target.value)}
-                              required
-                            />
+                            <SshDirectoryField goals={goals} sshTarget={editGoalSshTarget.trim()}
+                              remoteCwd={editGoalRemoteCwd} onChange={setEditGoalRemoteCwd} />
                             <SshConnectionTest
                               key={JSON.stringify([editGoalSshTarget, editGoalRemoteCwd])}
                               sshTarget={editGoalSshTarget.trim()}

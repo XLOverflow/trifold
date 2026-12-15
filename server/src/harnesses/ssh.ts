@@ -3,7 +3,7 @@ import { globSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import type { GoalRemoteConfig, SshHostEntry, SshTestResult } from '../../../shared/types.ts';
+import type { GoalRemoteConfig, SshDirectoryListing, SshHostEntry, SshTestResult } from '../../../shared/types.ts';
 
 export class InvalidRemoteConfigError extends Error {}
 
@@ -21,6 +21,10 @@ function sshPath(): string {
     '/usr/local/bin',
   ].filter(Boolean);
   return [...new Set(dirs)].join(delimiter);
+}
+
+function validRemotePath(path: string) {
+  return path.length <= MAX_REMOTE_CWD_LEN && !/[\0\r\n]/.test(path) && path.trimEnd() === path;
 }
 
 export function normalizeGoalRemote(input: unknown): GoalRemoteConfig | null {
@@ -43,7 +47,7 @@ export function normalizeGoalRemote(input: unknown): GoalRemoteConfig | null {
   if (!remoteCwd) {
     throw new InvalidRemoteConfigError('remote.remoteCwd is required');
   }
-  if (remoteCwd.length > MAX_REMOTE_CWD_LEN || /[\0\r\n]/.test(remoteCwd)) {
+  if (!validRemotePath(remoteCwd)) {
     throw new InvalidRemoteConfigError('remote.remoteCwd must be a single-line path up to 1024 characters');
   }
   return { sshTarget, remoteCwd };
@@ -187,6 +191,51 @@ function runSsh(bin: string, args: string[], timeout: number) {
   });
 }
 
+function sshArgs(remote: GoalRemoteConfig) {
+  return ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', remote.sshTarget];
+}
+
+export class SshDirectoryError extends Error {}
+
+const DIRECTORY_LIMIT = 100;
+// NUL framing keeps login banners and names containing newlines out of the path list.
+const listDirectories = String.raw`
+  [ -r . ] && [ -x . ] || exit 1
+  printf '\000%s\000' "$PWD"
+  n=0
+  for dir in */; do
+    [ -d "$dir" ] || continue
+    printf '%s\000' "$dir"
+    n=$((n+1))
+    [ "$n" -gt ${DIRECTORY_LIMIT} ] && break
+  done
+  exit 0
+`;
+
+export async function listSshDirectories(input: unknown): Promise<SshDirectoryListing> {
+  const remote = normalizeGoalRemote(input);
+  if (!remote) throw new InvalidRemoteConfigError('SSH workspace required');
+  const bin = process.env.TRIFOLD_SSH_BIN?.trim() || 'ssh';
+  const command = `${formatRemoteCd(remote.remoteCwd)} && sh -c ${shellSingleQuote(listDirectories)}`;
+  let stdout: string;
+  try {
+    ({ stdout } = await runSsh(bin, [...sshArgs(remote), command], DEFAULT_SSH_TIMEOUT_MS));
+  } catch (err) {
+    if ((err as { killed?: boolean }).killed) throw new SshDirectoryError('SSH 目录读取超时，请重试。');
+    throw new SshDirectoryError('无法浏览远端目录，请检查 SSH 连接、路径和读取权限。');
+  }
+  const [, path, ...entries] = stdout.split('\0');
+  if (!path?.startsWith('/') || !validRemotePath(path) || entries.pop() !== '' ||
+      entries.some(entry => !/^[^./][^/]*\/$/.test(entry))) {
+    throw new SshDirectoryError('无法识别远端目录，请手动输入路径。');
+  }
+  const prefix = path === '/' ? path : path + '/';
+  const directories = entries.slice(0, DIRECTORY_LIMIT)
+    .map(entry => entry.slice(0, -1))
+    .filter(name => validRemotePath(prefix + name));
+  return { path, directories, truncated: entries.length > DIRECTORY_LIMIT };
+}
+
 async function diagnoseReuse(bin: string, args: string[]): Promise<NonNullable<SshTestResult['reuse']>> {
   const probeTimeout = 1_500;
   // A successful directory check must not depend on support for OpenSSH diagnostics.
@@ -214,7 +263,7 @@ export async function testSshWorkspace(
   const timeout = opts?.timeoutMs ?? DEFAULT_SSH_TIMEOUT_MS;
   const started = performance.now();
   const remoteCmd = `${formatRemoteCd(remote.remoteCwd)} && pwd`;
-  const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', remote.sshTarget];
+  const args = sshArgs(remote);
   const elapsed = () => Math.round(performance.now() - started);
   let stdout: string;
   try {

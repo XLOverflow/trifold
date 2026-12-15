@@ -41,6 +41,12 @@ export interface SshHostEntry {
   user?: string;
 }
 
+export interface SshDirectoryListing {
+  path: string;
+  directories: string[];
+  truncated: boolean;
+}
+
 export interface SshTestResult {
   ok: boolean;
   sshTarget: string;

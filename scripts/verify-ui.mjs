@@ -534,7 +534,15 @@ async function inspectPage(fixture, width, height) {
       !!$(newGoalForm + ' input[aria-label="远端目录"]'));
     setVal($(newGoalForm + ' input[placeholder="目标标题（必填）"]'), 'Remote SSH Box');
     choose(newGoalForm + ' select[aria-label="SSH 目标"]', 'devbox');
-    setVal($(newGoalForm + ' input[aria-label="远端目录"]'), '/srv/repo');
+    const directory = () => $(newGoalForm + ' input[aria-label="远端目录"]');
+    const browse = action('浏览远端目录');
+    await click(browse);
+    await audit('browse SSH home', () => !!find(newGoalForm + ' button', 'repo/'));
+    await click(newGoalForm + ' button', 'repo/');
+    await audit('browse SSH child', () => !!find(newGoalForm, '/srv/repo'));
+    check(!directory().value, 'browsing should not change the draft');
+    await click(newGoalForm + ' button', '选择此目录');
+    await audit('pick SSH directory', () => directory().value === '/srv/repo');
     await click(newGoalForm + ' button', '测试连接');
     await audit('ssh connection tested', () => !!find(newGoalForm, '已连通') && !!find(newGoalForm, '未启用自动复用'));
     await click(newGoalForm + ' summary', '未启用自动复用');
@@ -542,11 +550,44 @@ async function inspectPage(fixture, width, height) {
       !!find(newGoalForm + ' button', '复制配置'));
     setVal($(newGoalForm + ' input[aria-label="远端目录"]'), '/srv/repo/');
     await audit('ssh diagnostics reset', () => !find(newGoalForm, '已连通'));
+    const { fetch } = window;
+    try {
+      for (const latencyMs of [999, 1000]) {
+        window.fetch = (url, init) => url === '/api/system/test-ssh'
+          ? Promise.resolve(Response.json({ ...JSON.parse(init.body), ok: true, reuse: 'available', latencyMs }))
+          : fetch(url, init);
+        await click(newGoalForm + ' button', '测试连接');
+        await audit(`ssh master available at ${latencyMs}ms`, () => !!find(newGoalForm, `${latencyMs}ms`) &&
+          !!find(newGoalForm, '主连接可用'));
+        check(!find(newGoalForm, '未启用自动复用'), 'live master reported as disabled');
+        check(!!$(newGoalForm + ' summary') === (latencyMs === 1000), 'unexpected SSH configuration guidance');
+      }
+      await click(newGoalForm + ' summary', '复用配置');
+      await audit('slow ssh guidance', () => !!find(newGoalForm, '再测一次') &&
+        !!find(newGoalForm + ' pre', 'ControlPersist 5m') && visible(find(newGoalForm + ' button', '复制配置')));
+    } finally { window.fetch = fetch; }
     setVal($(newGoalForm + ' input[aria-label="远端目录"]'), '/srv/repo');
     await click(newGoalForm + ' button[type="submit"]', '创建');
     await audit('remote ssh goal created', () => !$(newGoalForm) &&
       !!$(nav + ' [aria-label="远端 SSH 目标"]') &&
       (mobile || !!find('.tf-topbar', 'SSH · devbox:/srv/repo')));
+    await openSidebar();
+    await click(action('新建目标'));
+    await click(newGoalForm + ' [role="tab"]', '远端 SSH');
+    choose(newGoalForm + ' select[aria-label="SSH 目标"]', 'devbox');
+    await audit('reuse SSH directory in new draft', () => !directory()?.value &&
+      directory()?.list?.options[0]?.value === '/srv/repo');
+    await click(newGoalForm + ' button', '取消');
+    await click(action('编辑目标'));
+    await audit('saved SSH directories', () => directory()?.list?.options[0]?.value === '/srv/repo');
+    await click(browse);
+    await audit('edit SSH directory', () => !!find(newGoalForm + ' button', '上一级'));
+    await click(newGoalForm + ' button', '上一级');
+    await audit('browse SSH parent', () => !!find(newGoalForm + ' button', 'repo/'));
+    choose(newGoalForm + ' select[aria-label="SSH 目标"]', 'other');
+    await audit('SSH suggestions isolated by target', () => !directory().list?.options.length &&
+      !find(newGoalForm + ' button', '选择此目录'));
+    await click(newGoalForm + ' button', '取消');
     await click(action('删除目标'));
     await click('.tf-sidebar section[aria-label="目标列表"] button.tf-btn-danger', '删除');
     await audit('remote ssh goal deleted', () => !$(nav + ' [aria-label="远端 SSH 目标"]') && cards() === fixture.count);
@@ -993,13 +1034,19 @@ async function verifyViewport({ send, navigate }, home, width, height, report) {
 if [ "$1" = "-G" ]; then
   echo "controlmaster false"
   echo "controlpersist no"
+elif [ "$7" != "cd -- '/srv/repo' && pwd" ]; then
+  case "$7" in
+    "cd -- ~ && "*|"cd -- '/srv' && "*) printf '\\000/srv\\000repo/\\000very-long-directory-name-that-would-overflow-the-sidebar/\\000' ;;
+    "cd -- '/srv/repo' && "*) printf '\\000/srv/repo\\000' ;;
+    *) exit 1 ;;
+  esac
 else
   echo "/srv/repo"
 fi
 `, { mode: 0o755 });
   process.env.TRIFOLD_SSH_BIN = fakeSsh;
   mkdirSync(join(home, '.ssh'), { recursive: true });
-  writeFileSync(join(home, '.ssh', 'config'), 'Host devbox\n  HostName 10.0.0.8\n  User dev\n');
+  writeFileSync(join(home, '.ssh', 'config'), 'Host devbox\n  HostName 10.0.0.8\n  User dev\nHost other\n');
   const app = startServer({ host, port: 0, dataDir, seed: false });
   const { server, store, runner } = app;
   // Health discovery must not execute the operator's installed CLIs or read their settings.

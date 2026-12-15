@@ -36,7 +36,9 @@ import {
 import {
   type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
-import { listSshHosts, normalizeGoalRemote, sameGoalRemote, testSshWorkspace } from '../harnesses/ssh.ts';
+import {
+  listSshDirectories, listSshHosts, normalizeGoalRemote, sameGoalRemote, SshDirectoryError, testSshWorkspace,
+} from '../harnesses/ssh.ts';
 
 export interface PickDirectoryResult {
   path: string | null;
@@ -467,6 +469,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       if (method === 'GET' && pathname === '/api/system/ssh-hosts') {
         const lister = deps.listSshHosts ?? (() => listSshHosts());
         sendJson(res, 200, { hosts: lister() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/system/ssh-directories') {
+        sendJson(res, 200, await listSshDirectories(await readJsonBody(req)));
         return;
       }
 
@@ -1178,7 +1185,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       if (err instanceof InvalidRequestError || err instanceof InvalidEdgeEndpointError ||
           err instanceof InvalidTargetTaskError || err instanceof InvalidNativeSessionError ||
           err instanceof InvalidRemoteConfigError) return sendError(res, 400, message);
-      if (err instanceof SessionPlannerError || err instanceof SshPrecheckError) return sendError(res, 502, message);
+      if (err instanceof SessionPlannerError || err instanceof SshPrecheckError ||
+          err instanceof SshDirectoryError) return sendError(res, 502, message);
       const conflict = err instanceof EdgeConflictError || err instanceof WorkerConflictError || err instanceof PointRunConflictError;
       sendError(res, conflict ? 409 : 500, message);
     }
