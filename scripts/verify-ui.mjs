@@ -317,6 +317,11 @@ async function inspectPage(fixture, width, height) {
     if ($(nav).dataset.open === 'true') await click('[aria-label="关闭侧边栏"]');
     await wait(() => $(nav).getBoundingClientRect().right <= 0, 'mobile sidebar closed');
   }
+  async function goal(title) {
+    await openSidebar();
+    await click(`${nav} button[title="${title}"]`);
+    await closeSidebar();
+  }
   const closeDrawer = () => click('[aria-label="关闭探索点面板"]');
   async function scenario(name, run) {
     state = name;
@@ -348,6 +353,37 @@ async function inspectPage(fixture, width, height) {
     await click(toggle);
     await audit('readable graph');
     check(zoom() >= 85, `canvas zoom=${zoom}% after restoring readable mode`);
+  });
+
+  await scenario('canvas position per goal', async () => {
+    const main = $(nav + ' button[aria-current="true"]').title;
+    const transform = () => $('.tf-canvas-viewport > div').style.transform;
+    const visit = async title => {
+      await goal(title);
+      await audit('canvas: ' + title, () => title === main
+        ? cards() === fixture.count
+        : !!find('.tf-workspace-body', 'Backlog'));
+    };
+    const initial = transform();
+    await click('[aria-label="放大画布"]');
+    const zoomed = transform();
+    check(zoomed !== initial, 'zoom button did not change the canvas');
+    $('.tf-canvas-viewport').dispatchEvent(new WheelEvent('wheel', { deltaX: 73, deltaY: 41 }));
+    await frame();
+    const first = transform();
+    check(first !== zoomed, 'wheel did not pan the canvas');
+    await visit(fixture.target.title);
+    check(transform() !== first, 'new goal inherited the previous viewport');
+    await click('[aria-label="缩小画布"]');
+    const second = transform();
+    await visit(main);
+    check(transform() === first, `expected ${first}, got ${transform()}`);
+    await visit(fixture.target.title);
+    check(transform() === second, `expected ${second}, got ${transform()}`);
+    await visit(main);
+    await click(toggle);
+    if (zoom() < 85) await click(toggle);
+    check(transform() === initial, `manual fit did not restore ${initial}, got ${transform()}`);
   });
 
   await scenario('goal deletion', async () => {
@@ -789,11 +825,6 @@ async function inspectPage(fixture, width, height) {
     const { fetch } = window;
     const reply = Promise.withResolvers();
     window.fetch = (url, init) => /\/plan$/.test(url) ? reply.promise : fetch(url, init);
-    const goal = async title => {
-      await openSidebar();
-      await click(`${nav} button[title="${title}"]`);
-      await closeSidebar();
-    };
     const preview = '[aria-label="图谱改动预览"]';
     const main = $(nav + ' button[aria-current="true"]').title;
     try {
