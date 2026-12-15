@@ -14,7 +14,7 @@ import {
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { TargetGoalNotFoundError } from '../core/store.ts';
-import { detectHarnesses, harnessPath, resolveAgyBin, resolveCodexBin } from './detect.ts';
+import { agyModelEffort, detectHarnesses, harnessPath, resolveAgyBin, resolveCodexBin, resolveEffort } from './detect.ts';
 import { extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, listNativeSessions } from './native-sessions.ts';
 import {
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine,
@@ -121,8 +121,7 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
   const { harness, model, effort, explicitEffort, prompt, resumeId, forkId, cwd, planning } = args;
   const useModel = Boolean(model && model !== 'default');
   if (harness === 'agy') {
-    const modelHasEffortSuffix = useModel && /-(?:none|low|medium|high|xhigh|max)$/i.test(model);
-    const effortArgs = (!modelHasEffortSuffix || explicitEffort) ? ['--effort', effort] : [];
+    const effortArgs = (!agyModelEffort(model) || explicitEffort) ? ['--effort', effort] : [];
     return ['--output-format', 'stream-json', ...(useModel ? ['--model', model] : []), ...effortArgs, '--mode',
       ...(planning ? ['plan', '--sandbox', '--disable-slash-commands'] : ['auto', '--dangerously-skip-permissions']),
       ...(resumeId ? ['--conversation', resumeId] : []), '-p=' + prompt];
@@ -325,9 +324,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     const harness = args.harness ?? point.harness;
     if (harness !== 'codex' && harness !== 'agy') throw new Error('Invalid harness');
     const settings = store.getSettings();
-    const effort: ReasoningEffort = args.effort ?? settings.defaultEffort;
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
+    const effort = args.effort ?? resolveEffort(harness, model, settings.defaultEffort);
     const plan = planPointContext({
       goal, task, point, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
@@ -546,10 +545,11 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   private async planJson(harness: HarnessKind, prompt: string, cwd: string, timeoutMs: number, model?: string) {
     const settings = this.options.store.getSettings();
+    const plannerModel = model || settings.defaultModels[harness] || 'default';
     const result = await execute({
       harness, prompt, cwd, planning: { timeoutMs },
-      model: model || settings.defaultModels[harness] || 'default',
-      effort: settings.defaultEffort,
+      model: plannerModel,
+      effort: resolveEffort(harness, plannerModel, settings.defaultEffort),
     });
     if (result.error) throw new Error(result.error);
     return extractJsonFromText(result.message);

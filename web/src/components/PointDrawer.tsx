@@ -561,7 +561,7 @@ export function PointDrawer({
             aria-label="选择模型"
           >
             <option value="">
-              默认 ({defaultEffort}
+              默认 ({harnessInfo?.defaultEffort ?? defaultEffort}
               {harnessInfo?.defaultModel ? ` · ${harnessInfo.defaultModel}` : ''})
             </option>
             {modelOptions.map((m) => (

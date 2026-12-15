@@ -510,7 +510,8 @@ async function inspectPage(fixture, width, height) {
     await click('.tf-sidebar button[aria-label="打开设置"]');
     const inputSelector = dialog + ' input[aria-label="Agent 自动派生上限"]';
     await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' [aria-label="默认思考强度"]') &&
-      $(inputSelector)?.value === '4' && !!find(dialog, '已派生 1 / 4'));
+      $(inputSelector)?.value === '4' && !!find(dialog, '已派生 1 / 4') &&
+      !!find(dialog + ' [aria-label="默认思考强度"] button', 'max') && !!find(dialog, '实际强度 medium'));
     const input = $(inputSelector);
     input.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true }));
     await audit('wheel quota', () => $(inputSelector)?.value === '5' && !!find(dialog, '已派生 1 / 5'));
@@ -789,7 +790,8 @@ async function verifyViewport({ send, navigate }, home, width, height, report) {
   runner.detectHarnesses = async (_settings, opts) => ['codex', 'agy'].map(kind => {
     const available = kind === 'codex' || opts?.forceRefresh === true;
     return {
-      kind, available, defaultModel: '', models: available ? ['default'] : [],
+      kind, available, defaultModel: '', defaultEffort: kind === 'codex' ? 'medium' : 'max',
+      efforts: kind === 'codex' ? ['low', 'medium'] : ['low', 'medium', 'high', 'xhigh', 'max'], models: available ? ['default'] : [],
       binaryPath: available ? join(home, 'local-harness-installation'.repeat(4), 'bin', kind) : null,
       version: available ? (kind === 'codex' ? '1.0' : '2.0') : null,
     };

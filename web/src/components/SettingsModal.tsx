@@ -57,6 +57,8 @@ export function SettingsModal({
   const settingsBusy = savingSettings || refreshingHealth;
   const defaultEffort: ReasoningEffort = health?.settings?.defaultEffort ?? 'high';
   const defaultModels = health?.settings?.defaultModels ?? {};
+  const effortLevels = REASONING_EFFORTS.filter(level => level !== 'max' || defaultEffort === level ||
+    harnesses.some(({ info }) => info?.available && info.efforts.includes(level)));
   const goalDisabled = !goal || goal.archived || savingLimit;
 
   useEffect(() => {
@@ -282,13 +284,13 @@ export function SettingsModal({
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(4, 1fr)',
+                  gridTemplateColumns: `repeat(${effortLevels.length}, 1fr)`,
                   gap: 6,
                 }}
                 role="group"
                 aria-label="默认思考强度"
               >
-                {REASONING_EFFORTS.map((level) => {
+                {effortLevels.map((level) => {
                   const active = defaultEffort === level;
                   return (
                     <button
@@ -313,7 +315,14 @@ export function SettingsModal({
               if (!models.length && !current) return null;
               return (
                 <label key={kind} className="tf-settings-field">
-                  <span className="tf-settings-label">{label} 默认模型</span>
+                  <span className="tf-settings-label-row">
+                    <span className="tf-settings-label">{label} 默认模型</span>
+                    {info?.available && (
+                      <span className="tf-mono" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
+                        实际强度 {info.defaultEffort}
+                      </span>
+                    )}
+                  </span>
                   <select
                     className="tf-select tf-mono"
                     disabled={settingsBusy}
