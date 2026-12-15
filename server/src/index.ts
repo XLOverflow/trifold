@@ -1,5 +1,6 @@
 import http from 'node:http';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { TrifoldEventBus } from './core/events.ts';
 import { TrifoldStore } from './core/store.ts';
 import { HarnessRunner } from './harnesses/runner.ts';
@@ -47,7 +48,7 @@ export function startServer(options?: { port?: number; host?: string; dataDir?: 
   return { server, store, eventBus, runner, apiUrl };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { server, apiUrl, store, runner } = startServer();
   server.listen(PORT, HOST, () => {
     console.log(`[trifold] listening on ${apiUrl}`);
