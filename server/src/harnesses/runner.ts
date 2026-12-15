@@ -215,7 +215,9 @@ function terminate(child: ChildProcess, signal: NodeJS.Signals) {
   if (processGroups && child.pid) {
     try { process.kill(-child.pid, signal); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      // ESRCH: group already gone. EPERM: macOS reports this for a group that only holds a zombie leader.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ESRCH' && code !== 'EPERM') throw error;
     }
   } else child.kill(signal);
 }
@@ -297,6 +299,8 @@ async function execute(
 export class HarnessRunner implements HarnessRunnerLike {
   private readonly options: RunnerOptions;
   private readonly activeProcesses = new Map<string, Active>();
+  private readonly plannerProcesses = new Set<ChildProcess>();
+  private shutdownPromise: Promise<void> | undefined;
 
   constructor(options: RunnerOptions) {
     this.options = options;
@@ -332,6 +336,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const { pointId, mode = 'auto', inheritFromPointId, inheritStrategy, extraInstruction } = args;
     const point = store.getPoint(pointId);
     if (!point) throw new Error('Point not found');
+    if (this.shutdownPromise) throw new Error('Server is shutting down');
     if (this.activeProcesses.has(pointId) || point.status === 'running') throw new Error('Point is already running');
     const { goalId } = point;
     const goal = store.getGoal(goalId), task = store.getTask(point.taskId);
@@ -392,6 +397,8 @@ export class HarnessRunner implements HarnessRunnerLike {
           active = { child, pointId, runId: run.id, stopping: false, finished: Promise.resolve() };
           this.activeProcesses.set(pointId, active);
         } else active.child = child;
+        // A compatibility retry can respawn after a stop was requested; it must not outlive that stop.
+        if (active.stopping) terminate(child, 'SIGKILL');
         run = store.updateRun(run.id, { pid: child.pid ?? null })!;
       },
       onSession: nativeSessionId => {
@@ -420,6 +427,8 @@ export class HarnessRunner implements HarnessRunnerLike {
             if (value !== undefined) usage[key] = Math.max(0, value - baseline[key]);
           }
         }
+        // The leader is gone, but a tool child in its group may not be: clean the group before `finish` releases it.
+        if (active) terminate(active.child, 'SIGKILL');
         this.finish(run, point, result, active?.stopping ?? false);
       })
       .catch(error => console.error('Failed to finalize run', run.id, error));
@@ -476,22 +485,49 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (pointDone) void this.maybeAutoAdvance(goalId);
   }
 
-  async stopPointRun(pointId: string) {
-    const active = this.activeProcesses.get(pointId);
-    if (active && !active.stopping) {
+  private async stopActive(active: Active) {
+    if (!active.stopping) {
       active.stopping = true;
       terminate(active.child, 'SIGTERM');
       const timer = setTimeout(() => terminate(active.child, 'SIGKILL'), 3000);
       try { await active.finished; }
       finally { clearTimeout(timer); }
-    } else if (active) await active.finished;
+    } else await active.finished;
+  }
+
+  async stopPointRun(pointId: string) {
+    const active = this.activeProcesses.get(pointId);
+    if (active) await this.stopActive(active);
     return this.options.store.getPoint(pointId);
+  }
+
+  /** Refuse new work, then stop every live worker and planner. Idempotent; resolves once all runs are finalized. */
+  shutdown(): Promise<void> {
+    this.shutdownPromise ??= (async () => {
+      const actives = [...this.activeProcesses.values()];
+      for (const active of actives) {
+        const run = this.options.store.getRun(active.runId);
+        if (run) this.append(run, {
+          timestamp: now(), kind: 'system', title: 'Server shutting down',
+          text: 'Trifold is exiting; this run was stopped and the Point can be run again.', status: 'ok',
+        });
+      }
+      for (const child of this.plannerProcesses) terminate(child, 'SIGKILL');
+      await Promise.all(actives.map(active => this.stopActive(active)));
+    })();
+    return this.shutdownPromise;
+  }
+
+  /** Synchronous last resort on process exit: SIGKILL every worker and planner group. */
+  killAllNow() {
+    for (const { child } of this.activeProcesses.values()) terminate(child, 'SIGKILL');
+    for (const child of this.plannerProcesses) terminate(child, 'SIGKILL');
   }
 
   async maybeAutoAdvance(goalId: string): Promise<{ startedRuns: Run[]; pausedReason?: string }> {
     const { store } = this.options;
     try {
-      if (!store.getGoal(goalId)?.autoAdvance) return { startedRuns: [] };
+      if (this.shutdownPromise || !store.getGoal(goalId)?.autoAdvance) return { startedRuns: [] };
       const points = store.listPoints(goalId);
       const pointsById = new Map(points.map(p => [p.id, p]));
       const edges = store.listEdges(goalId);
@@ -560,8 +596,14 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   private async planJson(harness: HarnessKind, prompt: string, cwd: string, timeoutMs: number, model?: string) {
     const settings = this.options.store.getSettings();
+    if (this.shutdownPromise) throw new Error('Server is shutting down');
     const result = await execute({
       harness, prompt, cwd, planning: { timeoutMs },
+      onSpawn: child => {
+        this.plannerProcesses.add(child);
+        child.once('close', () => this.plannerProcesses.delete(child));
+        if (this.shutdownPromise) terminate(child, 'SIGKILL');
+      },
       model: model || settings.defaultModels[harness] || 'default',
       effort: settings.defaultEffort,
     });
