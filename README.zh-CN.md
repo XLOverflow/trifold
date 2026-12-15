@@ -9,7 +9,7 @@
 
 **线性会话（Chat）是为人类的“单线程口语交流”设计的 UI，却成了 AI 推进复杂工作的最大瓶颈。**
 
-一张可并行、可溯源的任务图（本质是组织 token），能够把割裂的对话重组成可协同的执行拓扑：独立分支并发探索，顺序步骤复用 **KV Cache** 前缀，跨分支通过 `read-session` 直读上游原始会话。Trifold 直接编排本机主流 Agent CLI，将它们接入同一张本地 **目标（Goal）→ 任务（Task）→ 探索点（Point）** 活图（当前原生支持 **Codex** 与 **Antigravity**，后续持续扩展至 Claude Code、Cursor 等主流 Agent）：Agent 作为整体推进任务，人类在任意探索点检视细节并锁定关键决策。
+一张可并行、可溯源的任务图（本质是组织 token），能够把割裂的对话重组成可协同的执行拓扑：独立分支并发探索，顺序步骤复用 **KV Cache** 前缀，跨分支通过 `read-session` 直读上游原始会话。Trifold 直接编排本机主流 Agent CLI，将它们接入同一张本地 **目标（Goal）→ 任务（Task）→ 探索点（Point）** 活图（当前原生支持 **Codex**、**Antigravity** 与 **Claude Code**，后续持续扩展至 Cursor 等主流 Agent）：Agent 作为整体推进任务，人类在任意探索点检视细节并锁定关键决策。
 
 ![Billing v2 演示：查看迁移手册，跳转到 Antigravity 的压测会话，再修改 Codex 的审查要求](./docs/assets/trifold-demo.gif)
 
@@ -31,7 +31,7 @@
 
 ### 上下文组织：按需复用缓存或跨点取证
 
-- **分叉或续接（复用 KV Cache）**：探索点默认可继承一个同执行器上游的 Session 前缀，用于复用 **KV Cache**（实际命中率取决于模型服务端）。Codex 通过 `fork` 另开分支，不改动原 Session；Antigravity（`agy`）仅在同一任务内续写原 Session。
+- **分叉或续接（复用 KV Cache）**：探索点默认可继承一个同执行器上游的 Session 前缀，用于复用 **KV Cache**（实际命中率取决于模型服务端）。Codex 与 Claude Code 通过 `fork` 另开分支，不改动原 Session；Antigravity（`agy`）仅在同一任务内续写原 Session。
 - **跨执行器读 Session**：并行分支或异构执行器默认只注入结论摘要。例如 Codex 编写迁移手册时，通过 `read-session` 检索 Antigravity 的事件索引，按需拉取具体的压测输出。
 - **内联人工决策**：没有独立 Session 的人工结论（如「p99 超过 400 ms 就回滚」）直接写入输入上下文。
 
@@ -50,7 +50,7 @@
 
 ## 快速开始
 
-仅浏览任务图只需 **Node.js 24+**；要让 Agent 实际执行工作，当前需在本机安装并登录 `codex` 或 `agy` CLI（更多主流 Agent 适配器将持续接入）。
+仅浏览任务图只需 **Node.js 24+**；要让 Agent 实际执行工作，当前需在本机安装并登录 `codex`、`agy` 或 `claude` CLI（更多主流 Agent 适配器将持续接入）。
 
 ```bash
 git clone https://github.com/liubf21/trifold.git
@@ -74,7 +74,7 @@ Trifold 既是可直接使用的本地工具，也是验证“图式 Agent 范�
 | --- | --- | --- |
 | [KV Cache 复用与防压缩](https://github.com/liubf21/trifold/issues/1) | 实测同线继承（`append_upstream` 97.3% 缓存命中 / 未命中预填充 -89.7%）与原生有损压缩的边界对比 | 实测中 |
 | [并行因果一致性与人类主权](https://github.com/liubf21/trifold/issues/2) | 依赖快照防漂移、人工思想钢印锁定，以及并行分支冲突检测与最小重算边界 | V0.4 已落地 / 探索中 |
-| [多执行器通用编排](https://github.com/liubf21/trifold/issues/3) | 基于可移植 `SKILL.md` 与极简适配器，在 Codex、Antigravity 之外拓展 Claude Code、Cursor 等主流 CLI | 规划中 |
+| [多执行器通用编排](https://github.com/liubf21/trifold/issues/3) | 基于可移植 `SKILL.md` 与极简适配器，在 Codex、Antigravity、Claude Code 之外拓展 Cursor 等主流 CLI | 进行中 |
 | [零成本轨迹诊断与安全自举（RSI）](https://github.com/liubf21/trifold/issues/4) | 基于确定性遥测诊断冗余循环，以及 Agent 团队安全自举迭代协议 | 进行中 |
 
 ## 面向 AI Agent
