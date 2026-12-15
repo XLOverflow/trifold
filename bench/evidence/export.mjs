@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
   renameSync, rmSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { summarize } from '../record.mjs';
 
@@ -37,10 +37,27 @@ export function redact(text, models = [], key = '') {
     .replace(uuid, id => '<ID-' + sha256(id).slice(0, 16) + '>');
 }
 
+// Names come from the records themselves, so nothing is hardcoded and no file kind is trusted to be clean.
+function modelNames(file, text) {
+  const names = [];
+  const visit = (key, value) => {
+    if (typeof value === 'string' && /model$/i.test(key)) names.push(value);
+    else if (Array.isArray(value)) {
+      if (key === 'models') names.push(...value.filter(v => typeof v === 'string'));
+      value.forEach((flag, i) => { if (/^(-m|--([\w-]+-)?model)$/.test(flag) && typeof value[i + 1] === 'string') names.push(value[i + 1]); });
+    } else if (value && /^model_?usage/i.test(key)) names.push(...Object.keys(value));
+    return value;
+  };
+  if (file.endsWith('.jsonl')) for (const line of text.trim().split('\n').filter(Boolean)) JSON.parse(line, visit);
+  else if (file.endsWith('.json')) JSON.parse(text, visit);
+  return names.filter(m => m.trim() && m !== 'default' && !/^invalid-([\da-f-]{36}|<ID-\w+>)$/.test(m));
+}
+
 function format(file, text, transform) {
   checkSecrets(text);
   const visit = (key, value) => {
     checkSecrets(key + '=');
+    if (value && /^model_?usage/i.test(key)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [transform(k), v]));
     return typeof value === 'string' ? transform(value, key)
       : value !== null && privateKey.test(key) ? '<PRIVATE>' : value;
   };
@@ -56,14 +73,15 @@ export function scan(file, text, models = []) {
     throw Error('Sensitive text in ' + file);
   const normalized = format(file, text, (value, key) => redact(value, models, key));
   if (normalized !== text) throw Error('Noncanonical or sensitive data in ' + file);
+  if (modelNames(file, text).some(m => !/^<MODEL(-\d+)?>$/.test(m))) throw Error('Model name in ' + file);
 }
 
 export function keyParts(id) {
-  assert.match(id, /^(handoff|harness|fault|conflict)\/[A-Za-z0-9][A-Za-z0-9_-]*$/);
+  assert.match(id, /^(handoff|harness|fault|conflict|silo)\/[A-Za-z0-9][A-Za-z0-9_-]*$/);
   return id.split('/');
 }
 
-function command(rows) {
+function command(rows, plan) {
   const { benchmark, harness, effort, arm, timeoutMs, order, stub, simulated } = rows[0];
   const run = 'node bench/' + benchmark + '/run.mjs ';
   if (benchmark === 'fault') {
@@ -83,16 +101,35 @@ function command(rows) {
   }
   if (benchmark === 'harness') {
     assert.match(harness, /^(codex(-stub)?|claude|agy|dsh)$/);
-    if (simulated) return run + (arm === 'bad-stub' ? '--bad-stub' : '--stub') + (harness === 'codex-stub' ? '' : ' --harness ' + harness);
-    if (arm === 'live') {
+    const only = rows.length === 1 && ['stop', 'failure'].includes(rows[0].taskType) ? ' --only ' + rows[0].taskType : '';
+    if (simulated) return run + (arm.startsWith('bad-stub') ? '--bad-stub' : '--stub') + (harness === 'codex-stub' ? ''
+      : ' --harness ' + (rows.some(r => r.harness !== harness) ? 'all' : harness)) + only;
+    if (arm.startsWith('live')) {
       const prefix = 'BENCH_' + harness.toUpperCase();
       const level = rows[0].requestedEffort;
       if (level != null) assert.match(level, /^(low|medium|high|xhigh|max)$/);
       return run + '--live --harness ' + harness + ' --model "${' + prefix + '_MODEL:?}" --bin "${' + prefix
-        + '_BIN:?}" --config-dir "${' + prefix + '_DIR:?}" --max-tokens "${BENCH_MAX_TOKENS:?}"' + (level ? ' --effort ' + level : '');
+        + '_BIN:?}" --config-dir "${' + prefix + '_DIR:?}" --max-tokens "${BENCH_MAX_TOKENS:?}"' + (level ? ' --effort ' + level : '') + only;
     }
     assert.match(effort, /^(low|medium|high|xhigh|max)$/);
     return '[ "${BENCH_MAX_CALLS:?}" -ge 6 ] && ' + run + '--live --model "${BENCH_CODEX_MODEL:?}" --effort ' + effort;
+  }
+  if (plan) {
+    // Handoff and silo save their own plan. Silo has no source or answer role.
+    const { source = { harness }, answer = source, first, trials, repeats } = plan;
+    const env = name => '"${BENCH_' + name.toUpperCase() + ':?}"';
+    for (const h of [source.harness, answer.harness]) assert.match(h, /^(codex|claude)$/);
+    assert.match(plan.effort, /^(low|medium|high|xhigh|max)$/);
+    assert([first, trials, repeats, plan.maxCalls].every(Number.isSafeInteger));
+    const cross = source.harness !== answer.harness;
+    return 'echo "最多 ' + plan.maxCalls + ' 次调用" && ' + run + (plan.stub ? '--stub'
+      : '--real --model ' + env(source.harness + '_model') + ' --config-dir ' + env(source.harness + '_dir')
+        + (cross ? ' --answer-model ' + env(answer.harness + '_model') + ' --answer-config-dir ' + env(answer.harness + '_dir')
+          : answer.model !== source.model ? ' --answer-model ' + env('answer_model') : '')
+        + (plan.maxTokens != null ? ' --max-tokens ' + env('max_tokens') : '') + (plan.maxUsd != null ? ' --max-usd ' + env('max_usd') : ''))
+      + (benchmark === 'handoff' ? ' --harness ' + source.harness : '') + (cross ? ' --answer-harness ' + answer.harness : '')
+      + (plan.single ? ' --single' : '') + ' --effort ' + plan.effort
+      + ' --first ' + first + ' --trials ' + trials + ' --repeats ' + repeats;
   }
   assert.match(effort, /^(low|medium|high|xhigh|max)$/);
   assert.match(harness, /^(codex|claude)$/);
@@ -113,13 +150,23 @@ export function metadata(id, files, repositoryCommit) {
   const results = lines(files.get('results.jsonl'));
   summarize(results);
   const rows = files.has('calls.jsonl') ? lines(files.get('calls.jsonl')) : results;
-  const { commit, harness, harnessVersion, model, effort } = rows[0];
+  const { commit } = rows[0], versions = new Map();
   for (const row of [...rows, ...results]) {
-    assert.deepEqual([row.benchmark, row.commit, row.harness, row.harnessVersion], [benchmark, commit, harness, harnessVersion]);
+    if (!versions.has(row.harness)) versions.set(row.harness, row.harnessVersion);
+    assert.deepEqual([row.benchmark, row.commit, row.harnessVersion], [benchmark, commit, versions.get(row.harness)]);
     assert(files.has(row.promptPath) && files.has(row.eventsPath), 'Missing prompt or events');
   }
+  // A list only when one batch really mixes harnesses or models.
+  const one = key => {
+    const values = [...new Set(rows.map(r => r[key]))].filter(v => v != null && !/^invalid-/.test(v));
+    return values.length > 1 ? values : values[0] ?? null;
+  };
+  const plan = ['handoff','silo'].includes(benchmark) && files.has('plan.json') ? JSON.parse(files.get('plan.json')) : null;
   return { benchmark, batch, repositoryCommit, subject: benchmark === 'fault' ? rows[0].arm : 'main',
-    subjectCommit: commit, harness, harnessVersion, model, effort, rerun: command(results),
+    subjectCommit: commit, harness: one('harness'), harnessVersion: one('harnessVersion'), model: one('model'), effort: one('effort'),
+    rerun: command(results, plan),
+    // silo/score.mjs reads these two from manifest.json, so the exported copy replays as is.
+    ...(benchmark === 'silo' ? { repeats: plan.repeats, halt: plan.halt } : {}),
     startedAt: rows.map(r => r.startedAt).sort()[0], endedAt: rows.map(r => r.endedAt).sort().at(-1),
     sha256: Object.fromEntries([...files].map(([name, text]) => [name, sha256(text)])) };
 }
@@ -127,7 +174,7 @@ export function metadata(id, files, repositoryCommit) {
 export function prepare(root, id, repositoryCommit = null) {
   const [benchmark] = keyParts(id);
   const source = join(realpathSync(root), id);
-  const files = new Map();
+  const raw = new Map(), listed = [];
   function read(name) {
     const file = join(source, name);
     assert(realpathSync(file) === file && lstatSync(file).isFile(), 'Symlink or non-file in evidence');
@@ -138,16 +185,7 @@ export function prepare(root, id, repositoryCommit = null) {
   const results = lines(read('results.jsonl'));
   summarize(results);
   if (benchmark === 'conflict') assert(results.every(r => ['shared','worktree'].includes(r.arm)));
-  const models = [...new Set(results.flatMap(r => [r.model, r.requestedModel]))]
-    .filter(m => m && m !== 'default' && !/^invalid-[\da-f-]{36}$/.test(m)).sort((a,b) => b.length - a.length);
-  function add(name, text = read(name)) {
-    const clean = format(name, text, (s, key) => {
-      const clean = redact(s, models, key);
-      return ['root','user','admin','runner','node'].includes(username) ? clean : clean.replace(localUser, '<USER>');
-    });
-    scan(name, clean, models);
-    files.set(name, clean);
-  }
+  const add = (name, text = read(name)) => raw.set(name, text);
   if (benchmark === 'handoff') {
     const calls = lines(read('calls.jsonl'));
     const byRun = new Map();
@@ -155,7 +193,14 @@ export function prepare(root, id, repositoryCommit = null) {
       assert.match(c.runId, /^r_[\da-f]+$/);
       assert(!byRun.has(c.runId));
       assert.match(c.eventsPath, /^data\/runs\/[\da-f-]+\/events\.jsonl$/);
-      assert.match(c.promptPath, /^\d+\/\d+\/(?:plain-seed|contract-seed|card|fork|contract|repair|retry|ask-source|ask)\.txt$/);
+      assert.match(c.promptPath, /^\d+\/\d+\/(?:plain-seed|contract-seed|card|fork|contract|contract-injected|repair|retry|ask-source|ask|single-seed|single)\.txt$/);
+      // Older batches kept only the parsed events. Newer ones replay from the CLI's own stream.
+      if (c.rawEventsPath) {
+        const base = dirname(c.promptPath) + '/' + c.step;
+        assert.deepEqual([c.rawEventsPath, c.argsPath], [base + '.jsonl', base + '.args.json']);
+        add(c.rawEventsPath);
+        add(c.argsPath);
+      }
       add('events/' + c.runId + '.jsonl', read(c.eventsPath));
       c.eventsPath = 'events/' + c.runId + '.jsonl';
       add(c.promptPath);
@@ -172,6 +217,17 @@ export function prepare(root, id, repositoryCommit = null) {
     }
     add('calls.jsonl', jsonl(calls));
     add('summary.json');
+    if (existsSync(join(source, 'plan.json'))) add('plan.json');
+  } else if (benchmark === 'silo') {
+    // The evidence manifest takes the name manifest.json.
+    add('plan.json', read('manifest.json'));
+    for (const file of ['observations.jsonl','calls.jsonl','summary.json']) add(file);
+    for (const o of lines(raw.get('observations.jsonl'))) {
+      const dir = [o.trial, o.taskType, o.repeat, o.arm, o.step + '-' + o.side].join('/');
+      assert.match(dir, /^\d+\/[a-z]+\/\d+\/[a-z]+\/[a-z]+-(A|B|solo)$/);
+      assert.deepEqual([o.promptPath, o.eventsPath], [dir + '/prompt.txt', dir + '/events.jsonl']);
+      for (const file of ['prompt.txt','events.jsonl','args.json']) add(dir + '/' + file);
+    }
   } else if (benchmark === 'fault') {
     add('summary.json');
     for (const r of results) {
@@ -182,21 +238,37 @@ export function prepare(root, id, repositoryCommit = null) {
     }
   } else if (benchmark === 'harness') {
     add('report.json');
+    for (const { harness } of [JSON.parse(raw.get('report.json'))].flat()) {
+      const file = harness + '.plan.json';
+      if (!/^(codex|claude|agy|dsh)$/.test(harness) || !existsSync(join(source, file))) continue;
+      const plan = JSON.parse(read(file));
+      // AGY's list is plain text with display names. Keep only the line count, which is what the replay reads.
+      if (harness === 'agy') plan.probes.models.stdout = plan.probes.models.stdout
+        .replace(/^(?!fetching\b)([a-z0-9][\w.-]*)(.*)$/gim, (_, id, label) => {
+          listed.push(id, label.replace(/\(.*/, '').trim());
+          return 'listed-' + listed.length / 2;
+        });
+      add(file, pretty(plan));
+    }
     for (const r of results) {
       assert.match(r.runId, /^r_[\da-f]+$/);
       for (const suffix of ['.txt','.jsonl']) add(r.runId + suffix);
-      for (const suffix of ['.args.json','.run.json','.stderr']) {
+      for (const suffix of ['.args.json','.run.json','.stderr','.policy.yml']) {
         if (existsSync(join(source, r.runId + suffix))) add(r.runId + suffix);
       }
     }
   } else {
     if (existsSync(join(source, 'pairs.jsonl'))) {
       for (const file of ['calls.jsonl','pairs.jsonl','summary.json','plan.json']) add(file);
-      for (const call of lines(files.get('calls.jsonl'))) {
+      for (const call of lines(raw.get('calls.jsonl'))) {
         assert.match(call.pointId, /^p_[a-f0-9]+$/);
         assert(results.some(r => r.trial === call.trial && r.arm === call.arm && r.repeat === call.repeat));
         const base = [call.trial, call.arm, call.repeat, call.pointId].join('/');
-        for (const suffix of ['.txt','.jsonl','.json','.stderr']) add(base + suffix);
+        for (const suffix of ['.txt','.stderr']) add(base + suffix);
+        // The overlap check compares paths with cwd. Make both relative before paths become placeholders.
+        const { cwd } = JSON.parse(read(base + '.json'));
+        for (const suffix of ['.jsonl','.json']) add(base + suffix, read(base + suffix).replaceAll(cwd + '/', '')
+          .replaceAll(cwd, basename(cwd)).replaceAll(dirname(cwd) + '/', '../').replace(/"path":"\/[^"]*"/g, '"path":"../<PATH>"'));
       }
     }
     for (const r of results) {
@@ -209,6 +281,18 @@ export function prepare(root, id, repositoryCommit = null) {
     }
   }
   add('results.jsonl', jsonl(results));
+  const models = [...new Set([...results.flatMap(r => [r.model, r.requestedModel]), ...listed,
+    ...[...raw].flatMap(([name, text]) => modelNames(name, text))])]
+    .filter(m => m && m !== 'default' && !/^invalid-[\da-f-]{36}$/.test(m)).sort((a,b) => b.length - a.length);
+  const files = new Map();
+  for (const [name, text] of raw) {
+    const clean = format(name, text, (s, key) => {
+      const clean = redact(s, models, key);
+      return ['root','user','admin','runner','node'].includes(username) ? clean : clean.replace(localUser, '<USER>');
+    });
+    scan(name, clean, models);
+    files.set(name, clean);
+  }
   const manifest = pretty(metadata(id, files, repositoryCommit));
   scan('manifest.json', manifest, models);
   files.set('manifest.json', manifest);

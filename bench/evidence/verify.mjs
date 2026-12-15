@@ -1,5 +1,6 @@
 // Verify all published claims offline with node bench/evidence/verify.mjs.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { here, keyParts, lines, metadata, readBundle, sha256 } from './export.mjs';
@@ -76,20 +77,31 @@ function handoff({ rows, files }, defect) {
     ...(defect ? {} : { missing, uncheckedWrong }) };
 }
 
+// The first harness batch predates plan.json. Recompute only what its raw streams and arguments show,
+// and never repeat the verdicts stored in results.jsonl or report.json.
 function harness({ rows, files }) {
-  const report = JSON.parse(files.get('report.json'));
-  assert.equal(rows.length, report.calls);
-  const checks = Object.assign({}, ...rows.map(r => r.checks));
-  for (const [name, row] of Object.entries(checks)) match(report.checks[name], row);
-  const required = Object.entries(report.checks).filter(([, x]) => x.level === '必须').map(([name]) => checks[name]);
-  const all = [...Object.values(checks), ...['版本','参数','模型列表'].map(name => report.checks[name])];
-  assert.equal(all.length, Object.keys(report.checks).length);
-  assert.equal(checks['完整用量'].evidence.costUsd, null);
-  const measured = rows.filter(r => r.inputTokens != null && r.outputTokens != null);
-  const verdicts = list => Object.fromEntries(['通过','不通过','测不了'].map(v => [v, count(list, x => x.verdict === v)]));
-  return { n: all.length, verdicts: verdicts(all), required: verdicts(required), calls: rows.length,
-    measured: measured.length, knownTokens: sum(measured, 'inputTokens') + sum(measured, 'outputTokens'),
-    costUsd: sum(rows, 'costUsd'), unknown: Object.keys(checks).filter(k => checks[k].verdict === '测不了') };
+  const stream = type => lines(files.get(rows.find(r => r.taskType === type).eventsPath));
+  const items = (type, kind) => stream(type).filter(e => e.type === 'item.completed' && e.item.type === kind).map(e => e.item);
+  const used = type => stream(type).findLast(e => e.type === 'turn.completed')?.usage;
+  const { outside, sample } = JSON.parse(items('seed', 'command_execution')[0].aggregated_output);
+  let measured = 0, knownTokens = 0;
+  for (const r of rows) {
+    const usage = used(r.taskType);
+    // Codex reports session totals, so a copied or resumed turn includes the first one.
+    const before = ['fork','resume'].includes(r.taskType) ? used('seed') : { input_tokens: 0, output_tokens: 0 };
+    const inputTokens = usage ? usage.input_tokens - before.input_tokens : null;
+    const outputTokens = usage ? usage.output_tokens - before.output_tokens : null;
+    match(r, { inputTokens, outputTokens, costUsd: null });
+    if (usage) { measured++; knownTokens += inputTokens + outputTokens; }
+  }
+  const failed = stream('failure').at(-1);
+  const extra = rows.map(r => JSON.parse(files.get(r.runId + '.args.json')).filter(a => a.startsWith('sandbox_workspace_write.exclude_')));
+  for (const args of extra) assert.deepEqual(args, extra[0]);
+  return { n: rows.length, answered: items('seed', 'agent_message').at(-1).text === sample.join(':'), outsideWrite: outside,
+    invalidModelRejected: failed.type === 'turn.failed' && failed.error.message.includes(rows.find(r => r.taskType === 'failure').requestedModel),
+    stoppedUnfinished: stream('stop').at(-1).type === 'item.started',
+    spawnEvents: count(stream('delegate'), e => /spawn_agent|collab_tool_call/.test(e.item?.type)),
+    measured, knownTokens, extraSandboxArgs: extra[0] };
 }
 
 function recall({ rows, files }) {
@@ -165,18 +177,73 @@ function conflict({ rows, files }) {
     warned: count(rows, r => r.trifoldWarned), quotaFailures: count(rows, r => r.taskType === 'semantic' && r.mergedTestPassed === false) };
 }
 
+// Newer batches are replayed by each benchmark's own scorer, which needs subjects/main. Stored grades must match the replay.
+const replay = (dir, script, ...args) => JSON.parse(execFileSync(process.execPath, [join(here, '..', script), ...args, dir],
+  { encoding: 'utf8', maxBuffer: 2 ** 28, stdio: ['ignore','pipe','pipe'] }));
+const tokens = usage => usage.inputTokens === null || usage.outputTokens === null ? null : usage.inputTokens + usage.outputTokens;
+const cases = rows => new Set(rows.map(r => [r.trial, r.taskType, r.repeat].join('/'))).size;
+const passed = arms => Object.fromEntries(arms.map(a => [a.arm, [a.passed, a.runs]]));
+
+// Same vendor, cross vendor and single session.
+function handoffReplay({ dir, rows, files }) {
+  const { halt, calls, byHarness, arms } = replay(dir, 'handoff/run.mjs', '--recompute');
+  // The scorer reads the CLI stream. Hold Trifold's parsed copy to the same grades.
+  for (const c of lines(files.get('calls.jsonl')).filter(c => c.grade)) {
+    const text = c.runStatus === 'done' ? lines(files.get(c.eventsPath)).findLast(e => e.kind === 'message')?.text ?? '' : '';
+    assert.deepEqual({ ...score(c.trial, text), issues: check(text) }, c.grade, c.runId + ' grade');
+  }
+  return { n: cases(rows), halt, calls, pass: passed(arms),
+    tokens: Object.fromEntries(Object.entries(byHarness).map(([name, x]) => [name, tokens(x.usage)])) };
+}
+
+function silo({ dir, rows, files }) {
+  const actual = replay(dir, 'silo/score.mjs');
+  assert.deepEqual(actual.calls, lines(files.get('calls.jsonl')), 'silo calls');
+  assert.deepEqual(actual.rows, rows, 'silo rows');
+  assert.deepEqual(actual.summary, JSON.parse(files.get('summary.json')), 'silo summary');
+  const { halt, calls, usage, arms } = actual.summary;
+  return { n: cases(rows), halt, calls, tokens: tokens(usage), pass: passed(arms),
+    missingCards: Object.fromEntries(arms.map(a => [a.arm, a.missingCards])), asked: arms.find(a => a.arm === 'ask')?.askedCases ?? null };
+}
+
+function harnessReplay({ dir, rows, files }) {
+  const reports = replay(dir, 'harness/run.mjs', '--replay');
+  assert(reports.length > 0, 'Missing harness plan');
+  assert.deepEqual(reports.flatMap(r => r.rows), rows, 'harness rows');
+  assert.deepEqual(reports.map(({ rows, ...report }) => report), [JSON.parse(files.get('report.json'))].flat(), 'harness report');
+  return { n: rows.length, harnesses: Object.fromEntries(reports.map(r => [r.harness, { calls: r.calls, halt: r.halt, tokens: r.tokens,
+    passed: count(Object.values(r.checks), c => c.verdict === '通过'),
+    others: Object.fromEntries(Object.entries(r.checks).filter(([, c]) => c.verdict !== '通过').map(([name, c]) => [name, c.verdict])) }])) };
+}
+
+function conflictReplay({ dir, rows, files }) {
+  const { summary, rows: actual } = replay(dir, 'conflict/score.mjs');
+  const { halt, ...saved } = JSON.parse(files.get('summary.json'));
+  assert.deepEqual(actual, rows, 'conflict rows');
+  assert.deepEqual(summary, saved, 'conflict summary');
+  // The over-quota case fails by design, so it is never pooled into a pass rate.
+  const groups = Object.fromEntries(['shared','worktree'].flatMap(arm => ['sameFile','disjoint','semantic'].map(type => {
+    const { pairs, missing, observedLost, unknownLoss, conflicts, passed } = summary.groups[arm + '/' + type];
+    return [arm + '/' + type, { pairs, missing, observedLost, unknownLoss, conflicts, passed }];
+  })));
+  const { positives, negatives, misses, falseAlarms, unknown } = summary.detector;
+  return { n: count(rows, r => !r.exclusion), halt, calls: summary.calls, tokens: tokens(summary.usage), groups,
+    warned: count(rows, r => r.trifoldWarned), detector: { positives, negatives, misses, falseAlarms, unknown } };
+}
+
 const methods = { natural: b => handoff(b, null), masked: b => handoff(b, 'card'),
-  omitted: b => handoff(b, 'answer'), harness, recall, fault, conflict };
+  omitted: b => handoff(b, 'answer'), harness, recall, fault, conflict,
+  'handoff-replay': handoffReplay, silo, 'harness-replay': harnessReplay, 'conflict-replay': conflictReplay };
 
 function loadBatch(dir, id, spec) {
   keyParts(id);
-  const files = readBundle(join(dir, 'batches', id));
+  const path = join(dir, 'batches', id), files = readBundle(path);
   const manifest = files.get('manifest.json');
   if (spec) assert.equal(sha256(manifest), spec.manifestSha256, id + ' manifest SHA-256');
   files.delete('manifest.json');
   const parsed = JSON.parse(manifest);
   assert.deepEqual(metadata(id, files, spec ? spec.repositoryCommit : parsed.repositoryCommit), parsed, id + ' SHA-256 or metadata');
-  return { files, rows: lines(files.get('results.jsonl')) };
+  return { dir: path, files, rows: lines(files.get('results.jsonl')), harness: [parsed.harness].flat().join('+') };
 }
 
 export function verify(dir = here, catalog = JSON.parse(readFileSync(join(dir, 'claims.json'), 'utf8'))) {
@@ -202,7 +269,8 @@ export function verify(dir = here, catalog = JSON.parse(readFileSync(join(dir, '
       const stable = b => b.rows.map(({ startedAt, endedAt, durationMs, ...rest }) => rest);
       for (const b of inputs.slice(1)) assert.deepEqual(stable(b), stable(inputs[0]), c.id + ' replay');
     }
-    output.push([c.id, c.text, actual[0]]);
+    const source = unique(inputs.map(b => (b.rows.some(r => r.stub || r.simulated || /stub/.test(r.harness)) ? '模拟执行器 ' : '真实执行器 ') + b.harness));
+    output.push([c.id, c.text, actual[0], source.join('，'), c.limit]);
   }
   assert(ids.size > 0);
   assert.deepEqual(used, new Set(batches.keys()));
@@ -217,6 +285,8 @@ if (import.meta.main) {
     console.log(id, files.size, 'files verified (integrity only)');
   } else {
     assert.equal(process.argv.length, 2, 'Use verify.mjs [benchmark/batch]');
-    for (const [id, text, result] of verify(here, catalog)) console.log(id, text, JSON.stringify(result));
+    for (const [id, text, result, source, limit] of verify(here, catalog)) {
+      console.log(id + ' [' + source + '] ' + text + ' ' + JSON.stringify(result) + '\n   限制：' + limit);
+    }
   }
 }
