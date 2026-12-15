@@ -2425,15 +2425,18 @@ send({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringi
   assert.ok(sshCalls[1].includes('--'));
   assert.equal(sshCalls[1][sshCalls[1].indexOf('--') + 1], 'devbox');
 
-  // Claude Code's sandbox blocks SSH, so a limited worker stops before it spends tokens.
+  // These sandboxes block SSH, so a limited worker stops before it spends tokens.
   setPlatform(t, 'darwin');
   setEnv(t, 'TRIFOLD_CLAUDE_BIN', bin);
-  const claudePoint = store.createPoint({ goalId: okGoal.id, taskId: okTask.id, title: 'C', prompt: 'Check', harness: 'claude' }).point;
-  const refused = new Promise<void>(resolve => {
-    const orig = bus.publish.bind(bus);
-    bus.publish = ev => { orig(ev); if (ev.type === 'run.completed' && ev.pointId === claudePoint.id) resolve(); };
-  });
-  await runner.startPointRun({ pointId: claudePoint.id });
-  await refused;
-  assert.match(store.listRunsForPoint(claudePoint.id)[0].error!, /sandbox blocks SSH.*permissionMode: full-access/);
+  setEnv(t, 'TRIFOLD_AGY_BIN', bin);
+  for (const harness of ['claude', 'agy'] as const) {
+    const point = store.createPoint({ goalId: okGoal.id, taskId: okTask.id, title: harness, prompt: 'Check', harness }).point;
+    const refused = new Promise<void>(resolve => {
+      const orig = bus.publish.bind(bus);
+      bus.publish = ev => { orig(ev); if (ev.type === 'run.completed' && ev.pointId === point.id) resolve(); };
+    });
+    await runner.startPointRun({ pointId: point.id });
+    await refused;
+    assert.match(store.listRunsForPoint(point.id)[0].error!, /sandbox blocks SSH.*permissionMode: full-access/);
+  }
 });

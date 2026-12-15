@@ -337,7 +337,8 @@ async function execute(
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
   // Elsewhere the sandbox has its own loopback, so a worker could not reach the Trifold API. Never drop the limit silently.
-  const limitClaude = harness === 'claude' && !planning && args.settings.permissionMode !== 'full-access';
+  const limited = !planning && args.settings.permissionMode !== 'full-access';
+  const limitClaude = limited && harness === 'claude', limitAgy = limited && harness === 'agy';
   if (limitClaude && process.platform !== 'darwin') {
     throw new Error('Trifold can limit Claude Code writes to the workspace only on macOS, so this run was not started. ' +
       'To run it without write limits, choose full access in Settings (permissionMode: full-access).');
@@ -348,8 +349,8 @@ async function execute(
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
   }
-  if (limitClaude && args.env?.TRIFOLD_SSH_TARGET) {
-    throw new Error("Claude Code's sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. " +
+  if ((limitClaude || limitAgy) && args.env?.TRIFOLD_SSH_TARGET) {
+    throw new Error(`${limitAgy ? 'AGY' : 'Claude Code'}'s sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. ` +
       'Use another harness, or choose full access in Settings (permissionMode: full-access).');
   }
   if (limitClaude) {
