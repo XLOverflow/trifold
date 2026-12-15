@@ -57,7 +57,7 @@ import {
 import { computeReadyPointIds, getHarnessShortName, isPointLive } from './lib/layout.ts';
 import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
 import { CommandBar } from './components/CommandBar.tsx';
-import { GraphCanvas } from './components/GraphCanvas.tsx';
+import { GraphCanvas, type ViewportTransform } from './components/GraphCanvas.tsx';
 import { InboxView } from './components/InboxView.tsx';
 import { ListView, summarizeTokens } from './components/ListView.tsx';
 import { PointDrawer } from './components/PointDrawer.tsx';
@@ -114,6 +114,7 @@ export function App() {
   const [graphError, setGraphError] = useState<string | null>(null);
 
   const [activeView, setActiveView] = useState<ViewMode>('graph');
+  const viewports = useRef(new Map<string, ViewportTransform>());
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [drawerInitialTab, setDrawerInitialTab] = useState<
     'overview' | 'session'
@@ -441,6 +442,7 @@ export function App() {
   const handleDeleteGoal = async (goalId: string) => {
     try {
       await deleteGoal(goalId);
+      viewports.current.delete(goalId);
       setGoals((prev) => {
         const next = prev.filter((g) => g.id !== goalId);
         if (selectedGoalId === goalId) {
@@ -1141,9 +1143,11 @@ export function App() {
             </div>
           ) : (
             <>
-              {activeView === 'graph' && (
+              {activeView === 'graph' && snapshot?.goal.id === selectedGoal.id && (
                 <GraphCanvas
-                  goalId={selectedGoal.id}
+                  key={snapshot.goal.id}
+                  goalId={snapshot.goal.id}
+                  viewports={viewports}
                   tasks={tasks}
                   points={points}
                   edges={edges}

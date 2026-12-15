@@ -62,6 +62,8 @@ npm start
 
 Open `http://127.0.0.1:4319` and select the final Point in the starter graph to inspect how its three upstream inputs are assembled. The web UI is currently in Simplified Chinese.
 
+Switching Goals restores each canvas’s last position and zoom level. Refreshing the page clears these views.
+
 Run agents only in a trusted workspace: they can execute shell commands and edit files without per-step confirmation prompts.
 
 ## Research Directions

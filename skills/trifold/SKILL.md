@@ -44,4 +44,4 @@ Inspect with `graph [--goal <goalId>]`. Change the graph only when authorized:
 
 Both commands forward the injected Point and Run IDs. Never strip or replace them. A stale Run conflict (HTTP 409) means stop. For a review fix, make the fix depend on the current review, then insert a single delta review after both and before the human gate. Finish wiring the graph before completing the review.
 
-The Goal allows at most `maxAutoSpawns` worker-created Points at a time (default 4). On `Auto-spawn limit reached` (HTTP 409), use `ask-human --question 'The spawn limit is reached. How should we handle the remaining work?'` and stop. Do not retry, raise the limit yourself, or bypass it with a manual request.
+Use the Goal’s `maxAutoSpawns` from `graph` (0–200, default 20 for new Goals). All current worker-created Points count, even after completion. On `Auto-spawn limit reached` (HTTP 409), use `ask-human --question 'The spawn limit is reached. How should we handle the remaining work?'` and stop. Do not retry, raise the limit yourself, or bypass it with a manual request.
