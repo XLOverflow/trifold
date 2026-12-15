@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  CornerDownRight,
   FolderInput,
   GitFork,
   Loader2,
@@ -95,7 +96,7 @@ interface PointDrawerProps {
   onAnswerPoint: (
     pointId: string,
     body: { answer: string; rerunPoint?: boolean },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onRunPoint: (
     pointId: string,
     body?: {
@@ -106,6 +107,7 @@ interface PointDrawerProps {
     },
   ) => Promise<void>;
   onStopPoint: (pointId: string) => Promise<void>;
+  onContinuePoint: (point: Point) => void;
   onForkPoint: (pointId: string) => Promise<void>;
   onCreateEdge: (body: {
     fromPointId: string;
@@ -150,6 +152,7 @@ export function PointDrawer({
   onAnswerPoint,
   onRunPoint,
   onStopPoint,
+  onContinuePoint,
   onForkPoint,
   onCreateEdge,
   onDeleteEdge,
@@ -276,11 +279,13 @@ export function PointDrawer({
     setAnsweringMode(null);
   }, [point.id, point.pendingQuestion?.askedAt]);
 
-  // Upstream link picker
-  const [selectedUpstreamId, setSelectedUpstreamId] = useState('');
+  // Upstream / downstream link picker
+  const [linkDirection, setLinkDirection] = useState<'upstream' | 'downstream'>('upstream');
+  const [selectedPeerId, setSelectedPeerId] = useState('');
   const [addingEdge, setAddingEdge] = useState(false);
   useEffect(() => {
-    setSelectedUpstreamId('');
+    setLinkDirection('upstream');
+    setSelectedPeerId('');
   }, [point.id]);
 
   // Header action states
@@ -298,12 +303,44 @@ export function PointDrawer({
     () => edges.filter((e) => e.fromPointId === point.id),
     [edges, point.id],
   );
-  const availableUpstreamPoints = useMemo(() => {
-    const linkedUpstream = new Set(upstreamEdges.map((e) => e.fromPointId));
-    return allPoints.filter(
-      (p) => p.id !== point.id && !linkedUpstream.has(p.id),
-    );
-  }, [allPoints, upstreamEdges, point.id]);
+  const { availableUpstreamPoints, availableDownstreamPoints } = useMemo(() => {
+    const parents = new Map<string, string[]>();
+    const children = new Map<string, string[]>();
+    for (const edge of edges) {
+      const pList = parents.get(edge.toPointId);
+      if (pList) pList.push(edge.fromPointId);
+      else parents.set(edge.toPointId, [edge.fromPointId]);
+      const cList = children.get(edge.fromPointId);
+      if (cList) cList.push(edge.toPointId);
+      else children.set(edge.fromPointId, [edge.toPointId]);
+    }
+    const walk = (adj: Map<string, string[]>) => {
+      const seen = new Set<string>([point.id]);
+      const queue = [point.id];
+      for (let i = 0; i < queue.length; i++) {
+        for (const next of adj.get(queue[i]) ?? []) {
+          if (seen.has(next)) continue;
+          seen.add(next);
+          queue.push(next);
+        }
+      }
+      return seen;
+    };
+    const descendants = walk(children);
+    const ancestors = walk(parents);
+    const directUpstream = new Set(upstreamEdges.map((e) => e.fromPointId));
+    const directDownstream = new Set(downstreamEdges.map((e) => e.toPointId));
+    return {
+      availableUpstreamPoints: allPoints.filter(
+        (p) => !descendants.has(p.id) && !directUpstream.has(p.id),
+      ),
+      availableDownstreamPoints: allPoints.filter(
+        (p) => !ancestors.has(p.id) && !directDownstream.has(p.id),
+      ),
+    };
+  }, [allPoints, edges, upstreamEdges, downstreamEdges, point.id]);
+  const linkCandidates =
+    linkDirection === 'upstream' ? availableUpstreamPoints : availableDownstreamPoints;
 
   const harnessInfo = harnesses.find((h) => h.kind === point.harness);
   const modelOptions = harnessInfo?.models ?? [];
@@ -353,16 +390,17 @@ export function PointDrawer({
     }
   };
 
-  const handleAddUpstreamEdge = async (e: React.FormEvent) => {
+  const handleAddEdge = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedUpstreamId || addingEdge) return;
+    if (!selectedPeerId || addingEdge) return;
     setAddingEdge(true);
     try {
-      await onCreateEdge({
-        fromPointId: selectedUpstreamId,
-        toPointId: point.id,
-      });
-      setSelectedUpstreamId('');
+      await onCreateEdge(
+        linkDirection === 'upstream'
+          ? { fromPointId: selectedPeerId, toPointId: point.id }
+          : { fromPointId: point.id, toPointId: selectedPeerId },
+      );
+      setSelectedPeerId('');
     } finally {
       setAddingEdge(false);
     }
@@ -373,11 +411,11 @@ export function PointDrawer({
     if (!text || answeringMode !== null) return;
     setAnsweringMode(rerunPoint ? 'rerun' : 'save');
     try {
-      await onAnswerPoint(point.id, {
+      const submitted = await onAnswerPoint(point.id, {
         answer: text,
         rerunPoint,
       });
-      setAnswerDraft('');
+      if (submitted) setAnswerDraft('');
     } finally {
       setAnsweringMode(null);
     }
@@ -635,6 +673,18 @@ export function PointDrawer({
               </button>
             </>
           )}
+
+          <button
+            type="button"
+            className="tf-btn tf-btn-sm"
+            disabled={actionBusy !== null}
+            onClick={() => onContinuePoint(point)}
+            title="在此节点后续接新探索点"
+            aria-label="续接新探索点"
+          >
+            <CornerDownRight size={12} />
+            <span>续接</span>
+          </button>
 
           <button
             type="button"
@@ -1373,20 +1423,38 @@ export function PointDrawer({
               </div>
             )}
 
-            {availableUpstreamPoints.length > 0 && (
+            {(availableUpstreamPoints.length > 0 || availableDownstreamPoints.length > 0) && (
               <form
-                onSubmit={handleAddUpstreamEdge}
+                onSubmit={handleAddEdge}
                 style={{ display: 'flex', alignItems: 'center', gap: 6 }}
               >
                 <select
                   className="tf-select"
-                  style={{ flex: 1, height: 30, fontSize: 'var(--text-caption)' }}
-                  value={selectedUpstreamId}
-                  onChange={(e) => setSelectedUpstreamId(e.target.value)}
-                  aria-label="选择前置探索点"
+                  style={{ width: 72, flexShrink: 0, height: 30, fontSize: 'var(--text-caption)', padding: '0 6px' }}
+                  value={linkDirection}
+                  onChange={(e) => {
+                    setLinkDirection(e.target.value as 'upstream' | 'downstream');
+                    setSelectedPeerId('');
+                  }}
+                  aria-label="关联方向"
                 >
-                  <option value="">选择前置探索点…</option>
-                  {availableUpstreamPoints.map((p) => (
+                  <option value="upstream">前置</option>
+                  <option value="downstream">下游</option>
+                </select>
+                <select
+                  className="tf-select"
+                  style={{ flex: 1, minWidth: 0, height: 30, fontSize: 'var(--text-caption)' }}
+                  value={selectedPeerId}
+                  onChange={(e) => setSelectedPeerId(e.target.value)}
+                  disabled={linkCandidates.length === 0}
+                  aria-label={linkDirection === 'upstream' ? '选择前置探索点' : '选择下游探索点'}
+                >
+                  <option value="">
+                    {linkCandidates.length === 0
+                      ? (linkDirection === 'upstream' ? '无可添加的前置点' : '无可添加的下游点')
+                      : (linkDirection === 'upstream' ? '选择前置探索点…' : '选择下游探索点…')}
+                  </option>
+                  {linkCandidates.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.title}
                     </option>
@@ -1395,7 +1463,7 @@ export function PointDrawer({
                 <button
                   type="submit"
                   className="tf-btn tf-btn-sm"
-                  disabled={!selectedUpstreamId || addingEdge}
+                  disabled={!selectedPeerId || addingEdge}
                 >
                   <Plus size={12} />
                   <span>{addingEdge ? '关联…' : '关联'}</span>

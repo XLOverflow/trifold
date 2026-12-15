@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import type {
   CommitOrganizedGoalsResult, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
-  Point, ReasoningEffort, Run, RunUsage, SessionEvent,
+  PermissionMode, Point, ReasoningEffort, Run, RunUsage, SessionEvent,
 } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
 import {
@@ -36,6 +36,7 @@ type Active = { child: ChildProcess; pointId: string; runId: string; stopping: b
 type Result = { message: string; usage?: RunUsage; error?: string };
 type Invocation = {
   harness: HarnessKind; model: string; effort: ReasoningEffort; explicitEffort?: boolean;
+  permissionMode?: PermissionMode;
   cwd: string; prompt: string; resumeId?: string; forkId?: string;
   env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number };
   onSpawn?: (child: ChildProcess) => void;
@@ -118,24 +119,37 @@ function sessionDigests(sessions: OrganizeSessionItem[]): NativeSessionSummary[]
 }
 
 function command(args: Invocation, plain: boolean, noEphemeral = false) {
-  const { harness, model, effort, explicitEffort, prompt, resumeId, forkId, cwd, planning } = args;
+  const {
+    harness, model, effort, explicitEffort, permissionMode = 'workspace-write',
+    prompt, resumeId, forkId, cwd, planning,
+  } = args;
+  const fullAccess = !planning && permissionMode === 'full-access';
   const useModel = Boolean(model && model !== 'default');
   if (harness === 'agy') {
     const effortArgs = (!agyModelEffort(model) || explicitEffort) ? ['--effort', effort] : [];
+    const modeArgs = planning
+      ? ['plan', '--sandbox', '--disable-slash-commands']
+      : fullAccess
+        ? ['auto', '--dangerously-skip-permissions']
+        : ['auto', '--sandbox', '--dangerously-skip-permissions'];
     return ['--output-format', 'stream-json', ...(useModel ? ['--model', model] : []), ...effortArgs, '--mode',
-      ...(planning ? ['plan', '--sandbox', '--disable-slash-commands'] : ['auto', '--dangerously-skip-permissions']),
+      ...modeArgs,
       ...(resumeId ? ['--conversation', resumeId] : []), '-p=' + prompt];
   }
   const modelArgs = useModel ? ['-m', model] : [];
-  const approval = [
-    '-c', 'approval_policy="never"',
-    '-c', `sandbox_mode="${planning ? 'read-only' : 'workspace-write'}"`,
-    '-c', 'sandbox_workspace_write.network_access=true',
-    '-c', `model_reasoning_effort="${effort}"`,
-  ];
+  const effortArgs = ['-c', `model_reasoning_effort="${effort}"`];
+  const approval = fullAccess
+    ? ['--dangerously-bypass-approvals-and-sandbox', ...effortArgs]
+    : [
+      '-c', 'approval_policy="never"',
+      '-c', `sandbox_mode="${planning ? 'read-only' : 'workspace-write'}"`,
+      '-c', 'sandbox_workspace_write.network_access=true',
+      ...effortArgs,
+    ];
   if (forkId) return ['exec', 'fork', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), forkId, '-'];
   if (resumeId) return ['exec', 'resume', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), resumeId, '-'];
-  return ['exec', ...modelArgs, ...approval, '--sandbox', planning ? 'read-only' : 'workspace-write',
+  return ['exec', ...modelArgs, ...approval,
+    ...(fullAccess ? [] : ['--sandbox', planning ? 'read-only' : 'workspace-write']),
     ...(planning && !noEphemeral ? ['--ephemeral'] : []),
     '--skip-git-repo-check', '--json', '-C', cwd, '-'];
 }
@@ -366,7 +380,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const ids = { goalId, pointId, runId: run.id };
     let active: Active | undefined;
     const execution = execute({
-      harness, model, effort, explicitEffort, prompt: compiledPrompt,
+      harness, model, effort, explicitEffort, permissionMode: settings.permissionMode, prompt: compiledPrompt,
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined,
       cwd: goal.cwd,

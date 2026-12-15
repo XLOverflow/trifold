@@ -51,6 +51,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 ### Canonical Enums & TypeScript Rules
 - `HarnessKind`: `'codex' | 'agy'` (default `'codex'`).
 - `ReasoningEffort`: `'low' | 'medium' | 'high' | 'xhigh' | 'max'` (default `'high'`, configurable via `PATCH /api/settings` or `TRIFOLD_DEFAULT_EFFORT`). A default the model does not support falls back to the nearest level it does (`resolveEffort` in `detect.ts`).
+- `PermissionMode`: `'workspace-write' | 'full-access'` (default `'workspace-write'`, configurable via `PATCH /api/settings` or `TRIFOLD_PERMISSION_MODE`; planner calls always remain read-only and sandboxed).
 - `PointStatus`: `'pending' | 'running' | 'needs_human' | 'done' | 'stale' | 'failed'`.
 - `RunStatus`: `'running' | 'done' | 'failed' | 'stopped' | 'interrupted'`.
 - `tsconfig.json`: `strict: true`, `allowImportingTsExtensions: true`, `verbatimModuleSyntax: true`, `isolatedModules: true`. Use explicit `.ts` extensions in `server/`, `shared/`, and `tests/` imports, and `import type` for type-only imports (required by Node `--experimental-strip-types`).

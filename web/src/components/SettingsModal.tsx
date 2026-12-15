@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Minus, Plus, RefreshCw, X } from 'lucide-react';
 import {
+  PERMISSION_MODES,
   REASONING_EFFORTS,
   type Goal,
   type HarnessKind,
+  type PermissionMode,
   type ReasoningEffort,
 } from '../../../shared/types.ts';
 import type { HealthResponse } from '../lib/api.ts';
@@ -11,6 +13,17 @@ import { getHarnessShortName } from '../lib/layout.ts';
 
 const MIN_AUTO_SPAWNS = 0;
 const MAX_AUTO_SPAWNS = 20;
+
+const PERMISSION_MODE_META: Record<PermissionMode, { label: string; title: string }> = {
+  'workspace-write': {
+    label: '工作区沙盒',
+    title: '限制在工作区沙盒内执行（Codex workspace-write / AGY --sandbox），规划类调用始终只读',
+  },
+  'full-access': {
+    label: '完全权限',
+    title: '跳过沙盒与命令审批（Codex --dangerously-bypass-approvals-and-sandbox / AGY 无 --sandbox），允许调用本机 gh / Keychain / 浏览器等；规划类调用仍保持只读',
+  },
+};
 
 interface SettingsModalProps {
   open: boolean;
@@ -24,6 +37,7 @@ interface SettingsModalProps {
   onUpdateSettings: (body: {
     defaultEffort?: ReasoningEffort;
     defaultModels?: Partial<Record<HarnessKind, string | null>>;
+    permissionMode?: PermissionMode;
   }) => Promise<void>;
   onUpdateMaxAutoSpawns: (goalId: string, maxAutoSpawns: number) => Promise<void>;
 }
@@ -59,6 +73,8 @@ export function SettingsModal({
   const defaultModels = health?.settings?.defaultModels ?? {};
   const effortLevels = REASONING_EFFORTS.filter(level => level !== 'max' || defaultEffort === level ||
     harnesses.some(({ info }) => info?.available && info.efforts.includes(level)));
+  const permissionMode: PermissionMode = health?.settings?.permissionMode ?? 'workspace-write';
+  const modelHarnesses = harnesses.filter(({ kind, info }) => (info?.models?.length ?? 0) > 0 || Boolean(defaultModels[kind]));
   const goalDisabled = !goal || goal.archived || savingLimit;
 
   useEffect(() => {
@@ -130,6 +146,7 @@ export function SettingsModal({
   const handleSaveSettings = async (body: {
     defaultEffort?: ReasoningEffort;
     defaultModels?: Partial<Record<HarnessKind, string | null>>;
+    permissionMode?: PermissionMode;
   }) => {
     if (savingSettings) return;
     setSavingSettings(true);
@@ -309,43 +326,90 @@ export function SettingsModal({
               </div>
             </div>
 
-            {harnesses.map(({ kind, label, info }) => {
-              const models = info?.models ?? [];
-              const current = defaultModels[kind] ?? '';
-              if (!models.length && !current) return null;
-              return (
-                <label key={kind} className="tf-settings-field">
-                  <span className="tf-settings-label-row">
-                    <span className="tf-settings-label">{label} 默认模型</span>
-                    {info?.available && (
-                      <span className="tf-mono" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
-                        实际强度 {info.defaultEffort}
+            <div className="tf-settings-field">
+              <div className="tf-settings-label-row">
+                <span className="tf-settings-label">执行权限</span>
+                <span className="tf-mono" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
+                  {permissionMode}
+                </span>
+              </div>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(2, 1fr)',
+                  gap: 6,
+                }}
+                role="group"
+                aria-label="执行权限"
+              >
+                {PERMISSION_MODES.map((mode) => {
+                  const active = permissionMode === mode;
+                  const meta = PERMISSION_MODE_META[mode];
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      disabled={settingsBusy}
+                      aria-pressed={active}
+                      title={meta.title}
+                      onClick={() => void handleSaveSettings({ permissionMode: mode })}
+                      className={active ? 'tf-btn tf-btn-sm tf-btn-primary' : 'tf-btn tf-btn-sm'}
+                      style={{ width: '100%' }}
+                    >
+                      {meta.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {modelHarnesses.length > 0 && (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+                  gap: 8,
+                }}
+              >
+                {modelHarnesses.map(({ kind, label, info }) => {
+                  const models = info?.models ?? [];
+                  const current = defaultModels[kind] ?? '';
+                  return (
+                    <label key={kind} className="tf-settings-field" style={{ minWidth: 0 }}>
+                      <span className="tf-settings-label-row">
+                        <span className="tf-settings-label">{label} 默认模型</span>
+                        {info?.available && (
+                          <span className="tf-mono" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
+                            实际强度 {info.defaultEffort}
+                          </span>
+                        )}
                       </span>
-                    )}
-                  </span>
-                  <select
-                    className="tf-select tf-mono"
-                    disabled={settingsBusy}
-                    value={current}
-                    onChange={(e) =>
-                      void handleSaveSettings({
-                        defaultModels: { [kind]: e.target.value || null },
-                      })
-                    }
-                  >
-                    <option value="">自动（CLI 默认）</option>
-                    {models.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                    {current && !models.includes(current) && (
-                      <option value={current}>{current}</option>
-                    )}
-                  </select>
-                </label>
-              );
-            })}
+                      <select
+                        className="tf-select tf-mono"
+                        style={{ width: '100%', minWidth: 0 }}
+                        disabled={settingsBusy}
+                        value={current}
+                        onChange={(e) =>
+                          void handleSaveSettings({
+                            defaultModels: { [kind]: e.target.value || null },
+                          })
+                        }
+                      >
+                        <option value="">自动（CLI 默认）</option>
+                        {models.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                        {current && !models.includes(current) && (
+                          <option value={current}>{current}</option>
+                        )}
+                      </select>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
           </section>
 
           {goal && (

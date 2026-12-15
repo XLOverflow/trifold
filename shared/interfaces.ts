@@ -11,6 +11,7 @@ import type {
   NativeSessionSummary,
   OrganizeSessionItem,
   OrganizeSessionsPlan,
+  PermissionMode,
   Point,
   PointConclusion,
   PointQuestion,
@@ -138,6 +139,7 @@ export interface EventBusLike {
 export interface UpdateSettingsInput {
   defaultEffort?: ReasoningEffort;
   defaultModels?: Partial<Record<HarnessKind, string | null>>;
+  permissionMode?: PermissionMode;
 }
 
 export interface StoreLike {

@@ -27,7 +27,7 @@ interface InboxViewProps {
       answer: string;
       rerunPoint?: boolean;
     },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onRunPoint: (pointId: string, mode?: 'fresh' | 'resume') => Promise<void>;
   onRunAllStale: () => Promise<void>;
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
@@ -481,7 +481,7 @@ function NeedsHumanCard({
   onAnswer: (
     pointId: string,
     body: { answer: string; rerunPoint?: boolean },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onOpenDetail: () => void;
 }) {
   const q = point.pendingQuestion;
@@ -495,11 +495,11 @@ function NeedsHumanCard({
     if (!text || submittingMode !== null) return;
     setSubmittingMode(rerunPoint ? 'rerun' : 'save');
     try {
-      await onAnswer(point.id, {
+      const submitted = await onAnswer(point.id, {
         answer: text,
         rerunPoint,
       });
-      setAnswer('');
+      if (submitted) setAnswer('');
     } finally {
       setSubmittingMode(null);
     }

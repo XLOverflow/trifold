@@ -6,9 +6,13 @@ export type HarnessKind = 'codex' | 'agy';
 export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
+export const PERMISSION_MODES = ['workspace-write', 'full-access'] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+
 export interface TrifoldSettings {
   defaultEffort: ReasoningEffort;
   defaultModels: Partial<Record<HarnessKind, string>>;
+  permissionMode: PermissionMode;
 }
 
 export type PointStatus =
