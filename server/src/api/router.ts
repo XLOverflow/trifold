@@ -10,7 +10,8 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  REASONING_EFFORTS, type Edge, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort, type Run, type SessionEvent,
+  PERMISSION_MODES, REASONING_EFFORTS,
+  type Edge, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort, type Run, type SessionEvent,
 } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
 import {
@@ -365,6 +366,12 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           !(REASONING_EFFORTS as readonly string[]).includes(body.defaultEffort)
         ) {
           return sendError(res, 400, `defaultEffort must be one of: ${REASONING_EFFORTS.join(', ')}`);
+        }
+        if (
+          body.permissionMode !== undefined &&
+          !(PERMISSION_MODES as readonly string[]).includes(body.permissionMode)
+        ) {
+          return sendError(res, 400, `permissionMode must be one of: ${PERMISSION_MODES.join(', ')}`);
         }
         if (body.defaultModels !== undefined) {
           if (!body.defaultModels || typeof body.defaultModels !== 'object' || Array.isArray(body.defaultModels)) {

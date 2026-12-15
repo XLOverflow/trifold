@@ -9,9 +9,9 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  REASONING_EFFORTS,
+  PERMISSION_MODES, REASONING_EFFORTS,
   type CrossReadRecord, type Edge, type Goal, type GoalGraphSnapshot, type HarnessKind,
-  type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings,
+  type PermissionMode, type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings,
 } from '../../../shared/types.ts';
 import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, wouldCreateCycle } from './graph.ts';
 
@@ -26,6 +26,7 @@ const goalFlags = ['autoAdvance', 'pinned', 'archived'] as const;
 const defaultMaxAutoSpawns = 4;
 const spawnLimitColumn = `maxAutoSpawns INTEGER NOT NULL DEFAULT ${defaultMaxAutoSpawns} CHECK(maxAutoSpawns BETWEEN 0 AND 20)`;
 const effortSet = new Set<string>(REASONING_EFFORTS);
+const permissionModeSet = new Set<string>(PERMISSION_MODES);
 
 function parseEffort(value: unknown): ReasoningEffort | null {
   return typeof value === 'string' && effortSet.has(value) ? (value as ReasoningEffort) : null;
@@ -33,6 +34,14 @@ function parseEffort(value: unknown): ReasoningEffort | null {
 
 function defaultEnvEffort(): ReasoningEffort {
   return parseEffort(process.env.TRIFOLD_DEFAULT_EFFORT?.trim()) ?? 'high';
+}
+
+function parsePermissionMode(value: unknown): PermissionMode | null {
+  return typeof value === 'string' && permissionModeSet.has(value) ? (value as PermissionMode) : null;
+}
+
+function defaultEnvPermissionMode(): PermissionMode {
+  return parsePermissionMode(process.env.TRIFOLD_PERMISSION_MODE?.trim()) ?? 'workspace-write';
 }
 
 function hydrate<T>(row: Record<string, SQLOutputValue>): T {
@@ -304,6 +313,7 @@ export class TrifoldStore implements StoreLike {
     const rows = this.db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
     const map = new Map(rows.map(row => [row.key, row.value]));
     const defaultEffort = parseEffort(map.get('defaultEffort')) ?? defaultEnvEffort();
+    const permissionMode = parsePermissionMode(map.get('permissionMode')) ?? defaultEnvPermissionMode();
     const defaultModels: Partial<Record<HarnessKind, string>> = {};
     const rawModels = map.get('defaultModels');
     if (rawModels) {
@@ -315,7 +325,7 @@ export class TrifoldStore implements StoreLike {
         }
       } catch { /* Ignore corrupted setting JSON and fall back cleanly. */ }
     }
-    return { defaultEffort, defaultModels };
+    return { defaultEffort, defaultModels, permissionMode };
   }
 
   updateSettings(input: UpdateSettingsInput): TrifoldSettings {
@@ -330,6 +340,11 @@ export class TrifoldStore implements StoreLike {
         const effort = parseEffort(input.defaultEffort);
         if (!effort) throw new Error('Invalid defaultEffort');
         upsert.run('defaultEffort', effort, timestamp);
+      }
+      if (input.permissionMode !== undefined) {
+        const mode = parsePermissionMode(input.permissionMode);
+        if (!mode) throw new Error('Invalid permissionMode');
+        upsert.run('permissionMode', mode, timestamp);
       }
       if (input.defaultModels !== undefined) {
         const next: Partial<Record<HarnessKind, string>> = { ...current.defaultModels };
