@@ -15,8 +15,9 @@ import { promisify } from 'node:util';
 import { zstdCompressSync } from 'node:zlib';
 import type {
   CommitOrganizedGoalsResult, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizeSessionItem, OrganizeSessionsPlan,
-  SessionEvent, SessionView,
+  SessionEvent, SessionView, ReasoningEffort,
 } from '../shared/types.ts';
+import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler } from '../server/src/api/router.ts';
 import { planPointContext } from '../server/src/core/context-compiler.ts';
 import { getReadyPoints } from '../server/src/core/graph.ts';
@@ -2139,6 +2140,67 @@ test('every harness names the command or file in its tool call titles, and Codex
     item: { type: 'mcp_tool_call', tool: 'search', arguments: { query: 'abc' } } }))), 'search: abc');
   const notice = parseCodexStreamLine(JSON.stringify({ type: 'item.completed', item: { type: 'error', message: 'plugin config skipped' } }));
   assert.equal(notice.events[0].kind, 'system');
+});
+
+test('each harness gets its own effort for default, explicit and planner runs', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t);
+  isolateHome(t, store.dataDir);
+  for (const key of ['TRIFOLD_AGY_BIN', 'TRIFOLD_CLAUDE_BIN']) setEnv(t, key, bin);
+  const log = join(store.dataDir, 'args.jsonl');
+  // One stub for all three: it records its arguments and replies in the format of the harness that called it.
+  writeFileSync(bin, `#!/usr/bin/env node
+const args = process.argv.slice(2), text = JSON.stringify({ summary: 'ok', ops: [] });
+require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+console.log(JSON.stringify(args[0] === 'exec' ? { type: 'item.completed', item: { type: 'agent_message', text } }
+  : args[0] === '-p' ? { type: 'result', is_error: false, result: text }
+  : { event: 'result', result: { status: 'SUCCESS', response: text } }));
+`, { mode: 0o755 });
+  const lastArgs = () => JSON.parse(readFileSync(log, 'utf8').trim().split('\n').at(-1)!) as string[];
+  const effortOf = (args: string[]) => args[0] === 'exec'
+    ? /model_reasoning_effort="(\w+)"/.exec(args.join(' '))![1] : args[args.indexOf('--effort') + 1];
+  const run = async (harness: HarnessKind, effort?: ReasoningEffort) => {
+    const { point } = store.createPoint({ goalId, taskId, title: harness, prompt: 'Hi', harness });
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => { publish(event); if (event.type === 'run.completed' && event.pointId === point.id) resolve(); };
+    });
+    const { run } = await runner.startPointRun({ pointId: point.id, effort });
+    await done;
+    assert.equal(store.getRun(run.id)!.error, null);
+    return effortOf(lastArgs());
+  };
+  const codexCache = (...efforts: string[]) => {
+    mkdirSync(join(store.dataDir, '.codex'), { recursive: true });
+    writeFileSync(join(store.dataDir, '.codex/config.toml'), 'model = "shared-name"');
+    writeFileSync(join(store.dataDir, '.codex/models_cache.json'), JSON.stringify({ models: [
+      { slug: 'shared-name', supported_reasoning_levels: efforts.map(effort => ({ effort })) },
+    ] }));
+  };
+
+  // Full access applies to workers only, so planners must still be limited.
+  store.updateSettings({ defaultEffort: 'max', permissionMode: 'full-access' });
+  const planner: Record<HarnessKind, (args: string[]) => boolean> = {
+    codex: args => args.includes('sandbox_mode="read-only"') && args.includes('--ephemeral'),
+    agy: args => args.includes('plan') && args.includes('--sandbox'),
+    claude: args => args[args.indexOf('--tools') + 1] === '' && args.join(' ').includes('"disableAllHooks":true'),
+  };
+  for (const [levels, codex] of [[['low'], 'low'], [['low', 'medium'], 'medium']] as const) {
+    codexCache(...levels);
+    // The same name in the Codex cache must not matter to Claude Code.
+    for (const model of [null, 'shared-name']) {
+      store.updateSettings({ defaultModels: { claude: model } });
+      const expected = { codex, agy: 'xhigh', claude: 'max' };
+      for (const harness of HARNESSES) {
+        assert.equal(await run(harness), expected[harness], `${harness} default`);
+        assert.equal(await run(harness, 'high'), 'high', `${harness} explicit`);
+        await runner.planGraph({ goalId, instruction: 'x', harness });
+        const args = lastArgs();
+        assert.equal(effortOf(args), expected[harness], `${harness} planner`);
+        assert.ok(planner[harness](args), `${harness} planner stays limited: ${args.join(' ')}`);
+        assert.ok(!/dangerously|bypassPermissions/.test(args.join(' ')), harness);
+      }
+    }
+  }
 });
 
 test('a cached Codex probe answers effort questions without reading its files again', async t => {
