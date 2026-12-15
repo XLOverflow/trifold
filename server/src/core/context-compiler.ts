@@ -13,7 +13,7 @@ import type {
   Task,
   UpstreamContextItem,
 } from '../../../shared/types.ts';
-import { formatRemoteCd } from '../harnesses/ssh.ts';
+import { formatSshExample } from '../harnesses/ssh.ts';
 import { GOAL_CWD_CHANGED, GOAL_DESCRIPTION_CHANGED, GOAL_REMOTE_CHANGED, TASK_DESCRIPTION_CHANGED } from './graph.ts';
 
 function hasContextReason(reason: string | null | undefined, token: string): boolean {
@@ -383,18 +383,18 @@ export function planPointContext(args: {
     hasContextReason(point.staleReason, GOAL_CWD_CHANGED) ||
     hasContextReason(inheritBase?.staleReason, GOAL_CWD_CHANGED) ||
     remoteChanged;
-  const workspaceBlock = !includeCwd
-    ? ''
-    : goal.remote
-      ? [
-          `Remote SSH target: ${goal.remote.sshTarget}`,
-          `Remote working directory: ${goal.remote.remoteCwd}`,
-          `Local scratch cwd: ${goal.cwd}`,
-          `Remote execution rule: The codebase and runtime live on the remote host (no local mirror). Run file reads, edits, git, builds, and tests via non-interactive SSH: ssh -o BatchMode=yes -- ${goal.remote.sshTarget} "${formatRemoteCd(goal.remote.remoteCwd)} && <cmd>". Batch independent read-only checks into one SSH call when possible. Keep Trifold CLI calls (node "$TRIFOLD_CLI" ...) local; $TRIFOLD_SSH_TARGET and $TRIFOLD_REMOTE_CWD are exported.`,
-        ].join('\n')
-      : remoteChanged
-        ? `Workspace cwd: ${goal.cwd}\nRemote SSH target: none (local workspace)`
-        : `Workspace cwd: ${goal.cwd}`;
+  // A resumed thread may still refer to a previous host even after an answer cleared staleReason.
+  const workspaceBlock = goal.remote
+    ? [
+        `Remote SSH target: ${goal.remote.sshTarget}`,
+        `Remote working directory: ${goal.remote.remoteCwd}`,
+        `Local scratch cwd: ${goal.cwd}`,
+        `Remote execution rule: The codebase and runtime live on the remote host (no local mirror). Run file reads, edits, git, builds, and tests via non-interactive SSH: ${formatSshExample(goal.remote)}. Batch independent read-only checks into one SSH call when possible. Keep Trifold CLI calls (node "$TRIFOLD_CLI" ...) local; $TRIFOLD_SSH_TARGET and $TRIFOLD_REMOTE_CWD are exported.`,
+      ].join('\n')
+    : [
+        includeCwd && `Workspace cwd: ${goal.cwd}`,
+        (remoteChanged || hasPriorPrefix) && 'Remote SSH target: none (local workspace)',
+      ].filter(Boolean).join('\n');
   const includeTask =
     needsTrifoldContext ||
     Boolean(inheritBase && inheritBase.taskId !== point.taskId) ||

@@ -34,7 +34,7 @@ import {
   InvalidEdgeEndpointError, InvalidRemoteConfigError, InvalidTargetTaskError, TargetGoalNotFoundError,
 } from '../core/store.ts';
 import {
-  type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError,
+  type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
 import { listSshHosts, normalizeGoalRemote, sameGoalRemote, testSshWorkspace } from '../harnesses/ssh.ts';
 
@@ -45,7 +45,6 @@ export interface PickDirectoryResult {
 
 export class PickerUnavailableError extends Error {}
 class InvalidRequestError extends Error {}
-class WorkerConflictError extends Error {}
 
 type GraphCaller = { runId?: unknown; callerPointId?: unknown };
 
@@ -888,40 +887,39 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const existing = store.getPoint(pointId);
           if (!existing) return sendError(res, 404, 'Point not found');
           const answer = body.answer.trim();
-          const now = new Date().toISOString();
-          const question = existing.pendingQuestion?.question;
-          const decision = `${question ? question + ' → ' : ''}拍板决定：${answer}`;
-          const updated = store.updatePoint(pointId, {
-            prompt: [existing.prompt, decision].filter(Boolean).join('\n\n'),
-            lockedByHuman: true,
-            pendingQuestion: null,
-            status: body.rerunPoint ? 'pending' : 'done',
-            staleReason: null,
-            conclusion: {
-              summary: [existing.conclusion?.summary, decision].filter(Boolean).join('\n\n'),
-              artifacts: existing.conclusion?.artifacts ?? [],
-              highlights: [...(existing.conclusion?.highlights ?? []), decision],
-              updatedAt: now,
-              source: 'human_edit',
-            },
-            bumpVersion: true,
-          })!;
+          let staledPointIds: string[] = [];
+          const applyAnswer = () => store.transaction(() => {
+            const question = existing.pendingQuestion?.question;
+            const decision = `${question ? question + ' → ' : ''}拍板决定：${answer}`;
+            const updated = store.updatePoint(pointId, {
+              prompt: [existing.prompt, decision].filter(Boolean).join('\n\n'),
+              lockedByHuman: true,
+              pendingQuestion: null,
+              status: body.rerunPoint ? 'pending' : 'done',
+              staleReason: null,
+              conclusion: {
+                summary: [existing.conclusion?.summary, decision].filter(Boolean).join('\n\n'),
+                artifacts: existing.conclusion?.artifacts ?? [],
+                highlights: [...(existing.conclusion?.highlights ?? []), decision],
+                updatedAt: new Date().toISOString(),
+                source: 'human_edit',
+              },
+              bumpVersion: true,
+            })!;
+            staledPointIds = propagateStale(store, pointId, `上游节点「${updated.title}」已拍板 (v${updated.version})`);
+            return updated;
+          });
 
-          const staledPointIds = propagateStale(
-            store,
-            pointId,
-            `上游节点「${updated.title}」已拍板 (v${updated.version})`,
-          );
-
-          let run = undefined;
+          let run;
           if (body.rerunPoint) {
             const started = await runner.startPointRun({
               pointId,
               mode: existing.nativeSessionId ? 'resume' : 'fresh',
-            });
+            }, applyAnswer);
             run = started.run;
-          } else if (updated.status === 'done') {
-            void runner.maybeAutoAdvance(updated.goalId);
+          } else {
+            applyAnswer();
+            void runner.maybeAutoAdvance(existing.goalId);
           }
 
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });

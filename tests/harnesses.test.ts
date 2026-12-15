@@ -2294,6 +2294,92 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   }
 });
 
+function remoteFixture(t: TestContext) {
+  const setup = fixture(t);
+  const { store, goalId, bin } = setup;
+  const ssh = join(store.dataDir, 'ssh');
+  setEnv(t, 'TRIFOLD_SSH_BIN', ssh);
+  writeFileSync(ssh, '#!/bin/sh\necho /repo\n', { mode: 0o755 });
+  store.updateGoal(goalId, { remote: { sshTarget: 'devbox', remoteCwd: '/repo' } });
+  stubSuccessfulWorker(bin);
+  return setup;
+}
+
+test('SSH stop during pre-flight cancels the launch without creating a Run', async t => {
+  const { runner, create, store } = remoteFixture(t);
+  const pointId = create('P');
+  const launch = runner.startPointRun({ pointId });
+  assert.deepEqual(runner.getLiveRunIds(), []);
+  await runner.stopPointRun(pointId);
+  await assert.rejects(launch, /cancel/i);
+  assert.equal(store.listRunsForPoint(pointId).length, 0);
+});
+
+test('SSH failure before answer and rerun leaves the human gate intact for retry', async t => {
+  const { apiUrl, bin, store, goalId, create, completed } = await httpFixture(t);
+  const ssh = join(store.dataDir, 'ssh');
+  setEnv(t, 'TRIFOLD_SSH_BIN', ssh);
+  writeFileSync(ssh, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  stubSuccessfulWorker(bin);
+  store.updateGoal(goalId, { remote: { sshTarget: 'devbox', remoteCwd: '/repo' } });
+  const id = create('Gate');
+  const gate = store.updatePoint(id, { status: 'needs_human', pendingQuestion: { question: 'Which zone?', options: [], askedAt: now } });
+  const answer = () => fetch(apiUrl + '/api/points/' + id + '/answer', {
+    method: 'POST', body: JSON.stringify({ answer: 'Use UTC', rerunPoint: true }),
+  });
+  assert.equal((await answer()).status, 502);
+  assert.deepEqual(store.getPoint(id), gate);
+  assert.deepEqual(store.listRunsForPoint(id), []);
+  writeFileSync(ssh, '#!/bin/sh\necho /repo\n');
+  assert.equal((await answer()).status, 200);
+  await completed;
+  assert.equal(store.getPoint(id)?.lockedByHuman, true);
+  assert.equal(store.listRunsForPoint(id)[0].compiledPrompt.match(/Use UTC/g)?.length, 1);
+});
+
+test('SSH pre-flight cannot launch two workers for the same Point', async t => {
+  const { runner, create, completed, store } = remoteFixture(t);
+  const pointId = create('P');
+  const results = await Promise.allSettled([runner.startPointRun({ pointId }), runner.startPointRun({ pointId })]);
+  await completed;
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(store.listRunsForPoint(pointId).length, 1);
+});
+
+test('SSH pre-flight discards a launch when the remote workspace changes', async t => {
+  const { runner, create, goalId, store } = remoteFixture(t);
+  const pointId = create('P');
+  const launch = runner.startPointRun({ pointId });
+  store.updateGoal(goalId, { remote: { sshTarget: 'devbox', remoteCwd: '/other' } });
+  await assert.rejects(launch, /changed/i);
+  assert.equal(store.listRunsForPoint(pointId).length, 0);
+  assert.equal(store.getPoint(pointId)?.status, 'pending');
+});
+
+test('SSH waves recheck automatic dispatch and new dependencies before starting workers', async t => {
+  const { runner, create, goalId, store } = remoteFixture(t);
+  const pointId = create('P');
+  store.updateGoal(goalId, { autoAdvance: true });
+  const auto = runner.maybeAutoAdvance(goalId);
+  store.updateGoal(goalId, { autoAdvance: false });
+  assert.deepEqual((await auto).startedRuns, []);
+  const manual = runner.runReadyPoints({ goalId });
+  const input = create('New input');
+  store.createEdge({ goalId, fromPointId: input, toPointId: pointId });
+  assert.deepEqual(await manual, { startedRuns: [], skippedPointIds: [pointId] });
+  assert.deepEqual(store.listRunsForGoal(goalId), []);
+});
+
+test('SSH auto-advance honors a human gate activated during pre-flight', async t => {
+  const { runner, create, goalId, store } = remoteFixture(t);
+  const pointId = create('P');
+  store.updateGoal(goalId, { autoAdvance: true });
+  const wave = runner.maybeAutoAdvance(goalId);
+  store.updatePoint(create('Gate'), { status: 'needs_human' });
+  assert.deepEqual((await wave).startedRuns, []);
+  assert.equal(store.listRunsForPoint(pointId).length, 0);
+});
+
 test('remote SSH Goal runs pre-flight check before launch and exports SSH env vars to workers', async t => {
   const { store, bus, bin, runner } = fixture(t, 'TRIFOLD_CODEX_BIN');
   const sshBin = join(store.dataDir, 'fake-ssh');

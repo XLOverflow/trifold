@@ -37,6 +37,10 @@ All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), 
 - `disabled`: no automatic persistent reuse detected. To opt in, use the sidebar’s copy button and put the options at the start of the matching host-specific block in `~/.ssh/config`. This affects other clients using that host too. The suggested master expires after five idle minutes.
 - `unknown`: the effective configuration could not be read. This does not fail a successful workspace check.
 
+Switching a local Goal to SSH without an explicit `cwd` allocates the same isolated scratch directory as creating an SSH Goal. Editing an existing SSH target preserves its scratch directory. On every inherited or resumed turn the worker receives the current SSH instructions or an explicit return to local execution, even after a failure, stop or human answer.
+
+A manual start or ready wave checks its SSH workspace once before creating any Run. While waiting, the Point is reserved, not live. Stop cancels its launch. The runner rechecks the workspace and Point, and re-evaluates wave eligibility (including automatic gates and available slots) before dispatch. A duplicate, cancelled or conflicting manual start returns `409`; failed connectivity returns `502`. For `answer` with `rerunPoint: true`, an SSH pre-flight failure leaves the decision and gate unchanged.
+
 Trifold does not edit SSH configuration or replay remote commands. Batch independent read-only checks in one SSH invocation when practical.
 
 #### Native session organization

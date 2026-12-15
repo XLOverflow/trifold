@@ -420,19 +420,17 @@ export class TrifoldStore implements StoreLike {
     return this.one('SELECT * FROM goals WHERE id = ?', key);
   }
 
+  private remoteScratch(goalId: string): string {
+    const cwd = join(this.dataDir, 'remote-workspaces', goalId);
+    mkdirSync(cwd, { recursive: true });
+    return cwd;
+  }
+
   createGoal(input: CreateGoalInput): Goal {
     const timestamp = now();
     const goalId = id('g');
     const remote = normalizeGoalRemote(input.remote);
-    let cwd = input.cwd?.trim() || '';
-    if (!cwd) {
-      if (remote) {
-        cwd = join(this.dataDir, 'remote-workspaces', goalId);
-        mkdirSync(cwd, { recursive: true });
-      } else {
-        cwd = process.cwd();
-      }
-    }
+    const cwd = input.cwd?.trim() || (remote ? this.remoteScratch(goalId) : process.cwd());
     return this.one<Goal>(`
       INSERT INTO goals (id, title, description, cwd, remote, createdAt, updatedAt, maxAutoSpawns)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, goalId, input.title, input.description ?? '',
@@ -444,14 +442,11 @@ export class TrifoldStore implements StoreLike {
     if (input.remote !== undefined) {
       patch.remote = normalizeGoalRemote(input.remote);
     }
-    if (patch.remote && patch.cwd !== undefined && !patch.cwd.trim()) {
-      const scratch = join(this.dataDir, 'remote-workspaces', key);
-      mkdirSync(scratch, { recursive: true });
-      patch.cwd = scratch;
-    } else if (patch.cwd !== undefined) {
-      const trimmed = patch.cwd.trim();
-      if (!trimmed) delete patch.cwd;
-      else patch.cwd = trimmed;
+    const cwd = patch.cwd?.trim();
+    if (patch.remote && !cwd && (patch.cwd !== undefined || this.getGoal(key)?.remote === null)) {
+      patch.cwd = this.remoteScratch(key);
+    } else {
+      patch.cwd = cwd || undefined;
     }
     return this.update<Goal>('goals', key, patch, ['title', 'description', 'cwd', 'remote', 'maxAutoSpawns', ...goalFlags]);
   }

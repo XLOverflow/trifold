@@ -69,6 +69,12 @@ export function formatRemoteCd(remoteCwd: string): string {
   return `cd -- ${shellSingleQuote(remoteCwd)}`;
 }
 
+/** The local shell must pass the entire command literally to the remote shell. */
+export function formatSshExample(remote: GoalRemoteConfig): string {
+  const command = formatRemoteCd(remote.remoteCwd) + ' && <cmd>';
+  return `ssh -o BatchMode=yes -- ${remote.sshTarget} ${shellSingleQuote(command)}`;
+}
+
 function formatSshFailure(remote: GoalRemoteConfig, err: unknown, stderr: string): string {
   const detail = stderr.trim().split('\n').map((l) => l.trim()).filter(Boolean).slice(-2).join(' | ');
   const e = err as { code?: unknown; killed?: boolean; signal?: string; message?: string };

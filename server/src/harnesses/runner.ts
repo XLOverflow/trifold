@@ -3,10 +3,11 @@ import type { ChildProcess } from 'node:child_process';
 import { closeSync, mkdirSync, openSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { HARNESSES, isHarness } from '../../../shared/types.ts';
 import type {
-  CommitOrganizedGoalsResult, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
+  CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
@@ -23,9 +24,10 @@ import {
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
   parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from './parsers.ts';
-import { testSshWorkspace } from './ssh.ts';
+import { sameGoalRemote, testSshWorkspace } from './ssh.ts';
 
 export class SshPrecheckError extends Error {}
+export class WorkerConflictError extends Error {}
 
 type Event = Omit<SessionEvent, 'index'>;
 type RunnerOptions = {
@@ -430,6 +432,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   private readonly activeProcesses = new Map<string, Active>();
   private readonly plannerProcesses = new Set<ChildProcess>();
   private shutdownPromise: Promise<void> | undefined;
+  private readonly checking = new Map<string, Point>();
 
   constructor(options: RunnerOptions) {
     this.options = options;
@@ -460,29 +463,59 @@ export class HarnessRunner implements HarnessRunnerLike {
     eventBus.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
   }
 
-  async startPointRun(args: Args<'startPointRun'>) {
+  private async preflight(remote: GoalRemoteConfig, candidates: Point[]) {
+    const pending = candidates.filter(p => !this.checking.has(p.id));
+    if (!pending.length) return [];
+    for (const p of pending) this.checking.set(p.id, p);
+    // Stop removes the reservation; an immediate retry owns a different Point snapshot.
+    const owns = (p: Point) => this.checking.get(p.id) === p;
+    try {
+      const check = await testSshWorkspace(remote);
+      if (this.shutdownPromise) throw new Error('Server is shutting down');
+      if (!check.ok) throw new SshPrecheckError(check.error || `SSH check failed for ${remote.sshTarget}`);
+      return pending.filter(owns);
+    } finally {
+      for (const p of pending) if (owns(p)) this.checking.delete(p.id);
+    }
+  }
+
+  async startPointRun(args: Args<'startPointRun'>, applyAnswer?: () => Point) {
+    const { store } = this.options;
+    if (this.shutdownPromise) throw new Error('Server is shutting down');
+    const point = store.getPoint(args.pointId);
+    if (!point) throw new Error('Point not found');
+    if (this.checking.has(point.id) || this.activeProcesses.has(point.id) || point.status === 'running') {
+      throw new WorkerConflictError('Point is already running');
+    }
+    const goal = store.getGoal(point.goalId);
+    if (!goal) throw new Error('Goal not found');
+    if (goal.remote && !(await this.preflight(goal.remote, [point])).length) {
+      throw new WorkerConflictError('SSH launch cancelled');
+    }
+    return this.launchPointRun(args, point, goal, applyAnswer);
+  }
+
+  // No await between validating the checked workspace and claiming the Point.
+  private launchPointRun(args: Args<'startPointRun'>, selected: Point, checked: Goal, applyAnswer?: () => Point) {
     const { store, eventBus, apiUrl, cliPath } = this.options;
     const { pointId, mode = 'auto', inheritFromPointId, inheritStrategy, extraInstruction } = args;
-    const point = store.getPoint(pointId);
-    if (!point) throw new Error('Point not found');
     if (this.shutdownPromise) throw new Error('Server is shutting down');
-    if (this.activeProcesses.has(pointId) || point.status === 'running') throw new Error('Point is already running');
-    const { goalId } = point;
-    const goal = store.getGoal(goalId), task = store.getTask(point.taskId);
-    if (!goal || !task) throw new Error('Goal or task not found');
-    const harness = args.harness ?? point.harness;
-    if (!isHarness(harness)) throw new Error('Invalid harness');
-    if (goal.remote) {
-      const sshCheck = await testSshWorkspace(goal.remote);
-      // Shutdown may have begun during the check, and it only stops runs that already exist.
-      if (this.shutdownPromise) throw new Error('Server is shutting down');
-      if (!sshCheck.ok) {
-        throw new SshPrecheckError(sshCheck.error || `SSH check failed for ${goal.remote.sshTarget}`);
-      }
-      if (goal.cwd === join(store.dataDir, 'remote-workspaces', goal.id)) {
-        mkdirSync(goal.cwd, { recursive: true });
-      }
+    const current = checked.remote ? store.getPoint(pointId) : selected;
+    const goal = checked.remote ? store.getGoal(checked.id) : checked;
+    if (!current || !goal || !isDeepStrictEqual(current, selected) ||
+        goal.cwd !== checked.cwd || !sameGoalRemote(goal.remote, checked.remote)) {
+      throw new WorkerConflictError('Point or workspace changed during SSH pre-flight. Refresh and retry.');
     }
+    if (this.activeProcesses.has(pointId) || current.status === 'running') throw new WorkerConflictError('Point is already running');
+    const { goalId } = current;
+    const task = store.getTask(current.taskId);
+    if (!task) throw new Error('Task not found');
+    const harness = args.harness ?? current.harness;
+    if (!isHarness(harness)) throw new Error('Invalid harness');
+    if (goal.remote && goal.cwd === join(store.dataDir, 'remote-workspaces', goal.id)) {
+      mkdirSync(goal.cwd, { recursive: true });
+    }
+    const point = applyAnswer ? applyAnswer() : current;
     const settings = store.getSettings();
     const effort: ReasoningEffort = args.effort ?? settings.defaultEffort;
     const explicitEffort = Boolean(args.effort);
@@ -658,6 +691,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   async stopPointRun(pointId: string) {
+    this.checking.delete(pointId);
     const active = this.activeProcesses.get(pointId);
     if (active) await this.stopActive(active);
     return this.options.store.getPoint(pointId);
@@ -687,20 +721,10 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   async maybeAutoAdvance(goalId: string): Promise<{ startedRuns: Run[]; pausedReason?: string }> {
-    const { store } = this.options;
     try {
-      if (this.shutdownPromise || !store.getGoal(goalId)?.autoAdvance) return { startedRuns: [] };
-      const points = store.listPoints(goalId);
-      const pointsById = new Map(points.map(p => [p.id, p]));
-      const edges = store.listEdges(goalId);
-      const blocker = points.find(p => p.status === 'failed' || isActiveHumanGate(p, pointsById, edges));
-      if (blocker) return { startedRuns: [], pausedReason: blocker.status };
-
-      const { startedRuns } = await this.runReadyPoints(
-        { goalId, includeStale: false, maxConcurrency: 3 },
-        (pointId, error) => console.error('Auto-advance failed to start point', pointId, error),
-      );
-      return { startedRuns };
+      if (this.shutdownPromise || !this.options.store.getGoal(goalId)?.autoAdvance) return { startedRuns: [] };
+      const { startedRuns, pausedReason } = await this.runReadyPoints({ goalId }, true);
+      return pausedReason ? { startedRuns, pausedReason } : { startedRuns };
     } catch (error) {
       console.error('Failed to auto-advance goal', goalId, error);
       return { startedRuns: [], pausedReason: 'error' };
@@ -708,28 +732,49 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   async runReadyPoints(
-    { goalId, includeStale, maxConcurrency = 3 }: Args<'runReadyPoints'>,
-    onStartError?: (pointId: string, error: unknown) => void,
+    { goalId, includeStale, maxConcurrency = 3 }: Args<'runReadyPoints'>, automatic = false,
   ) {
     const { store } = this.options;
-    const points = store.listPoints(goalId);
-    const edges = store.listEdges(goalId);
-    const ready = getReadyPoints(points, edges, includeStale);
-    const waitingForExit = new Set(edges.filter(e => this.activeProcesses.has(e.fromPointId)).map(e => e.toPointId));
-    const slots = Math.max(0, Math.floor(maxConcurrency) - points.filter(p => this.activeProcesses.has(p.id)).length);
-    const candidates = ready.filter(p => !waitingForExit.has(p.id)).slice(0, slots);
-    const started = await Promise.all(candidates.map(async point => {
-      try {
-        return (await this.startPointRun({ pointId: point.id })).run;
-      } catch (error) {
-        if (!onStartError) throw error;
-        onStartError(point.id, error);
-        return null;
+    if (this.shutdownPromise) throw new Error('Server is shutting down');
+    const goal = store.getGoal(goalId);
+    if (!goal) throw new Error('Goal not found');
+    const select = () => {
+      const points = store.listPoints(goalId);
+      const edges = store.listEdges(goalId);
+      const ready = getReadyPoints(points, edges, includeStale);
+      if (automatic) {
+        const byId = new Map(points.map(p => [p.id, p]));
+        const blocker = points.find(p => p.status === 'failed' || isActiveHumanGate(p, byId, edges));
+        if (blocker || !store.getGoal(goalId)?.autoAdvance) return { ready, candidates: [], pausedReason: blocker?.status };
       }
-    }));
-    const startedRuns = started.filter(run => run !== null);
+      const waitingForExit = new Set(edges.filter(e => this.activeProcesses.has(e.fromPointId)).map(e => e.toPointId));
+      const slots = Math.max(0, Math.floor(maxConcurrency) - points.filter(p => this.activeProcesses.has(p.id)).length);
+      return { ready, candidates: ready.filter(p => !waitingForExit.has(p.id)).slice(0, slots) };
+    };
+    const { ready, candidates, pausedReason } = select();
+    let eligible = candidates;
+    if (goal.remote && candidates.length) {
+      // One SSH check per workspace. Never widen the requested wave while waiting.
+      const checked = await this.preflight(goal.remote, candidates);
+      const current = select();
+      if (current.pausedReason) {
+        return { startedRuns: [], skippedPointIds: ready.map(p => p.id), pausedReason: current.pausedReason };
+      }
+      const ids = new Set(current.candidates.map(p => p.id));
+      eligible = checked.filter(p => ids.has(p.id));
+    }
+    const startedRuns: Run[] = [];
+    for (const point of eligible) {
+      try {
+        startedRuns.push(this.launchPointRun({ pointId: point.id }, point, goal).run);
+      } catch (error) {
+        if (!automatic) throw error;
+        console.error('Auto-advance failed to start point', point.id, error);
+      }
+    }
     const startedIds = new Set(startedRuns.map(run => run.pointId));
-    return { startedRuns, skippedPointIds: ready.filter(p => !startedIds.has(p.id)).map(p => p.id) };
+    const skippedPointIds = ready.filter(p => !startedIds.has(p.id)).map(p => p.id);
+    return { startedRuns, skippedPointIds, ...(pausedReason && { pausedReason }) };
   }
 
   async planGraph({ goalId, instruction, harness = 'codex' }: Args<'planGraph'>) {

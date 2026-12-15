@@ -1523,7 +1523,8 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   assert.deepEqual((await request('PATCH', goalPath, { description: 'No network' })).staledPointIds, []);
   assert.deepEqual((await request('PATCH', goalPath, { description: '' })).staledPointIds, [a.id]);
   await request('PATCH', path, { lockedByHuman: false });
-  const startMock = t.mock.method(runner, 'startPointRun', async () => ({ point: store.getPoint(a.id)!, run: null }));
+  const startMock = t.mock.method(runner, 'startPointRun', async (_args: Parameters<HarnessRunner['startPointRun']>[0], applyAnswer: () => Point) =>
+    ({ point: applyAnswer(), run: null }));
   const rerun = await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true });
   assert.equal(rerun.point.lockedByHuman, true);
   assert.match(rerun.point.prompt, /UTC[\s\S]*No weekends/);
@@ -1830,6 +1831,51 @@ esac
   assert.equal(failed.reuse, undefined);
 });
 
+test('switching a local Goal to SSH isolates the original checkout unless cwd is explicit', async t => {
+  const { store, goalId, request } = apiFixture(t);
+  const remote = { sshTarget: 'devbox', remoteCwd: '/repo' };
+  const path = 'goals/' + goalId;
+  const { goal } = await request('PATCH', path, { remote });
+  assert.equal(goal.cwd, join(store.dataDir, 'remote-workspaces', goalId));
+  assert.ok(existsSync(goal.cwd));
+  const custom = join(store.dataDir, 'custom');
+  await request('PATCH', path, { remote: null, cwd: store.dataDir });
+  await request('PATCH', path, { remote, cwd: custom });
+  const edited = await request('PATCH', path, { remote: { ...remote, remoteCwd: '/new' } });
+  assert.equal(edited.goal.cwd, custom);
+});
+
+test('SSH execution example preserves the exact directory through both shells', async t => {
+  const { store, request, point, goalId } = apiFixture(t);
+  const remoteCwd = join(store.dataDir, "user's $USER \"project\"");
+  mkdirSync(remoteCwd);
+  await request('PATCH', 'goals/' + goalId, { remote: { sshTarget: 'devbox', remoteCwd } });
+  const { compiledPrompt } = await request('GET', 'points/' + point('Check').id + '/context');
+  const command = compiledPrompt.match(/ssh -o BatchMode=yes -- devbox .*?(?=\. Batch independent)/)?.[0];
+  assert.ok(command);
+  const result = execFileSync('sh', ['-c', 'ssh() { sh -c "$5"; }; ' + command.replace('<cmd>', 'pwd')], { encoding: 'utf8' });
+  assert.equal(result.trim(), remoteCwd);
+});
+
+test('SSH resume overrides old workspace instructions after failure or a human decision', async t => {
+  const { store, goalId, request, point } = apiFixture(t);
+  const p = point('Check');
+  const path = 'points/' + p.id;
+  const remote = { sshTarget: 'devbox', remoteCwd: '/repo' };
+  await request('PATCH', 'goals/' + goalId, { remote });
+  store.updatePointRuntime(p.id, { status: 'failed', nativeSessionId: 'thread', sessionVersion: p.version });
+  await request('PATCH', 'goals/' + goalId, { remote: null, cwd: store.dataDir });
+  assert.equal(store.getPoint(p.id)?.status, 'failed');
+  const local = await request('GET', path + '/context?mode=resume');
+  assert.match(local.compiledPrompt, /Remote SSH target: none/);
+  store.updatePointRuntime(p.id, { status: 'needs_human' });
+  await request('PATCH', 'goals/' + goalId, { remote });
+  await request('POST', path + '/answer', { answer: 'Continue' });
+  const resumed = await request('GET', path + '/context?mode=resume');
+  assert.match(resumed.compiledPrompt, /Remote SSH target: devbox/);
+  assert.match(resumed.compiledPrompt, /Remote working directory: \/repo/);
+});
+
 test('remote SSH Goal validates inputs, allocates isolated scratch cwd, propagates staleness, and updates context', async t => {
   const { store, request } = apiFixture(t, {
     testSsh: async (remote) => ({
@@ -1867,7 +1913,7 @@ test('remote SSH Goal validates inputs, allocates isolated scratch cwd, propagat
   });
   assert.ok(freshPlan.compiledPrompt.includes('Remote SSH target: devbox'));
   assert.ok(freshPlan.compiledPrompt.includes('Remote working directory: ~/repo/app'));
-  assert.ok(freshPlan.compiledPrompt.includes("cd -- ~/'repo/app' && <cmd>"));
+  assert.match(freshPlan.compiledPrompt, /cd -- ~\/.*repo\/app.* && <cmd>/);
   assert.match(freshPlan.compiledPrompt, /batch independent read-only/i);
 
   store.updatePointRuntime(p.id, { status: 'done', conclusion, nativeSessionId: 'native-ssh-1', sessionVersion: 1 });
