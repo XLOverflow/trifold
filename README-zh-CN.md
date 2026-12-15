@@ -93,7 +93,7 @@ Trifold 既是可直接使用的本地工具，也是验证“图式 Agent 范�
 
 ## 参与贡献
 
-[开发环境与检查清单](./CONTRIBUTING.md) · [报告问题或建议功能](https://github.com/liubf21/trifold/issues/new/choose)
+[开发环境与检查清单](./CONTRIBUTING.md) · [更新日志](./CHANGELOG.md) · [安全说明](./SECURITY.md) · [报告问题或建议功能](https://github.com/liubf21/trifold/issues/new/choose)
 
 ## 面向 AI Agent
 

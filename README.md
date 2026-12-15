@@ -93,7 +93,7 @@ Trifold is both a usable local tool and an open testbed for graph-native agent o
 
 ## Contributing
 
-[Development setup and checks](./CONTRIBUTING.md) · [Report a bug or propose a feature](https://github.com/liubf21/trifold/issues/new/choose)
+[Development setup and checks](./CONTRIBUTING.md) · [Changelog](./CHANGELOG.md) · [Security policy](./SECURITY.md) · [Report a bug or propose a feature](https://github.com/liubf21/trifold/issues/new/choose)
 
 ## For AI Agents
 
