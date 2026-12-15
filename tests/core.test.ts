@@ -942,6 +942,49 @@ function apiFixture(
   return { ...setup, request, runner, eventBus };
 }
 
+test('API rejects cross-origin and DNS-rebinding requests but keeps local clients working', async t => {
+  const { store } = fixture(t);
+  const eventBus = new TrifoldEventBus();
+  const call = async (headers: Record<string, string>, method = 'GET', apiUrl = 'http://127.0.0.1:4319') => {
+    const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl });
+    const req = new IncomingMessage(new Socket());
+    Object.assign(req, { method, url: '/api/goals', headers });
+    req.push(method === 'POST' ? '{"title":"Probe"}' : null);
+    if (method === 'POST') req.push(null);
+    const res = new ServerResponse(req);
+    t.mock.method(res, 'end', () => res);
+    await createRequestHandler({ store, eventBus, runner, staticDir: store.dataDir, apiUrl })(req, res);
+    assert.equal(res.getHeader('access-control-allow-origin'), undefined);
+    return res.statusCode;
+  };
+  const host = '127.0.0.1:4319';
+  const goalCount = store.listGoals().length;
+
+  for (const origin of ['https://example.com', 'null', 'http://127.0.0.1.example.com', 'http://localhost.example.com', 'http://192.168.1.5:4319',
+    // Unrelated local apps, and same host with another scheme, name or port.
+    'http://localhost:3000', 'http://127.0.0.1:5179', 'http://localhost:4319', 'https://127.0.0.1:4319', 'http://127.0.0.1']) {
+    assert.equal(await call({ host, origin }), 403, origin);
+    // text/plain is a CORS "simple" request: browsers send it without a preflight.
+    assert.equal(await call({ host, origin, 'content-type': 'text/plain' }, 'POST'), 403, origin);
+    assert.equal(await call({ host, origin }, 'OPTIONS'), 403, origin);
+  }
+  for (const bad of ['evil.example:4319', '127.0.0.1.evil.example', 'bad host']) {
+    assert.equal(await call({ host: bad }), 403, bad);
+    assert.equal(await call({ host: bad, origin: `http://${bad}` }, 'POST'), 403, bad);
+  }
+  assert.equal(store.listGoals().length, goalCount, 'rejected writes have no effect');
+
+  assert.equal(await call({ host }), 200, 'CLI/MCP send no Origin');
+  assert.equal(await call({ host, origin: `http://${host}` }, 'POST'), 201, 'same origin');
+  assert.equal(await call({ host }, 'POST'), 201, 'CLI/MCP and the Vite proxy write without Origin');
+  assert.equal(await call({ host: 'localhost:4319', origin: 'http://localhost:4319' }), 200, 'opened as localhost');
+  assert.equal(await call({ host: '[::1]:4319', origin: 'http://[::1]:4319' }), 200, 'IPv6 loopback');
+  // TRIFOLD_HOST=0.0.0.0 reached by address, and TRIFOLD_HOST set to a name.
+  assert.equal(await call({ host: '192.168.1.5:80', origin: 'http://192.168.1.5' }, 'GET', 'http://0.0.0.0:80'), 200);
+  assert.equal(await call({ host: 'devbox:9000', origin: 'http://devbox:9000' }, 'GET', 'http://DevBox:9000'), 200);
+  assert.equal(await call({ host: '[::1]:4319' }, 'GET', 'http://:::4319'), 200, 'unparseable apiUrl (TRIFOLD_HOST=::)');
+});
+
 test('GET /api/health counts live runs globally and lists sorted, distinct Goal IDs', async t => {
   const { store, goalId, point, run, runner, request } = apiFixture(t);
   t.mock.method(runner, 'detectHarnesses', async () => []);
