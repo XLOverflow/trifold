@@ -1916,8 +1916,21 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
     // This flag would let a worker leave the sandbox and write anywhere.
     assert.ok(!sandboxArgs.includes('--dangerously-skip-permissions'));
     const { permissions } = JSON.parse(sandboxArgs[sandboxArgs.indexOf('--settings') + 1]);
-    assert.ok(permissions.allow.includes('command(node "$TRIFOLD_CLI")'));
-    assert.ok(!permissions.allow.some((rule: string) => /^(write_file|command\(\*)/.test(rule)));
+    // AGY approves a command when its words start with the words of a rule, and an MCP tool by `mcp(server/tool)`.
+    const approved = (action: string, target: string) => (permissions.allow as string[]).some(rule => {
+      const [, kind, value] = /^(\w+)\((.*)\)$/.exec(rule)!;
+      return kind === action && (value === '*' || `${target} `.startsWith(`${value} `));
+    });
+    const { tools } = await import(new URL('../bin/trifold.mjs', import.meta.url).href);
+    const commands = tools.map(({ name }: { name: string }) => name.slice('trifold_'.length).replace('link_points', 'link').replaceAll('_', '-'));
+    for (const needed of ['read-session', 'ask-human', 'commit']) assert.ok(commands.includes(needed));
+    for (const name of commands) assert.ok(approved('command', `node "$TRIFOLD_CLI" ${name} --option value`), name);
+    for (const name of ['', 'install-skill --dir /outside', 'mcp', 'serve', 'commit-other']) {
+      assert.ok(!approved('command', `node "$TRIFOLD_CLI" ${name}`.trim()), name || 'bare CLI');
+    }
+    assert.ok(!approved('command', 'touch /outside/file'));
+    assert.ok(!approved('mcp', 'other-server/delete'));
+    assert.ok(!approved('write_file', '/outside/file'));
 
     store.updateSettings({ permissionMode: 'full-access' });
     const p2 = store.createPoint({ goalId, taskId, title: 'A2', prompt: 'Hi', harness: 'agy' }).point;
