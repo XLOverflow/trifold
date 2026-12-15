@@ -23,6 +23,9 @@ import {
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
   parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from './parsers.ts';
+import { testSshWorkspace } from './ssh.ts';
+
+export class SshPrecheckError extends Error {}
 
 type Event = Omit<SessionEvent, 'index'>;
 type RunnerOptions = {
@@ -53,6 +56,8 @@ const CLAUDE_SANDBOX = {
     enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
     // Workers call the Trifold API on this machine.
     network: { allowLocalBinding: true },
+    filesystem: { disabled: false },
+    allowAppleEvents: false,
   },
   // The sandbox covers shell commands only. This covers the built-in file tools.
   permissions: { blockWritesOutsideWorkingDirectories: true },
@@ -74,6 +79,47 @@ const AGY_LIMITS = JSON.stringify({
   // The sandbox blocks this machine's ports, so only the Trifold CLI may run outside it.
   permissions: { allow: ['read_file(*)', 'read_url(*)', 'mcp(*)', 'command(node "$TRIFOLD_CLI")'] },
 });
+
+/**
+ * Names the settings that let a limited worker write outside the workspace. `--settings` cannot remove them, because the
+ * CLI merges these lists from every settings file. So ask the CLI for the merged result. No model runs.
+ */
+async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
+  const child = spawn(bin, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+    '--no-session-persistence', '--permission-mode', 'bypassPermissions',
+    '--settings', JSON.stringify({ ...CLAUDE_SANDBOX, disableAllHooks: true })], { cwd: args.cwd, env, detached: processGroups });
+  const timer = setTimeout(() => terminate(child, 'SIGKILL'), 20_000);
+  let output = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+  child.stderr.resume();
+  child.stdin.on('error', () => { /* The CLI exited before it read the request. */ });
+  const closed = new Promise<void>(resolve => { child.once('close', () => resolve()); child.once('error', () => resolve()); });
+  // Stopping the run must also stop this check.
+  args.onSpawn?.(child);
+  child.stdin.end('{"type":"control_request","request_id":"settings","request":{"subtype":"get_settings"}}\n');
+  await closed;
+  clearTimeout(timer);
+  let effective;
+  try {
+    const reply = output.split('\n').find(line => line.includes('"control_response"'));
+    effective = reply && JSON.parse(reply).response?.response?.effective;
+  } catch { /* Handled below. */ }
+  if (!effective?.sandbox?.enabled) {
+    throw new Error('Claude Code did not confirm its write limits, so this run was not started. Update Claude Code, ' +
+      'or choose full access in Settings (permissionMode: full-access) to run it without write limits.');
+  }
+  const { permissions, sandbox } = effective;
+  return [
+    permissions?.additionalDirectories?.length && 'permissions.additionalDirectories',
+    // The sandbox also lets shell commands write to the paths of these rules.
+    permissions?.allow?.some((rule: unknown) => /^Edit\(\s*(?:[/~]|.*\.\.)/.test(String(rule))) && 'permissions.allow: Edit(...)',
+    sandbox.filesystem?.allowWrite?.length && 'sandbox.filesystem.allowWrite',
+    sandbox.filesystem?.disabled && 'sandbox.filesystem.disabled',
+    sandbox.excludedCommands?.length && 'sandbox.excludedCommands',
+    sandbox.allowUnsandboxedCommands && 'sandbox.allowUnsandboxedCommands',
+    sandbox.allowAppleEvents && 'sandbox.allowAppleEvents',
+  ].filter(name => typeof name === 'string');
+}
 
 const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const;
 
@@ -291,7 +337,8 @@ async function execute(
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
   // Elsewhere the sandbox has its own loopback, so a worker could not reach the Trifold API. Never drop the limit silently.
-  if (harness === 'claude' && !planning && args.settings.permissionMode !== 'full-access' && process.platform !== 'darwin') {
+  const limitClaude = harness === 'claude' && !planning && args.settings.permissionMode !== 'full-access';
+  if (limitClaude && process.platform !== 'darwin') {
     throw new Error('Trifold can limit Claude Code writes to the workspace only on macOS, so this run was not started. ' +
       'To run it without write limits, choose full access in Settings (permissionMode: full-access).');
   }
@@ -300,6 +347,17 @@ async function execute(
   const env: NodeJS.ProcessEnv = { ...process.env, ...args.env, PATH: harnessPath(bin) };
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
+  }
+  if (limitClaude && args.env?.TRIFOLD_SSH_TARGET) {
+    throw new Error("Claude Code's sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. " +
+      'Use another harness, or choose full access in Settings (permissionMode: full-access).');
+  }
+  if (limitClaude) {
+    const grants = await claudeWriteGrants(bin, args, env);
+    if (grants.length) {
+      throw new Error(`Your Claude Code settings allow writes outside the workspace (${grants.join(', ')}), so this run was not started. ` +
+        'Remove them, or choose full access in Settings (permissionMode: full-access) to run without write limits.');
+    }
   }
   const start = retry.start ?? performance.now();
   const child = spawn(bin, command(args, plain, noEphemeral), { cwd, env, detached: processGroups });
@@ -407,6 +465,15 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (!goal || !task) throw new Error('Goal or task not found');
     const harness = args.harness ?? point.harness;
     if (!isHarness(harness)) throw new Error('Invalid harness');
+    if (goal.remote) {
+      const sshCheck = await testSshWorkspace(goal.remote);
+      if (!sshCheck.ok) {
+        throw new SshPrecheckError(sshCheck.error || `SSH check failed for ${goal.remote.sshTarget}`);
+      }
+      if (goal.cwd === join(store.dataDir, 'remote-workspaces', goal.id)) {
+        mkdirSync(goal.cwd, { recursive: true });
+      }
+    }
     const settings = store.getSettings();
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
@@ -456,8 +523,14 @@ export class HarnessRunner implements HarnessRunnerLike {
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined,
       cwd: goal.cwd,
-      env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: pointId, TRIFOLD_RUN_ID: run.id,
-        TRIFOLD_GOAL_ID: goalId, TRIFOLD_CLI: cliPath },
+      env: {
+        TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: pointId, TRIFOLD_RUN_ID: run.id,
+        TRIFOLD_GOAL_ID: goalId, TRIFOLD_CLI: cliPath,
+        ...(goal.remote ? {
+          TRIFOLD_SSH_TARGET: goal.remote.sshTarget,
+          TRIFOLD_REMOTE_CWD: goal.remote.remoteCwd,
+        } : {}),
+      },
       onSpawn: child => {
         if (!active) {
           active = { child, pointId, runId: run.id, stopping: false, finished: Promise.resolve() };

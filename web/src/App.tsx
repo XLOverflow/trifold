@@ -14,6 +14,7 @@ import {
   HARNESSES,
   type Goal,
   type GoalGraphSnapshot,
+  type GoalRemoteConfig,
   type HarnessKind,
   type PlanResult,
   type Point,
@@ -396,6 +397,7 @@ export function App() {
     title: string;
     description?: string;
     cwd?: string;
+    remote?: GoalRemoteConfig | null;
   }) => {
     try {
       const { goal } = await createGoal(data);
@@ -410,7 +412,7 @@ export function App() {
 
   const handleUpdateGoal = async (goalId: string, data: UpdateGoalInput) => {
     try {
-      const { goal } = await updateGoal(goalId, data);
+      const { goal, staledPointIds } = await updateGoal(goalId, data);
       if (data.pinned !== undefined || data.archived !== undefined) {
         let ordered: Goal[];
         try {
@@ -430,7 +432,11 @@ export function App() {
       }
       setGoals((prev) => prev.map((g) => (g.id === goalId ? goal : g)));
       await refreshGraph(goalId, { silent: true });
-      pushToast('目标设置已保存');
+      if (staledPointIds && staledPointIds.length > 0) {
+        pushToast(`目标设置已保存，${staledPointIds.length} 个探索点标为需重算`, 'warning');
+      } else {
+        pushToast('目标设置已保存');
+      }
     } catch (err) {
       pushToast(`更新目标失败：${getErrorMessage(err)}`, 'error');
       throw err;
@@ -931,7 +937,17 @@ export function App() {
                   {selectedGoal.title}
                 </h1>
                 {selectedGoal.archived && <span className="tf-badge">已归档</span>}
-                {selectedGoal.cwd && (
+                {selectedGoal.remote ? (
+                  <span
+                    className="tf-badge tf-mono tf-goal-cwd"
+                    title={`远端 SSH：${selectedGoal.remote.sshTarget}:${selectedGoal.remote.remoteCwd}\n本地暂存目录：${selectedGoal.cwd}`}
+                    style={{ maxWidth: 280, flexShrink: 1, minWidth: 0 }}
+                  >
+                    <span className="tf-clamp-1">
+                      SSH · {selectedGoal.remote.sshTarget}:{selectedGoal.remote.remoteCwd}
+                    </span>
+                  </span>
+                ) : selectedGoal.cwd ? (
                   <span
                     className="tf-mono tf-clamp-1 tf-goal-cwd"
                     title={selectedGoal.cwd}
@@ -943,7 +959,7 @@ export function App() {
                   >
                     {selectedGoal.cwd}
                   </span>
-                )}
+                ) : null}
                 {livePointCount > 0 && (
                   <span className="tf-badge tf-badge-running tf-tabular">
                     <span className="tf-dot tf-dot-running-live" />

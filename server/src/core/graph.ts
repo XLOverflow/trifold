@@ -99,6 +99,7 @@ export function invalidateAddedPrerequisite(
 
 export const GOAL_DESCRIPTION_CHANGED = '目标描述已变更';
 export const GOAL_CWD_CHANGED = '目标工作目录已变更';
+export const GOAL_REMOTE_CHANGED = '目标远端 SSH 配置已变更';
 export const TASK_DESCRIPTION_CHANGED = '任务描述已变更';
 
 function mergeReason(existing: string | null, next: string): string {
