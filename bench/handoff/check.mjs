@@ -14,7 +14,8 @@ export function check(text) {
   let answer;
   try { answer = JSON.parse(text); } catch { /* Invalid JSON supplies no usable fields. */ }
   const issues = Object.keys(fields).filter(key =>
-    typeof answer?.[key] !== 'string' || !fields[key].test(answer[key]));
+    // Claude writes numbers unquoted, Codex quotes them. Both are valid answers.
+    !['string', 'number'].includes(typeof answer?.[key]) || !fields[key].test(answer[key]));
   if (answer && Object.keys(answer).some(key => !Object.hasOwn(fields, key))) issues.push('unexpected keys');
   return issues;
 }

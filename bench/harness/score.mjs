@@ -42,10 +42,10 @@ function known(h, e) {
   }
   if (h === 'agy') return e.event === 'step_update'
     ? ['user_input', 'agent_response', 'planner_response', 'thinking', 'reasoning', 'tool', 'tool_call', 'tool_result', 'error',
-      'context_compaction', 'context_compacted', 'compact_boundary'].includes(e.step_update?.step_type)
+      'context_compaction', 'context_compacted', 'compact_boundary', 'system_message'].includes(e.step_update?.step_type)
     : ['init', 'result', 'error', 'context_compaction', 'context_compacted', 'compact_boundary'].includes(e.event);
   if (h === 'dsh') return ['session', 'thinking', 'status', 'text', 'tool_call', 'tool_result', 'final', 'error'].includes(e.type);
-  if (e.type === 'system') return ['init', 'hook_started', 'hook_response', 'hook_progress', 'compact_boundary', 'status', 'task_started', 'task_notification', 'task_progress'].includes(e.subtype);
+  if (e.type === 'system') return ['init', 'hook_started', 'hook_response', 'hook_progress', 'compact_boundary', 'status', 'task_started', 'task_notification', 'task_progress', 'commands_changed', 'thinking_tokens'].includes(e.subtype);
   if (e.type === 'stream_event') return ['message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_stop', 'content_block_delta'].includes(e.event?.type)
     && (!e.event.content_block || ['text', 'thinking', 'tool_use', 'server_tool_use'].includes(e.event.content_block.type));
   if (['user', 'assistant'].includes(e.type)) return typeof e.message?.content === 'string' ||

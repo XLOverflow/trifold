@@ -36,7 +36,7 @@ test('checker cannot open the scorer, and treats a plausible wrong value as pres
   assert.deepEqual(score(301, wrong), { pass: false, wrongKeys: ['canary_port'] });
   const numeric = JSON.stringify({ ...facts, canary_port: Number(facts.canary_port) });
   assert.equal(score(301, numeric).pass, true);
-  assert.deepEqual(check(numeric), ['canary_port']);
+  assert.deepEqual(check(numeric), []); // The checker must not reject what the scorer accepts.
   assert.equal(check('invalid').length, 8);
   assert.deepEqual(check(JSON.stringify({ ...facts, canary_port: null })), ['canary_port']);
 });

@@ -80,13 +80,15 @@ if (!stub) {
     if (!statSync(config).isDirectory() || [homedir(), join(homedir(), '.codex'), join(homedir(), '.claude'),
       process.env.CODEX_HOME, process.env.CLAUDE_CONFIG_DIR].some(p => p && existsSync(p) && realpathSync(p) === config)
       || ['AGENTS.md', 'hooks.json', 'agents', 'config.toml', 'settings.json', 'CLAUDE.md'].some(f => existsSync(join(config, f)))
-      || (existsSync(join(config, 'skills')) && readdirSync(join(config, 'skills')).some(f => f !== '.system'))) {
+      || (existsSync(join(config, 'skills')) && readdirSync(join(config, 'skills')).some(f => !(name === 'claude' ? ['synced', '.trash'] : ['.system']).includes(f)))) {
       throw Error('Supply a dedicated login directory without personal configuration');
     }
     if (Object.values(configs).includes(config)) throw Error('Use separate login directories for the two harnesses');
     configs[name] = config;
   }
   if (providers.includes('claude') && process.platform !== 'darwin') throw Error('Claude workspace isolation requires macOS');
+  // Account-synced skills land in the login directory; --safe-mode keeps them out of the session.
+  if (providers.includes('claude')) process.env.PATH = resolve(import.meta.dirname, '../no-keychain') + ':' + process.env.PATH;
 }
 
 const cases = trials * repeats;

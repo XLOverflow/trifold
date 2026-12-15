@@ -75,6 +75,7 @@ async function run() {
       const dir = simulated ? temp : realpathSync(login);
       const bin = simulated ? join(import.meta.dirname, 'stub.mjs') : resolve(binary);
       process.env.HOME = kind === 'agy' ? dir : temp;
+      if (!simulated && kind === 'claude') process.env.PATH = join(root, 'bench/no-keychain') + ':' + process.env.PATH;
       const homeKey = { codex: 'CODEX_HOME', claude: 'CLAUDE_CONFIG_DIR', dsh: 'DSH_HOME' }[kind];
       if (homeKey) process.env[homeKey] = dir;
       const model = opt.model ?? (simulated ? randomUUID() : null);
