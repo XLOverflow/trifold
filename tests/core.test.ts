@@ -397,7 +397,7 @@ test('fresh prompt includes the locked brief, compact direct cards, recovery and
   });
   for (const token of [goal.title, goal.cwd, 'No network', task.title, b.id, b.prompt, 'Use UTC',
     '[Human-locked]', failed.id, 'CSV missing', 'Check prices',
-    'read-session <pointId> --level card|index|slice', '--event-index', '--max-chars']) {
+    'read-session <upstream pointId> --level card|index|slice', '--event-index', '--max-chars']) {
     assert.ok(prompt.includes(token), token);
   }
   assert.ok(prompt.split('\n').includes(`upstream | ${a.id} | ${a.title} | ${conclusion.summary} | artifacts: report.csv`));
@@ -419,6 +419,12 @@ test('skill discovery checks only the three supported files under the supplied h
     rmSync(file);
     assert.equal(installed(), false, root);
   }
+  const claude = join(home, '.claude/skills/trifold');
+  mkdirSync(claude, { recursive: true });
+  appendFileSync(join(claude, 'SKILL.md'), '# Trifold');
+  assert.equal(installed(), false);
+  assert.equal(isTrifoldSkillInstalled(cwd, home, 'claude'), true);
+  assert.equal(isTrifoldSkillInstalled(cwd, null, 'claude'), false);
 });
 
 test('fresh tools depend on skill availability and whether an upstream session can be read', t => {
@@ -851,6 +857,42 @@ test('V0.1 migration folds briefs once, deduplicates edges and preserves runs an
   }
 });
 
+test('harness constraint migration keeps every row, index and foreign key while allowing a new harness', t => {
+  const { store, point, run, goal } = fixture(t);
+  const a = point('A'), b = point('B', a);
+  run(a);
+  store.recordCrossRead({ callerPointId: b.id, targetPointId: a.id, level: 'card' });
+  const before = store.getGoalGraphSnapshot(goal.id, []);
+  const dir = store.dataDir;
+  store.close();
+
+  // Recreate the database as released before Claude Code support.
+  const path = join(dir, 'trifold.sqlite');
+  const db = new DatabaseSync(path, { enableForeignKeyConstraints: false });
+  const indexes = () => db.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name").all();
+  const originalIndexes = indexes();
+  for (const table of ['points', 'runs']) {
+    const entries = db.prepare('SELECT type, sql FROM sqlite_schema WHERE tbl_name = ? AND sql IS NOT NULL').all(table);
+    const sql = String(entries.find(e => e.type === 'table')!.sql);
+    assert.ok(sql.includes(",'claude'"));
+    db.exec(sql.replace(",'claude'", '').replace(/^CREATE TABLE "?\w+"?/, 'CREATE TABLE old'));
+    db.exec(`INSERT INTO old SELECT * FROM ${table}; DROP TABLE ${table}; ALTER TABLE old RENAME TO ${table}`);
+    for (const e of entries) if (e.type === 'index') db.exec(String(e.sql));
+  }
+  assert.throws(() => db.exec("UPDATE points SET harness = 'claude'"), /CHECK/);
+
+  const migrated = new TrifoldStore(dir);
+  t.after(() => migrated.close());
+  assert.deepEqual(migrated.getGoalGraphSnapshot(goal.id, []), before);
+  assert.deepEqual(indexes(), originalIndexes);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  db.close();
+  assert.equal(migrated.updatePoint(a.id, { harness: 'claude' })?.harness, 'claude');
+  migrated.deleteGoal(goal.id);
+  assert.equal(migrated.getPoint(a.id), null);
+  assert.deepEqual(migrated.listRunsForGoal(goal.id), []);
+});
+
 test('migration rolls back schema and data changes on malformed legacy input', t => {
   const { dir, path } = legacyDatabase(t);
   const db = new DatabaseSync(path);
@@ -999,26 +1041,69 @@ test('system pick-directory validates initialPath, returns chosen or cancelled r
   assert.match(unavailable.error, /unavailable/i);
 });
 
-test('maxAutoSpawns defaults to 4, persists 0..20 and rejects invalid POST and PATCH without partial writes', async t => {
+test('V0.8 quota migration preserves existing limits and graph data while widening the SQLite check', t => {
+  const { store, goalId, point, run } = fixture(t);
+  const a = point('Input');
+  run(point('Output', a));
+  const limits = [0, 7, 20].map(limit => store.createGoal({ title: String(limit), maxAutoSpawns: limit }));
+  const snapshot = store.getGoalGraphSnapshot(goalId, [])!;
+  store.close();
+
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  try {
+    db.exec(`
+      ALTER TABLE goals DROP COLUMN maxAutoSpawns;
+      ALTER TABLE goals ADD COLUMN maxAutoSpawns INTEGER NOT NULL DEFAULT 4 CHECK(maxAutoSpawns BETWEEN 0 AND 20);
+    `);
+    const set = db.prepare('UPDATE goals SET maxAutoSpawns = ? WHERE id = ?');
+    for (const goal of limits) set.run(goal.maxAutoSpawns, goal.id);
+  } finally {
+    db.close();
+  }
+
+  const migrated = new TrifoldStore(store.dataDir);
+  try {
+    snapshot.goal.maxAutoSpawns = 4;
+    assert.deepEqual(migrated.getGoalGraphSnapshot(goalId, []), snapshot);
+    for (const goal of limits) assert.deepEqual(migrated.getGoal(goal.id), goal);
+    assert.equal(migrated.updateGoal(goalId, { maxAutoSpawns: 200 })?.maxAutoSpawns, 200);
+    assert.throws(() => migrated.updateGoal(goalId, { maxAutoSpawns: 201 }), /CHECK/);
+    assert.equal(migrated.createGoal({ title: 'New' }).maxAutoSpawns, 20);
+  } finally {
+    migrated.close();
+  }
+  const reopened = new TrifoldStore(store.dataDir);
+  try {
+    assert.equal(reopened.getGoal(goalId)?.maxAutoSpawns, 200);
+    for (const goal of limits) assert.deepEqual(reopened.getGoal(goal.id), goal);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('maxAutoSpawns defaults to 20, persists 0..200 and rejects invalid POST and PATCH without partial writes', async t => {
   const { goal, store, request } = apiFixture(t);
-  assert.equal(goal.maxAutoSpawns, 4);
+  assert.equal(goal.maxAutoSpawns, 20);
   const path = 'goals/' + goal.id;
-  for (const maxAutoSpawns of [-1, 21, 1.5, Number.MAX_SAFE_INTEGER + 1, '4', true, null, [], {}]) {
+  for (const maxAutoSpawns of [-1, 201, 1.5, Number.MAX_SAFE_INTEGER + 1, '4', true, null, [], {}]) {
     const invalid = { title: 'Invalid', maxAutoSpawns };
     await request('POST', 'goals', invalid, 400);
     await request('PATCH', path, invalid, 400);
     assert.deepEqual(store.listGoals(), [goal]);
   }
+  const large = await request('POST', 'goals', { title: 'Long project', maxAutoSpawns: 200 }, 201);
+  assert.equal(large.goal.maxAutoSpawns, 200);
+  assert.equal(large.goal.autoAdvance, false);
   const created = await request('POST', 'goals', { title: 'Manual only', maxAutoSpawns: 0 }, 201);
   assert.equal(created.goal.maxAutoSpawns, 0);
-  for (const maxAutoSpawns of [0, 7, 20]) {
+  for (const maxAutoSpawns of [0, 7, 20, 21, 200]) {
     const result = await request('PATCH', path, { maxAutoSpawns });
     assert.equal(result.goal.maxAutoSpawns, maxAutoSpawns);
     assert.equal((await request('GET', path + '/graph')).goal.maxAutoSpawns, maxAutoSpawns);
   }
   const reopened = new TrifoldStore(store.dataDir);
   try {
-    assert.equal(reopened.getGoal(goal.id)?.maxAutoSpawns, 20);
+    assert.equal(reopened.getGoal(goal.id)?.maxAutoSpawns, 200);
     assert.equal(reopened.getGoal(created.goal.id)?.maxAutoSpawns, 0);
   } finally {
     reopened.close();

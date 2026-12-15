@@ -9,19 +9,19 @@ import {
   Plus,
   X,
 } from 'lucide-react';
-import type { UpdateGoalInput } from '../../shared/interfaces.ts';
-import type {
-  Goal,
-  GoalGraphSnapshot,
-  GoalRemoteConfig,
-  HarnessKind,
-  PermissionMode,
-  PlanResult,
-  Point,
-  PointConclusion,
-  ReasoningEffort,
-  Task,
-  TrifoldSseEvent,
+import type { UpdateGoalInput, UpdateSettingsInput } from '../../shared/interfaces.ts';
+import {
+  HARNESSES,
+  type Goal,
+  type GoalGraphSnapshot,
+  type GoalRemoteConfig,
+  type HarnessKind,
+  type PlanResult,
+  type Point,
+  type PointConclusion,
+  type ReasoningEffort,
+  type Task,
+  type TrifoldSseEvent,
 } from '../../shared/types.ts';
 import {
   answerPoint,
@@ -57,7 +57,7 @@ import {
 import { computeReadyPointIds, getHarnessShortName, isPointLive } from './lib/layout.ts';
 import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
 import { CommandBar } from './components/CommandBar.tsx';
-import { GraphCanvas } from './components/GraphCanvas.tsx';
+import { GraphCanvas, type ViewportTransform } from './components/GraphCanvas.tsx';
 import { InboxView } from './components/InboxView.tsx';
 import { ListView, summarizeTokens } from './components/ListView.tsx';
 import { PointDrawer } from './components/PointDrawer.tsx';
@@ -114,6 +114,7 @@ export function App() {
   const [graphError, setGraphError] = useState<string | null>(null);
 
   const [activeView, setActiveView] = useState<ViewMode>('graph');
+  const viewports = useRef(new Map<string, ViewportTransform>());
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [drawerInitialTab, setDrawerInitialTab] = useState<
     'overview' | 'session'
@@ -140,6 +141,8 @@ export function App() {
   const [runningReady, setRunningReady] = useState(false);
 
   const [liveEventTick, setLiveEventTick] = useState(0);
+  const [liveText, setLiveText] = useState('');
+  useEffect(() => setLiveText(''), [selectedPointId]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const nextToastId = useRef(1);
 
@@ -251,8 +254,14 @@ export function App() {
       if (!selectedGoalId) return;
       if (ev.goalId && ev.goalId !== selectedGoalId) return;
 
+      if (ev.type === 'run.delta') {
+        if (ev.pointId === selectedPointId) setLiveText((text) => text + String(ev.payload));
+        return;
+      }
+
       if (ev.type === 'run.event') {
         if (ev.pointId && ev.pointId === selectedPointId) {
+          setLiveText('');
           setLiveEventTick((n) => n + 1);
         }
         return;
@@ -354,11 +363,8 @@ export function App() {
   );
 
   const defaultHarness: HarnessKind = useMemo(() => {
-    const codex = health?.harnesses.find((h) => h.kind === 'codex');
-    if (codex?.available) return 'codex';
-    const agy = health?.harnesses.find((h) => h.kind === 'agy');
-    if (agy?.available) return 'agy';
-    return 'codex';
+    const available = (kind: HarnessKind) => health?.harnesses.find((h) => h.kind === kind)?.available;
+    return HARNESSES.find(available) ?? 'codex';
   }, [health]);
 
   // Action Handlers
@@ -441,6 +447,7 @@ export function App() {
   const handleDeleteGoal = async (goalId: string) => {
     try {
       await deleteGoal(goalId);
+      viewports.current.delete(goalId);
       setGoals((prev) => {
         const next = prev.filter((g) => g.id !== goalId);
         if (selectedGoalId === goalId) {
@@ -831,11 +838,7 @@ export function App() {
   };
 
   const handleUpdateSettings = useCallback(
-    async (body: {
-      defaultEffort?: ReasoningEffort;
-      defaultModels?: Partial<Record<HarnessKind, string | null>>;
-      permissionMode?: PermissionMode;
-    }) => {
+    async (body: UpdateSettingsInput) => {
       try {
         const res = await updateSettings(body);
         setHealthError(null);
@@ -848,7 +851,7 @@ export function App() {
         pushToast(
           body.permissionMode !== undefined
             ? `已切换执行权限为「${modeLabel}」`
-            : `已更新默认配置（强度：${res.settings.defaultEffort}）`,
+            : '已更新默认配置',
         );
       } catch (err) {
         pushToast(`更新配置失败：${getErrorMessage(err)}`, 'error');
@@ -1141,9 +1144,11 @@ export function App() {
             </div>
           ) : (
             <>
-              {activeView === 'graph' && (
+              {activeView === 'graph' && snapshot?.goal.id === selectedGoal.id && (
                 <GraphCanvas
-                  goalId={selectedGoal.id}
+                  key={snapshot.goal.id}
+                  goalId={snapshot.goal.id}
+                  viewports={viewports}
                   tasks={tasks}
                   points={points}
                   edges={edges}
@@ -1214,6 +1219,7 @@ export function App() {
                   defaultEffort={health?.settings?.defaultEffort ?? 'high'}
                   initialTab={drawerInitialTab}
                   liveEventTick={liveEventTick}
+                  liveText={liveText}
                   jumpBackPoint={
                     jumpBackStack[jumpBackStack.length - 1] ?? null
                   }

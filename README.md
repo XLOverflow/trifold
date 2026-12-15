@@ -9,7 +9,7 @@
 
 **Linear chat is a UI built for single-threaded human speech—and the biggest bottleneck for AI tackling complex work.**
 
-A parallel, traceable task graph—at its core, a topology for organizing tokens—turns isolated chat threads into one coordinated execution fabric: independent branches run concurrently, sequential steps reuse **KV Cache** prefixes, and cross-branch agents read each other’s raw sessions directly via `read-session`. Trifold orchestrates mainstream local agent CLIs inside one live **Goal → Task → Point** graph—shipping native support for **Codex** and **Antigravity** today, and extending to Claude Code, Cursor, and other harnesses—so agents advance work as a single system while you unfold any point on demand and lock the decisions that matter.
+A parallel, traceable task graph—at its core, a topology for organizing tokens—turns isolated chat threads into one coordinated execution fabric: independent branches run concurrently, sequential steps reuse **KV Cache** prefixes, and cross-branch agents read each other’s raw sessions directly via `read-session`. Trifold orchestrates mainstream local agent CLIs inside one live **Goal → Task → Point** graph—shipping native support for **Codex**, **Antigravity** and **Claude Code** today, and extending to Cursor and other harnesses—so agents advance work as a single system while you unfold any point on demand and lock the decisions that matter.
 
 ![Billing v2 demo: inspect the runbook, jump to the Antigravity benchmark, then revise the Codex audit](./docs/assets/trifold-demo.gif)
 
@@ -31,7 +31,7 @@ A **Goal** defines the outcome and workspace. A **Task** groups related work. A 
 
 ### Context Assembly: KV Cache Reuse vs. Cross-Session Reading
 
-- **Fork or append (KV Cache reuse).** A Point can inherit one same-harness upstream session prefix to reuse **KV Cache** (actual cache hits depend on the model provider). Codex forks a new branch without mutating the original session; Antigravity (`agy`) appends only within the same Task.
+- **Fork or append (KV Cache reuse).** A Point can inherit one same-harness upstream session prefix to reuse **KV Cache** (actual cache hits depend on the model provider). Codex and Claude Code fork a new branch without mutating the original session; Antigravity (`agy`) appends only within the same Task.
 - **Cross-harness reading.** Parallel branches and other harnesses pass compact summaries by default. When writing the migration runbook, Codex uses `read-session` to scan Antigravity’s event index and fetch only the relevant benchmark output.
 - **Inline human decisions.** Decisions without a session (such as “roll back if p99 exceeds 400 ms”) go directly into the compiled prompt.
 
@@ -50,7 +50,7 @@ If an investigation is already underway, select **导入原生 Session** (Import
 
 ## Quick Start
 
-**Node.js 24+** is enough to browse the graph. To run agents today, install and sign in to the `codex` or `agy` CLI locally (additional harness adapters are planned).
+**Node.js 24+** is enough to browse the graph. To run agents today, install and sign in to the `codex`, `agy` or `claude` CLI locally (additional harness adapters are planned).
 
 ```bash
 git clone https://github.com/liubf21/trifold.git
@@ -62,6 +62,8 @@ npm start
 
 Open `http://127.0.0.1:4319` and select the final Point in the starter graph to inspect how its three upstream inputs are assembled. The web UI is currently in Simplified Chinese.
 
+Switching Goals restores each canvas’s last position and zoom level. Refreshing the page clears these views.
+
 Run agents only in a trusted workspace: they can execute shell commands and edit files without per-step confirmation prompts.
 
 ## Research Directions
@@ -72,7 +74,7 @@ Trifold is both a usable local tool and an open testbed for graph-native agent o
 | --- | --- | --- |
 | [KV Cache vs. Compaction](https://github.com/liubf21/trifold/issues/1) | Measured prefix reuse (97.3% hit / -89.7% uncached prefill on `append_upstream`) vs. lossy native compaction | Measuring |
 | [Causal DAGs & Human Sovereignty](https://github.com/liubf21/trifold/issues/2) | Snapshot-checked parallel commits, human locks, and conflict handling across concurrent branches | Shipped V0.4 / Exploring |
-| [Universal Multi-Harness](https://github.com/liubf21/trifold/issues/3) | Extending beyond Codex & Antigravity to Claude Code, Cursor, and other local CLIs via portable `SKILL.md` | Planned |
+| [Universal Multi-Harness](https://github.com/liubf21/trifold/issues/3) | Extending beyond Codex, Antigravity & Claude Code to Cursor and other local CLIs via portable `SKILL.md` | Active |
 | [Trajectory Diagnostics & Safe RSI](https://github.com/liubf21/trifold/issues/4) | Zero-token telemetry diagnostics and safe self-bootstrapping workflows | Active |
 
 ## For AI Agents

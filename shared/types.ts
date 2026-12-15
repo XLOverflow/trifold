@@ -1,7 +1,12 @@
 // Trifold canonical shared contract — Occam's Razor V0.2:
 // Four primitives (Goal, Task, Point, Edge), one edge relation, one unified Point brief + human lock.
 
-export type HarnessKind = 'codex' | 'agy';
+export const HARNESSES = ['codex', 'agy', 'claude'] as const;
+export type HarnessKind = (typeof HARNESSES)[number];
+
+export function isHarness(value: unknown): value is HarnessKind {
+  return (HARNESSES as readonly unknown[]).includes(value);
+}
 
 export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
@@ -45,6 +50,8 @@ export interface SshTestResult {
   latencyMs: number;
   reuse?: 'available' | 'configured' | 'disabled' | 'unknown';
 }
+
+export const AUTO_SPAWNS = { min: 0, default: 20, max: 200 } as const;
 
 export interface Goal {
   id: string;
@@ -227,6 +234,8 @@ export interface HarnessStatus {
   version: string | null;
   defaultModel: string;
   models: string[];
+  /** Names to show instead of the IDs, when the CLI gives them. */
+  modelLabels?: Record<string, string>;
   detail?: string;
 }
 
@@ -378,6 +387,7 @@ export interface TrifoldSseEvent {
     | 'graph.changed'
     | 'run.started'
     | 'run.event'
+    | 'run.delta'
     | 'run.completed'
     | 'session.cross_read'
     | 'heartbeat';

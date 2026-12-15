@@ -42,7 +42,7 @@ function groupByDirectory(sessions: Iterable<NativeSessionSummary>) {
 
 function historyGoal(cwd: string, group: NativeSessionSummary[], fallbackCwd: string): OrganizedGoalDraft {
   group.sort((a, b) => Date.parse(a.startedAt || a.updatedAt) - Date.parse(b.startedAt || b.updatedAt));
-  const harnesses = [...new Set(group.map(s => s.harness === 'codex' ? 'Codex' : 'AGY'))];
+  const harnesses = [...new Set(group.map(s => ({ codex: 'Codex', agy: 'AGY', claude: 'Claude Code' })[s.harness]))];
   return {
     cwd: cwd || resolve(fallbackCwd),
     title: cwd ? basename(cwd) || cwd : '未分组历史会话',

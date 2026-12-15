@@ -23,8 +23,15 @@ function hasContextReason(reason: string | null | undefined, token: string): boo
   }));
 }
 
-export function isTrifoldSkillInstalled(cwd = process.cwd(), homeDir = homedir()): boolean {
-  return [join(homeDir, '.agents'), join(cwd, '.agents'), cwd].some((root) => {
+export function isTrifoldSkillInstalled(
+  cwd = process.cwd(), homeDir: string | null = homedir(), harness: HarnessKind = 'codex',
+): boolean {
+  // Claude Code loads skills only from .claude directories.
+  const roots = harness === 'claude'
+    ? [homeDir && join(homeDir, '.claude'), join(cwd, '.claude')]
+    : [homeDir && join(homeDir, '.agents'), join(cwd, '.agents'), cwd];
+  return roots.some((root) => {
+    if (!root) return false;
     const path = join(root, 'skills', 'trifold', 'SKILL.md');
     try {
       return statSync(path, { throwIfNoEntry: false })?.isFile();
@@ -35,14 +42,17 @@ export function isTrifoldSkillInstalled(cwd = process.cwd(), homeDir = homedir()
   });
 }
 
-function freshToolHint(skillInstalled: boolean, upstreams: UpstreamContextItem[]): string {
+function freshToolHint(skillInstalled: boolean, upstreams: UpstreamContextItem[], harness: HarnessKind): string {
   const canRead = upstreams.some((item) => item.delivery === 'card_and_read');
-  if (skillInstalled) return canRead ? '\nUse the trifold skill to read upstream sessions as needed.' : '';
+  // AGY's sandbox blocks this machine's ports. The runner lets only these commands leave it.
+  const bypass = harness === 'agy' && 'Run Trifold CLI commands with BypassSandbox, one per call.';
+  if (skillInstalled) return canRead ? ['\nUse the trifold skill to read upstream sessions as needed.', bypass].filter(Boolean).join(' ') : '';
   return [
     '\nReply directly (stream_extract). Trifold CLI (node "$TRIFOLD_CLI"):',
     "ask-human --question '...' [--options 'A|B'] for decisions;",
     "optional commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2'] only for structured results.",
-    canRead && 'read-session <pointId> --level card|index|slice [--event-index N] [--query ...] [--max-chars N]',
+    canRead && 'read-session <upstream pointId> --level card|index|slice [--event-index N] [--query ...] [--max-chars N]',
+    bypass,
   ].filter(Boolean).join(' ');
 }
 
@@ -260,7 +270,7 @@ export function planPointContext(args: {
       } else if (inheritStrategy === 'append' || (inheritStrategy === 'auto' && singleLine)) {
         sessionStrategy = 'append_upstream';
         inheritBase = chosen;
-      } else if (harness === 'codex') {
+      } else if (harness !== 'agy') {
         sessionStrategy = 'fork_upstream';
         inheritBase = chosen;
       } else {
@@ -411,7 +421,7 @@ export function planPointContext(args: {
       (failure.status === 'interrupted'
         ? `\nRecovery: run ${failure.id} interrupted (${failure.error ?? 'process stopped'}). Check prior turns and the current workspace, then continue from where it stopped without redoing completed work.`
         : `\nRecovery: run ${failure.id} failed: ${failure.error ?? 'no error recorded'}. Diagnose the cause before retrying.`),
-    needsTrifoldContext && freshToolHint(args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd), upstreams),
+    needsTrifoldContext && freshToolHint(args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd, undefined, harness), upstreams, harness),
   ]
     .filter(Boolean)
     .join('\n');

@@ -10,7 +10,7 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  PERMISSION_MODES, REASONING_EFFORTS,
+  AUTO_SPAWNS, isHarness, PERMISSION_MODES, REASONING_EFFORTS,
   type Edge, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort,
   type Run, type SessionEvent, type SshHostEntry, type SshTestResult,
 } from '../../../shared/types.ts';
@@ -189,8 +189,9 @@ function validInheritStrategy(value: unknown): value is InheritStrategy | undefi
 }
 
 function validateAutoSpawnLimit(value: number | undefined): void {
-  if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value > 20)) {
-    throw new InvalidRequestError('maxAutoSpawns must be an integer from 0 to 20');
+  const { min, max } = AUTO_SPAWNS;
+  if (value !== undefined && (!Number.isSafeInteger(value) || value < min || value > max)) {
+    throw new InvalidRequestError(`maxAutoSpawns must be an integer from ${min} to ${max}`);
   }
 }
 
@@ -385,7 +386,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             return sendError(res, 400, 'defaultModels must be an object');
           }
           for (const [k, v] of Object.entries(body.defaultModels)) {
-            if (k !== 'codex' && k !== 'agy') {
+            if (!isHarness(k)) {
               return sendError(res, 400, `Invalid harness in defaultModels: ${k}`);
             }
             if (v !== null && v !== undefined && typeof v !== 'string') {
@@ -402,7 +403,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       // GET /api/native-sessions
       if (method === 'GET' && pathname === '/api/native-sessions') {
         const harness = url.searchParams.get('harness') || 'all';
-        if (harness !== 'all' && harness !== 'agy' && harness !== 'codex') return sendError(res, 400, 'Invalid harness');
+        if (harness !== 'all' && !isHarness(harness)) return sendError(res, 400, 'Invalid harness');
         const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || '50')));
         if (!Number.isFinite(limit)) return sendError(res, 400, 'Invalid limit');
         const sessions = await runner.listNativeSessions({ harness, limit });
@@ -623,7 +624,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const taskId = body.taskId || store.listTasks(goalId)[0]?.id || store.createTask({ goalId, title: '主线任务' }).id;
             const created = store.createPoint({
               goalId, taskId, title, prompt,
-              harness: body.harness === 'agy' ? 'agy' : 'codex',
+              harness: isHarness(body.harness) ? body.harness : 'codex',
               model: body.model ?? null, lockedByHuman: body.lockedByHuman,
               dependsOn: body.dependsOn, insertBefore: body.insertBefore, spawnedByRunId: run?.id,
             });
@@ -961,7 +962,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             modeParam === 'fresh' || modeParam === 'resume' ? modeParam : 'auto';
           const harnessParam = url.searchParams.get('harness');
           const harness: HarnessKind =
-            harnessParam === 'codex' || harnessParam === 'agy' ? harnessParam : existing.harness;
+            isHarness(harnessParam) ? harnessParam : existing.harness;
           const inheritFromPointId = url.searchParams.get('inheritFromPointId');
           const inheritStrategy = url.searchParams.get('inheritStrategy') ?? undefined;
           if (!validInheritStrategy(inheritStrategy)) {
