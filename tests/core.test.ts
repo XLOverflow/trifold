@@ -1041,26 +1041,69 @@ test('system pick-directory validates initialPath, returns chosen or cancelled r
   assert.match(unavailable.error, /unavailable/i);
 });
 
-test('maxAutoSpawns defaults to 4, persists 0..20 and rejects invalid POST and PATCH without partial writes', async t => {
+test('V0.8 quota migration preserves existing limits and graph data while widening the SQLite check', t => {
+  const { store, goalId, point, run } = fixture(t);
+  const a = point('Input');
+  run(point('Output', a));
+  const limits = [0, 7, 20].map(limit => store.createGoal({ title: String(limit), maxAutoSpawns: limit }));
+  const snapshot = store.getGoalGraphSnapshot(goalId, [])!;
+  store.close();
+
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  try {
+    db.exec(`
+      ALTER TABLE goals DROP COLUMN maxAutoSpawns;
+      ALTER TABLE goals ADD COLUMN maxAutoSpawns INTEGER NOT NULL DEFAULT 4 CHECK(maxAutoSpawns BETWEEN 0 AND 20);
+    `);
+    const set = db.prepare('UPDATE goals SET maxAutoSpawns = ? WHERE id = ?');
+    for (const goal of limits) set.run(goal.maxAutoSpawns, goal.id);
+  } finally {
+    db.close();
+  }
+
+  const migrated = new TrifoldStore(store.dataDir);
+  try {
+    snapshot.goal.maxAutoSpawns = 4;
+    assert.deepEqual(migrated.getGoalGraphSnapshot(goalId, []), snapshot);
+    for (const goal of limits) assert.deepEqual(migrated.getGoal(goal.id), goal);
+    assert.equal(migrated.updateGoal(goalId, { maxAutoSpawns: 200 })?.maxAutoSpawns, 200);
+    assert.throws(() => migrated.updateGoal(goalId, { maxAutoSpawns: 201 }), /CHECK/);
+    assert.equal(migrated.createGoal({ title: 'New' }).maxAutoSpawns, 20);
+  } finally {
+    migrated.close();
+  }
+  const reopened = new TrifoldStore(store.dataDir);
+  try {
+    assert.equal(reopened.getGoal(goalId)?.maxAutoSpawns, 200);
+    for (const goal of limits) assert.deepEqual(reopened.getGoal(goal.id), goal);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('maxAutoSpawns defaults to 20, persists 0..200 and rejects invalid POST and PATCH without partial writes', async t => {
   const { goal, store, request } = apiFixture(t);
-  assert.equal(goal.maxAutoSpawns, 4);
+  assert.equal(goal.maxAutoSpawns, 20);
   const path = 'goals/' + goal.id;
-  for (const maxAutoSpawns of [-1, 21, 1.5, Number.MAX_SAFE_INTEGER + 1, '4', true, null, [], {}]) {
+  for (const maxAutoSpawns of [-1, 201, 1.5, Number.MAX_SAFE_INTEGER + 1, '4', true, null, [], {}]) {
     const invalid = { title: 'Invalid', maxAutoSpawns };
     await request('POST', 'goals', invalid, 400);
     await request('PATCH', path, invalid, 400);
     assert.deepEqual(store.listGoals(), [goal]);
   }
+  const large = await request('POST', 'goals', { title: 'Long project', maxAutoSpawns: 200 }, 201);
+  assert.equal(large.goal.maxAutoSpawns, 200);
+  assert.equal(large.goal.autoAdvance, false);
   const created = await request('POST', 'goals', { title: 'Manual only', maxAutoSpawns: 0 }, 201);
   assert.equal(created.goal.maxAutoSpawns, 0);
-  for (const maxAutoSpawns of [0, 7, 20]) {
+  for (const maxAutoSpawns of [0, 7, 20, 21, 200]) {
     const result = await request('PATCH', path, { maxAutoSpawns });
     assert.equal(result.goal.maxAutoSpawns, maxAutoSpawns);
     assert.equal((await request('GET', path + '/graph')).goal.maxAutoSpawns, maxAutoSpawns);
   }
   const reopened = new TrifoldStore(store.dataDir);
   try {
-    assert.equal(reopened.getGoal(goal.id)?.maxAutoSpawns, 20);
+    assert.equal(reopened.getGoal(goal.id)?.maxAutoSpawns, 200);
     assert.equal(reopened.getGoal(created.goal.id)?.maxAutoSpawns, 0);
   } finally {
     reopened.close();

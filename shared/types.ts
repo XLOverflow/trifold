@@ -51,6 +51,8 @@ export interface SshTestResult {
   reuse?: 'available' | 'configured' | 'disabled' | 'unknown';
 }
 
+export const AUTO_SPAWNS = { min: 0, default: 20, max: 200 } as const;
+
 export interface Goal {
   id: string;
   title: string;

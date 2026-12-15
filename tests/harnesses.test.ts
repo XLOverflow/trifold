@@ -720,7 +720,9 @@ test('auto-spawn circuit breaker rejects a third child without changing the grap
   assert.equal(manual.status, 201);
   assert.equal(store.countAutoSpawnedPoints(goalId), 0);
   store.updateGoal(goalId, { maxAutoSpawns: 2 });
-  assert.equal((await post('points', { ...worker, title: 'Fix' })).status, 201);
+  const fix = await post('points', { ...worker, title: 'Fix' });
+  assert.equal(fix.status, 201);
+  store.updatePoint((await fix.json()).point.id, { status: 'done' });
   assert.equal((await post('points', { title: 'Delta' }, { 'X-Trifold-Run-Id': run.id })).status, 201);
   assert.equal(store.countAutoSpawnedPoints(goalId), 2);
   const before = store.getGoalGraphSnapshot(goalId, []);
