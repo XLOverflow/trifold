@@ -148,6 +148,8 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
       '-c', 'approval_policy="never"',
       '-c', `sandbox_mode="${planning ? 'read-only' : 'workspace-write'}"`,
       '-c', 'sandbox_workspace_write.network_access=true',
+      // The user's config.toml can add folders here, which would widen the limit past the workspace.
+      '-c', 'sandbox_workspace_write.writable_roots=[]',
       ...effortArgs,
     ];
   if (forkId) return ['exec', 'fork', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), forkId, '-'];
