@@ -1911,7 +1911,11 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
     const p1 = store.createPoint({ goalId, taskId, title: 'A1', prompt: 'Hi', harness: 'agy' }).point;
     const sandboxArgs = await runAndRead(p1.id);
     assert.ok(sandboxArgs.includes('--sandbox'));
-    assert.ok(sandboxArgs.includes('--dangerously-skip-permissions'));
+    // This flag would let a worker leave the sandbox and write anywhere.
+    assert.ok(!sandboxArgs.includes('--dangerously-skip-permissions'));
+    const { permissions } = JSON.parse(sandboxArgs[sandboxArgs.indexOf('--settings') + 1]);
+    assert.ok(permissions.allow.includes('command(node "$TRIFOLD_CLI")'));
+    assert.ok(!permissions.allow.some((rule: string) => /^(write_file|command\(\*)/.test(rule)));
 
     store.updateSettings({ permissionMode: 'full-access' });
     const p2 = store.createPoint({ goalId, taskId, title: 'A2', prompt: 'Hi', harness: 'agy' }).point;

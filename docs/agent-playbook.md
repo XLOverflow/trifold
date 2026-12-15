@@ -152,7 +152,7 @@ Upstream delivery mode (`UpstreamContextItem.delivery`) for each direct upstream
 
 Harness invocation flags (`server/src/harnesses/runner.ts`):
 - **Codex worker**: fresh, fork and resume pass `-m <model>` for a non-default model, `--json`, `-c model_reasoning_effort="<effort>"`, and `--skip-git-repo-check` (fresh also passes `-C <cwd>`). Under `permissionMode: "workspace-write"` (default), workers pass `-c approval_policy="never"`, `-c sandbox_mode="workspace-write"`, `-c sandbox_workspace_write.network_access=true` (and `--sandbox workspace-write` on fresh). Under `permissionMode: "full-access"`, workers pass `--dangerously-bypass-approvals-and-sandbox` instead. Prompts arrive on stdin. Resume retries without `--json` only when the CLI rejects that flag before producing session output.
-- **AGY worker**: `agy --output-format stream-json [--model <model>] [--effort <effort>] --mode auto [--sandbox] --dangerously-skip-permissions [--conversation <id>] -p=<prompt>` (`--sandbox` is passed under `permissionMode: "workspace-write"` and omitted under `"full-access"`; `--effort <effort>` is passed by default unless the selected model already encodes a tier suffix and no explicit per-run `effort` override was given).
+- **AGY worker**: `agy --output-format stream-json [--model <model>] [--effort <effort>] --mode <mode> ... [--conversation <id>] -p=<prompt>`. Under `permissionMode: "workspace-write"` the mode is `accept-edits` with `--sandbox` and session-only `--settings` that allow reads, web reads and MCP tools. AGY's sandbox blocks this machine's ports, so one more rule lets only `node "$TRIFOLD_CLI"` run outside it. AGY refuses everything else that would need approval. Never add `--dangerously-skip-permissions` here: it also approves leaving the sandbox. Under `"full-access"` the mode is `auto` with `--dangerously-skip-permissions` (``--effort <effort>` is passed by default unless the selected model already encodes a tier suffix and no explicit per-run `effort` override was given).
 - **Planners**: graph-patch and AI session-organization planners always run read-only and sandboxed (`codex` `read-only` + `--ephemeral`, `agy` `--mode plan --sandbox --disable-slash-commands`) regardless of `permissionMode`.
 
 ### 1.3 Operator Execution Pattern (Parallel Waves & Gates)
@@ -314,7 +314,7 @@ When Trifold orchestrates agents that edit Trifold's own repository (`goal.cwd` 
 
 ### 3.1 Strict Disjoint File Ownership for Parallel Points
 
-Parallel Points under one `goal.cwd` share a single git working tree (`codex --sandbox workspace-write` / `agy --dangerously-skip-permissions`). Concurrent edits to the same file cause silent overwrites and merge corruption.
+Parallel Points under one `goal.cwd` share a single git working tree (Codex and AGY alike). Concurrent edits to the same file cause silent overwrites and merge corruption.
 
 1. Partition work across parallel Points by **strictly disjoint file/directory allowlists** (e.g., Point A owns `.github/workflows/**`; Point B owns `AGENTS.md` + `docs/agent-playbook.md`; Point C owns `web/**`).
 2. State `EXCLUSIVE FILE OWNERSHIP: ONLY create/edit <paths> (do NOT touch <other paths>!)` explicitly in every parallel Point's `prompt`, and set `lockedByHuman: true`.
