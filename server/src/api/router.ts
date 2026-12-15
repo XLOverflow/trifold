@@ -10,7 +10,7 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  PERMISSION_MODES, REASONING_EFFORTS,
+  AUTO_SPAWNS, PERMISSION_MODES, REASONING_EFFORTS,
   type Edge, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort,
   type Run, type SessionEvent, type SshHostEntry, type SshTestResult,
 } from '../../../shared/types.ts';
@@ -189,8 +189,9 @@ function validInheritStrategy(value: unknown): value is InheritStrategy | undefi
 }
 
 function validateAutoSpawnLimit(value: number | undefined): void {
-  if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value > 20)) {
-    throw new InvalidRequestError('maxAutoSpawns must be an integer from 0 to 20');
+  const { min, max } = AUTO_SPAWNS;
+  if (value !== undefined && (!Number.isSafeInteger(value) || value < min || value > max)) {
+    throw new InvalidRequestError(`maxAutoSpawns must be an integer from ${min} to ${max}`);
   }
 }
 

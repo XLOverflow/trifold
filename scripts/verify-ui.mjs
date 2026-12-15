@@ -613,7 +613,7 @@ async function inspectPage(fixture, width, height) {
     const permGroup = dialog + ' [aria-label="执行权限"]';
     await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' [aria-label="默认思考强度"]') &&
       !!$(permGroup) && find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
-      $(inputSelector)?.value === '4' && !!find(dialog, '已派生 1 / 4'));
+      $(inputSelector)?.value === '20' && !!find(dialog, '已派生 1 / 20'));
     await click(permGroup + ' button', '完全权限');
     await audit('permission mode full-access', () =>
       find(permGroup + ' button', '完全权限')?.getAttribute('aria-pressed') === 'true' &&
@@ -625,14 +625,14 @@ async function inspectPage(fixture, width, height) {
       !!find(dialog, 'workspace-write'));
     const input = $(inputSelector);
     input.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true }));
-    await audit('wheel quota', () => $(inputSelector)?.value === '5' && !!find(dialog, '已派生 1 / 5'));
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '19');
+    await audit('wheel quota', () => $(inputSelector)?.value === '21' && !!find(dialog, '已派生 1 / 21'));
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '199');
     input.dispatchEvent(new Event('input', { bubbles: true }));
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-    await audit('typed quota', () => !input.disabled && $(inputSelector)?.value === '19' && !!find(dialog, '已派生 1 / 19'));
+    await audit('typed quota', () => !input.disabled && $(inputSelector)?.value === '199' && !!find(dialog, '已派生 1 / 199'));
     await click(dialog + ' button[aria-label="增加自动派生上限"]');
-    await audit('stepped quota', () => !input.disabled && $(inputSelector)?.value === '20' &&
-      !!find(dialog, '已派生 1 / 20') && $(dialog + ' button[aria-label="增加自动派生上限"]')?.disabled);
+    await audit('stepped quota', () => !input.disabled && $(inputSelector)?.value === '200' &&
+      !!find(dialog, '已派生 1 / 200') && $(dialog + ' button[aria-label="增加自动派生上限"]')?.disabled);
     await click(dialog + ' [aria-label="关闭窗口"]');
     await audit('settings closed', () => !$(dialog));
   });
@@ -1020,7 +1020,7 @@ fi
     const { states, problems } = result.value;
     for (const problem of problems) report(problem);
     const updated = store.getGoal(fixture.spawned.goalId);
-    if (updated?.maxAutoSpawns !== 20 || updated.autoAdvance) {
+    if (updated?.maxAutoSpawns !== 200 || updated.autoAdvance) {
       report('Auto-spawn quota was not persisted independently of autoAdvance');
     }
     const moved = store.getPoint(fixture.rich.id);
