@@ -1,6 +1,6 @@
-# AsynCodeBench 单题接入
+# AsynCodeBench 接入
 
-在 Apple 芯片的 Mac 上，用 Docker 跑 `asyncodebench:cachetools` 的原生 `async_private` 协议（两个 worker）。分工、工作树、合并、探针和判分都归上游。写代码的命令在容器外运行，由 `external_adapter.py` 接入。**还没有跑过真实模型。**
+在 Apple 芯片的 Mac 上，用 Docker 跑 `asyncodebench:cachetools` 的原生 `async_private` 协议（两个 worker）。分工、工作树、合并、探针和判分都归上游。写代码的命令在容器外运行，由 `external_adapter.py` 接入。15 道 Python 题的 Claude 结果见 `bench/evidence/async-probe.json`。
 
 ## 安装
 
@@ -17,6 +17,8 @@ reproductions/async-swe-agents/.venv/bin/python scripts/check_openhands_runtime_
 
 ## 命令
 
+先用 `node bench/public/asyncodebench/worker.mjs prepare 题名 镜像` 记下依赖版本，再用 `run.mjs --task 题名 --command '["node 的路径","worker.mjs 的路径"]'` 跑。`--task` 默认是 cachetools。
+
 从仓库根目录运行。
 
 - `node bench/public/asyncodebench/run.mjs --check` 用合成探针检查读数逻辑，不需要 Docker。
@@ -29,7 +31,7 @@ reproductions/async-swe-agents/.venv/bin/python scripts/check_openhands_runtime_
 - 两个 worker 同时各启动一次同一条命令。提示词从标准输入传入，其中的容器路径已换成本地路径。
 - 当前目录是工作树的临时副本，是一个只有一次提交的 git 仓库。命令结束后删除。
 - 标准输出是 JSON 行，至少有一行 `type` 为 `turn.completed` 或 `result`，且带 `usage.input_tokens` 和 `usage.output_tokens`。`codex exec --json` 和 `claude -p --output-format stream-json --verbose` 的输出就是这种格式。没有用量算失败，不记成 0。
-- 退出码非 0 或超过 1800 秒算失败，改动不带回。
+- 退出码非 0 或超过 3600 秒算失败，改动不带回。
 - 原始输出存为 `external_<worker>_r1.stdout` 和 `.stderr`。
 
 ## 和官方设置的差别
