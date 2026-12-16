@@ -65,7 +65,7 @@ export function workspace(dir, archive, src, setup = () => {}) {
   return {cwd, git, patch() {
     git(['add','-Af','--','.']);
     const paths = git(['diff','--cached','--no-renames','--name-only','-z',tree,'--',src || '.'])
-      .split('\0').filter(p => p && !/(^|\/)(tests?|__tests__|spec|testdata)\/|(^|\/)(test_[^/]+|tests?\.py|[^/]+_test\.\w+|[^/]+\.(test|spec)\.\w+|[^/]+Tests?\.(java|kt|cs|scala))$/.test(p));
+      .split('\0').filter(p => p && !/(^|\/)(__pycache__|\.pytest_cache|[^/]+\.egg-info)\/|\.pyc$/.test(p) && !/(^|\/)(tests?|__tests__|spec|testdata)\/|(^|\/)(test_[^/]+|tests?\.py|[^/]+_test\.\w+|[^/]+\.(test|spec)\.\w+|[^/]+Tests?\.(java|kt|cs|scala))$/.test(p));
     return paths.length ? git(['--literal-pathspecs','diff','--cached','--no-renames','--binary',tree,'--',...paths]) : '';
   }};
 }

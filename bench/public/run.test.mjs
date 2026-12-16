@@ -62,10 +62,11 @@ test('history, modified tests and test-only files are excluded from the submissi
   assert(!existsSync(join(work.cwd,'.git')));
   assert.equal(work.patch(),'');
   mkdirSync(join(work.cwd,'tests'));
-  for (const p of ['tests/input.js','x_test.go','test_api.py','new.js']) writeFileSync(join(work.cwd,p),'edit');
+  mkdirSync(join(work.cwd,'__pycache__'));
+  for (const p of ['__pycache__/new.cpython-311.pyc','tests/input.js','x_test.go','test_api.py','new.js']) writeFileSync(join(work.cwd,p),'edit');
   const patch = work.patch();
   assert.match(patch,/new.js/);
-  assert.doesNotMatch(patch,/input.js|x_test.go|test_api.py/);
+  assert.doesNotMatch(patch,/pycache|input.js|x_test.go|test_api.py/);
 });
 
 test('the planner, its scheduler and both CLIs run one frozen graph, side by side, under a cap', async t => {
