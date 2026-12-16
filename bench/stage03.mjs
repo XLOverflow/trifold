@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // Report for plan step 0.3. Recomputes everything from the sealed batch: node bench/stage03.mjs BATCH... [--earlier BATCH]
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { hash } from './handoff/problem.mjs';
 import { readBatch, validate, scorePaths, allCalls } from './replay.mjs';
 import { acceptance } from './conflict/score.mjs';
 import { conflictProblem } from './conflict/problem.mjs';
@@ -80,4 +83,6 @@ for (const u of Object.values(usage)) u.seconds=u.seconds.sort((a,b)=>a-b)[u.sec
 const faults={};
 for (const c of calls) if (c.observation.fault) {const k=c.tier+'/'+c.observation.fault;faults[k]=(faults[k]??0)+1;}
 console.log(JSON.stringify({complete:parts.every(p=>p.batch.complete),stub:parts[0].batch.config.stub,subject:parts[0].batch.config.commit,questions:trials.length,calls:calls.length,
-  verdicts,cells,conflict,usage,faults},null,1));
+  raw:args.map(d=>({batch:basename(d),indexSha256:hash(readFileSync(join(d,'index.json')))})),
+  verdicts,cells,conflict,usage,faults,perQuestion:Object.fromEntries(trials.map(t=>[t,Object.fromEntries(Object.entries(now.rows.get(t)).map(([tier,g])=>
+    [tier,Object.fromEntries(Object.entries(g).map(([k,x])=>[k,x.fault??(x.pass?'pass':x.silent?'silent':'miss')]))]))]))},null,1));
