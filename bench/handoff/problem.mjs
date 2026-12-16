@@ -122,7 +122,7 @@ export function briefing(s,ask) {
   if (s.kind==='seed') {
     const base=prompt('plain').replace(', hosts.jsonl',s.group==='A'?'':', hosts.jsonl');
     return base+' Start with a free-form summary. Put important information in the first 400 UTF-16 code units after whitespace is collapsed.'+
-      (s.group==='P'?' Include exact values without units for '+meanings+'.':'');
+      (s.group==='P'?' All eight of these must fit within those first 400 units, as exact values without units: '+meanings+'.':'');
   }
   if (s.kind==='final') return answer;
   if (s.kind==='query') return noList;
