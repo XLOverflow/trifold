@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, openSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { requireRun } from '../plan/check.mjs';
 import { digest, grade, merge, packages, prepare, question, read, rehearse, root, save } from './suites.mjs';
 import { clients, execute, propose, schedule, total, usage } from './execute.mjs';
@@ -231,7 +231,7 @@ if (import.meta.main) {
   } else if (action === 'run' && (real || mode === '--stub')) {
     await run(join(parent,batch),param,!real,Number(extra ?? 12));
   } else if (action === 'propose' && (real || mode === '--stub')) {
-    await plans(batch,param,!real);
+    await plans(resolve(batch),resolve(param),!real);
   } else if (action === 'propose-one' && extra) {
     await planOne(batch,param,!real,Number(extra));
   } else if (action === 'job' && extra) {
