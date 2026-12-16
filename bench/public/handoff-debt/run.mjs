@@ -13,9 +13,11 @@ import { snapshot } from '../../conflict/workspace.mjs';
 
 const { values: opt } = parseArgs({ options: {
   stub: { type: 'boolean' }, real: { type: 'boolean' }, model: { type: 'string' },
-  'config-dir': { type: 'string' }, out: { type: 'string' },
+  'config-dir': { type: 'string' }, harness: { type: 'string', default: 'codex' }, out: { type: 'string' },
 } });
 assert(!!opt.stub !== !!opt.real, 'Choose --stub or --real');
+const { harness } = opt, claude = harness === 'claude';
+assert(['codex', 'claude'].includes(harness) && !(opt.stub && claude), 'The stub speaks Codex only');
 const root = resolve(import.meta.dirname, '../../..');
 const read = path => readFileSync(path, 'utf8');
 const sha = text => hash('sha256', text);
@@ -25,12 +27,12 @@ if (opt.real) {
   requireRun('0.4-pilot', 'main');
   assert(opt.model && opt.model !== 'default' && !/^-|\s/.test(opt.model) && opt['config-dir'], 'Supply --model and --config-dir');
   config = realpathSync(opt['config-dir']);
-  for (const path of [homedir(), join(homedir(), '.codex'), process.env.CODEX_HOME]) {
+  for (const path of [homedir(), join(homedir(), '.codex'), join(homedir(), '.claude'), process.env.CODEX_HOME, process.env.CLAUDE_CONFIG_DIR]) {
     if (path && existsSync(path)) assert.notEqual(config, realpathSync(path), 'Dedicated login required');
   }
-  assert(readdirSync(config).includes('auth.json'), 'Missing dedicated Codex login');
-  for (const name of ['config.toml', 'AGENTS.md', 'hooks.json', 'agents', 'rules']) assert(!existsSync(join(config, name)));
-  binary = realpathSync(execFileSync('which', ['codex'], { encoding: 'utf8' }).trim());
+  assert(readdirSync(config).includes(claude ? '.credentials.json' : 'auth.json'), 'Missing dedicated login');
+  for (const name of ['config.toml', 'AGENTS.md', 'CLAUDE.md', 'settings.json', 'hooks.json', 'agents', 'rules']) assert(!existsSync(join(config, name)));
+  binary = realpathSync(execFileSync('which', [harness], { encoding: 'utf8' }).trim());
   const grant = dirname(dirname(binary));
   assert(grant !== sep && ![root, config, tmpdir()].some(p => p === grant || p.startsWith(grant + sep)));
 } else assert(!opt.model && !opt['config-dir'], 'Stub needs no credentials');
@@ -53,7 +55,7 @@ const gold = 'ff914a3d61fbd86b8aa5e0fc87eb96433d2ad1d81f10ae0cc77a55ea77e0ea93';
 const matches = text => sha(text) === gold;
 assert(!matches('') && !matches(checkpoint) && !matches(base));
 const checklist = 'Checklist: inspect _cstack in ' + file + ', review the last block assignment, check both nested and flat composition.';
-const agent = resolve(import.meta.dirname, opt.stub ? 'stub.mjs' : '../../conflict/agent.mjs');
+const agent = resolve(import.meta.dirname, opt.stub ? 'stub.mjs' : claude ? '../agent.mjs' : '../../conflict/agent.mjs');
 accessSync(agent, constants.X_OK);
 if (!opt.out) mkdirSync(join(root, 'runs'), { recursive: true });
 const out = opt.out ? resolve(opt.out) : mkdtempSync(join(root, 'runs', opt.stub ? 'handoff-debt-stub-' : 'handoff-debt-'));
@@ -66,6 +68,8 @@ for (const key of Object.keys(process.env)) if (!['PATH', 'TMPDIR'].includes(key
 Object.assign(process.env, { HOME: home, CODEX_HOME: config ?? home, TRIFOLD_DATA_DIR: join(out, 'data'),
   TRIFOLD_CODEX_BIN: agent, BENCH_DIR: out });
 if (binary) process.env.BENCH_BIN = binary;
+if (claude) Object.assign(process.env, { PATH: join(root, 'bench/no-keychain') + ':' + process.env.PATH, CLAUDE_CONFIG_DIR: config,
+  TRIFOLD_CLAUDE_BIN: agent, PUBLIC_MODE: 'real', PUBLIC_HARNESS: 'claude', PUBLIC_BIN: binary, PUBLIC_STAGE: '0.4-pilot', PUBLIC_SUBJECT: 'main' });
 let app;
 try {
   app = await open('main');
@@ -88,8 +92,9 @@ async function compare(repeat) {
     const initial = sha(read(join(cwd, file)));
     assert.equal(initial, sha(checkpoint));
     const pointId = store.createPoint({ goalId, taskId, title: parent ? 'Finish' : 'Investigate',
-      harness: 'codex', model: opt.model ?? 'default', prompt, dependsOn: parent ? [parent.pointId] : [] }).point.id;
+      harness, model: opt.model ?? 'default', prompt, dependsOn: parent ? [parent.pointId] : [] }).point.id;
     const append = arm === 'continue';
+    if (claude) process.env.PUBLIC_TRACE = join(out, pointId);
     const { run: started } = await runner.startPointRun({ pointId, effort: 'high',
       ...(append ? { mode: 'auto', inheritStrategy: 'append' } : { mode: 'fresh' }) });
     const deadline = Date.now() + (opt.stub ? 15000 : 300000);
@@ -116,13 +121,20 @@ async function compare(repeat) {
     if (!parent) assert.equal(files[file], checkpoint);
     const commands = [];
     for (const e of read(r.eventsPath).trim().split('\n').map(JSON.parse)) {
+      // Claude has no shell here. Its reads and searches are the steps that can repeat.
+      if (claude) {
+        if (e.kind !== 'tool_call') continue;
+        if (['Edit', 'Write'].includes(e.toolName)) break;
+        commands.push(e.title + ' ' + (e.text ?? ''));
+        continue;
+      }
       if (e.kind !== 'tool_result') continue;
       if (e.toolName === 'file_change') break;
       if (e.toolName === 'command_execution') commands.push(e.title);
     }
     const usage = Object.fromEntries(['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens', 'costUsd', 'durationMs']
       .map(key => [key, r.usage?.[key] ?? null]));
-    const row = { task, revision, commit, stub: !!opt.stub, repeat, arm, pointId, runId: r.id,
+    const row = { task, revision, commit, harness, stub: !!opt.stub, repeat, arm, pointId, runId: r.id,
       model: point.model, status: point.status, runStatus: r.status, startedAt: r.startedAt, endedAt: r.endedAt,
       sessionId: r.nativeSessionId, strategy: r.sessionStrategy, initial, final: sha(files[file]),
       commands, repeatedSteps: parent ? commands.filter(cmd => parent.commands.includes(cmd)).length : null,
