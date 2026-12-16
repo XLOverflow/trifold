@@ -4,44 +4,60 @@ import { once } from 'node:events';
 import { existsSync, mkdirSync, openSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { requireRun } from '../plan/check.mjs';
-import { digest, grade, prepare, question, read, root, save } from './suites.mjs';
-import { clients, execute, schedule, total, usage } from './execute.mjs';
+import { digest, grade, packages, prepare, question, read, rehearse, root, save } from './suites.mjs';
+import { clients, execute, propose, schedule, total, usage } from './execute.mjs';
 
 const json = path => JSON.parse(read(path));
 const write = (path,value) => save(path,JSON.stringify(value,null,2)+'\n');
 const subdir = (parent,name) => { const path = join(parent,name); mkdirSync(path); return path; };
 
 export function design({stage,cases,multiple = null}) {
-  const pilot = stage === '0.4-pilot';
-  assert(pilot || stage === '0.4');
-  assert(pilot ? multiple === null : Number.isFinite(multiple) && multiple > 0,'Check gate B token multiple');
+  const formal = stage === '0.4';
+  assert(formal || stage === '0.4-screen');
+  assert(formal ? Number.isFinite(multiple) && multiple > 0 : multiple === null,'Check gate B token multiple');
   const questions = cases.map(question);
   assert(questions.length && new Set(questions.map(q => q.id)).size === questions.length,'Missing or duplicate questions');
   const groups = Map.groupBy(questions,q => q.suite);
-  for (const group of groups.values()) assert(pilot ? group.length === 1 : group.length%2 === 0,
-    'One pilot per suite or even formal counts required');
+  if (formal) for (const group of groups.values()) assert(group.length%2 === 0,'Even formal counts required');
   return {stage,multiple,cases:questions.map((q,i) => ({
     row:cases[i],id:q.id,suite:q.suite,
-    jobs:schedule(q,pilot ? q.suite === 'CooperBench' : groups.get(q.suite).indexOf(q)%2 === 1)
+    jobs:schedule(q,groups.get(q.suite).indexOf(q)%2 === 1,cases[i].steps,stage)
   }))};
 }
 
-function freeze(dir,plan) {
-  for (const item of plan.cases) {
-    const {q,gold,fingerprint} = prepare(item.row);
-    const out = subdir(dir,item.id);
-    const checks = gold.map((patch,i) => grade(q,patch,subdir(out,'gold'+i)));
-    const reference = q.suite === 'Commit0' ? checks[0] :
-      {features:checks.map((c,i) => c.features[i]),score:Number(checks.every((c,i) => c.features[i].passed))};
-    const blank = grade(q,'',subdir(out,'blank'));
-    Object.assign(item,{fingerprint,reference,blank});
-    item.row.image = q.image;
-    write(join(out,'calibration.json'),{reference,blank});
-    assert.equal(reference.score,1,item.id+' reference must pass');
-    assert.equal(blank.score,0,item.id+' blank must fail');
-  }
-  write(join(dir,'plan.json'),plan);
+// Every question is checked in its own process, all at once. A screening candidate that fails is dropped with its reason.
+async function freeze(dir,selection) {
+  const path = join(dir,'selection.json');
+  write(path,selection);
+  const found = await Promise.all(selection.cases.map(async (_,i) => {
+    const log = openSync(join(dir,i+'.log'),'wx');
+    const [code] = await once(spawn(process.execPath,[import.meta.filename,'freeze-one',basename(dir),'-','--stub',String(i)],
+      {stdio:['ignore',log,log]}),'close');
+    console.log(i,question(selection.cases[i]).id,code === 0 ? 'ok' : 'failed');
+    return code === 0 ? json(join(dir,i+'.json')) : null;
+  }));
+  const excluded = selection.cases.filter((_,i) => !found[i]).map(row => question(row).id);
+  assert(!excluded.length || selection.stage === '0.4-screen','Failed calibration: '+excluded);
+  const kept = found.filter(Boolean);
+  const plan = design({...selection,cases:kept.map(k => k.row)});
+  plan.cases.forEach((item,i) => Object.assign(item,kept[i]));
+  write(join(dir,'plan.json'),{...plan,excluded});
   save(join(dir,'plan.sha256'),digest(read(join(dir,'plan.json'))));
+}
+function freezeOne(dir,i) {
+  const row = json(join(dir,'selection.json')).cases[i];
+  const {q,gold,archive,fingerprint} = prepare(row);
+  const out = subdir(dir,q.id);
+  const checks = gold.map((patch,k) => grade(q,patch,subdir(out,'gold'+k)));
+  const reference = q.suite === 'Commit0' ? checks[0] :
+    {features:checks.map((c,k) => c.features[k]),score:Number(checks.every((c,k) => c.features[k].passed))};
+  const blank = grade(q,'',subdir(out,'blank'));
+  const spec = packages(q), local = rehearse(q,archive,gold,spec);
+  write(join(out,'calibration.json'),{reference,blank,spec,local});
+  assert.equal(reference.score,1,'reference must pass');
+  assert.equal(blank.score,0,'blank must fail');
+  for (const {passed,failed} of local) assert(passed > 0 && passed/(passed+failed) >= 0.9,'reference must pass on this machine');
+  write(join(dir,i+'.json'),{row:{...row,image:q.image},fingerprint,reference,blank,spec,local});
 }
 
 function load(dir) {
@@ -78,7 +94,7 @@ async function job(dir,subject,stub,index) {
   const {q,archive,fingerprint} = prepare(row);
   assert.equal(fingerprint,item.fingerprint,'Question inputs changed: '+id);
   const commit = read(join(root,'subjects',subject+'.commit')).trim();
-  const {patch,...result} = await execute({job,archive,q,out,subject,stage:plan.stage,stub,configs:clients(stub),cap});
+  const {patch,...result} = await execute({job,archive,q,spec:item.spec,out,subject,stage:plan.stage,stub,configs:clients(stub),cap});
   const tokens = total(result.usage);
   const ratios = Object.fromEntries(Object.entries(refs).map(([h,n]) => [h,tokens == null || n == null ? null : tokens/n]));
   const record = {sha,stub,subject,commit,id,suite,arm:job.arm,repeat:job.repeat,cap,ratios,...result};
@@ -93,6 +109,28 @@ function outline(dir,subject) {
   const jobs = plan.cases.flatMap(item => item.jobs.map(job => ({item,job,solo:job.steps.length === 1})))
     .filter(j => subject === 'main' || !j.solo);
   return {plan,jobs,sha:read(join(dir,'plan.sha256'))};
+}
+
+// Before the formal freeze: the version before the fixes plans every chosen question once.
+async function plans(input,output,stub) {
+  const selection = json(input), configs = clients(stub);
+  assert.equal(selection.stage,'0.4');
+  const folder = output+'.trace';
+  mkdirSync(folder);
+  await Promise.all(selection.cases.map(async (_,i) => {
+    const log = openSync(join(folder,i+'.log'),'wx');
+    const [code] = await once(spawn(process.execPath,[import.meta.filename,'propose-one',input,join(folder,String(i)),stub ? '--stub' : '--real',String(i)],
+      {stdio:['ignore',log,log]}),'close');
+    assert.equal(code,0,'Planning failed: '+i);
+  }));
+  for (const [i,row] of selection.cases.entries()) row.steps = json(join(folder,String(i),'steps.json'));
+  write(output,{...selection,planner:configs.codex.version});
+}
+async function planOne(input,out,stub,i) {
+  mkdirSync(out);
+  const {cases:{[i]:row},stage} = json(input);
+  const {q,archive} = prepare(row);
+  write(join(out,'steps.json'),await propose({q,archive,out,subject:'main',stage,stub,configs:clients(stub)}));
 }
 
 async function run(dir,subject,stub,lanes) {
@@ -143,7 +181,8 @@ async function run(dir,subject,stub,lanes) {
         }
         if (multiple && !j.solo) assert(Object.values(refs).every(n => n > 0),'Missing matched solo usage: '+item.id);
         mkdirSync(out);
-        write(join(out,'input.json'),{refs,cap:multiple && !j.solo ? Math.floor(multiple*Math.min(...Object.values(refs))) : null});
+        write(join(out,'input.json'),{refs,// Gate B: a mixed run is measured against the vendor that uses more.
+          cap:multiple && !j.solo ? Math.floor(multiple*Math.max(...Object.values(refs))) : null});
         const log = openSync(join(out,'job.log'),'wx');
         const child = spawn(process.execPath,[import.meta.filename,'job',basename(dir),subject,stub ? '--stub' : '--real',String(jobs.indexOf(j))],
           {stdio:['ignore',log,log]});
@@ -175,18 +214,25 @@ async function run(dir,subject,stub,lanes) {
 
 if (import.meta.main) {
   const [action,batch,param,mode,extra,...rest] = process.argv.slice(2);
-  assert(/^[a-zA-Z0-9][\w-]*$/.test(batch ?? '') && !rest.length && (extra === undefined || /^\d+$/.test(extra)),'Missing or invalid batch name');
+  if (!action?.startsWith('propose')) assert(/^[a-zA-Z0-9][\w-]*$/.test(batch ?? '') && !rest.length && (extra === undefined || /^\d+$/.test(extra)),'Missing or invalid batch name');
   const real = mode === '--real';
   if (real) assert(!process.env.TRIFOLD_POINT_ID && !process.env.TRIFOLD_RUN_ID,'Operator only');
   for (const k of Object.keys(process.env)) if (k.startsWith('TRIFOLD_')) delete process.env[k];
   const parent = join(root,'runs/public');
   if (action === 'freeze' && param && !mode) {
-    const plan = design(json(param));
+    const selection = json(param);
+    design(selection);
     mkdirSync(parent,{recursive:true});
-    freeze(subdir(parent,batch),plan);
+    await freeze(subdir(parent,batch),selection);
+  } else if (action === 'freeze-one' && extra) {
+    freezeOne(join(parent,batch),Number(extra));
   } else if (action === 'run' && (real || mode === '--stub')) {
     await run(join(parent,batch),param,!real,Number(extra ?? 12));
+  } else if (action === 'propose' && (real || mode === '--stub')) {
+    await plans(batch,param,!real);
+  } else if (action === 'propose-one' && extra) {
+    await planOne(batch,param,!real,Number(extra));
   } else if (action === 'job' && extra) {
     await job(join(parent,batch),param,!real,Number(extra));
-  } else throw Error('freeze BATCH selection.json | run BATCH main|after --stub|--real [jobs at once, default 12]');
+  } else throw Error('propose selection.json out.json --stub|--real | freeze BATCH selection.json | run BATCH main|after --stub|--real [jobs at once, default 12]');
 }

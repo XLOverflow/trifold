@@ -4,27 +4,28 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { design, summarize } from './run.mjs';
-import { clients, execute, schedule, total, usage } from './execute.mjs';
+import { clients, execute, propose, schedule, total, usage } from './execute.mjs';
 import { commitScore, featurePassed, question, read, temp, workspace } from './suites.mjs';
 
 const library = {repo:'fixture/simpy',image:'fixture',base_commit:'a'.repeat(40),reference_commit:'b'.repeat(40),
   src_dir:'src',test:{test_cmd:'python -m pytest',test_dir:'tests'}};
 const pair = {repo:'dottxt_ai_outlines_task',task_id:1655,pair:[6,7],image:'fixture'};
-const cases = [library,pair], stage = '0.4-pilot';
+const steps = [{title:'A',prompt:'Do A',task:0,dependsOn:[]},{title:'B',prompt:'Do B',task:0,dependsOn:[]},{title:'C',prompt:'Join',task:0,dependsOn:[0,1]}];
+const cases = [library,{...library,repo:'fixture/tinydb'},pair,{...pair,pair:[7,10]}].map(row => ({...row,steps})), stage = '0.4';
 const dir = t => { const path = temp(); t.after(() => rmSync(path,{recursive:true,force:true})); return path; };
 const archive = () => execFileSync('tar',['-cf','-','LICENSE'],{cwd:join(import.meta.dirname,'../..')});
 
 test('official IDs and pair, frozen directions, two repeats, no grader data in jobs', () => {
-  const plan = design({stage,cases});
-  const [a,b] = plan.cases;
+  const plan = design({stage,multiple:3,cases});
+  const [a,,b] = plan.cases;
   for (const item of plan.cases) {
     const q = question(item.row);
     assert.equal(item.jobs.length,10);
     for (const repeat of [1,2]) {
       const jobs = item.jobs.filter(job => job.repeat === repeat);
       assert.deepEqual(jobs.map(j => j.arm),['codex','claude','trifold-codex','trifold-claude','mixed']);
-      assert.deepEqual(jobs.at(-1).steps.map(s => s.h),item === a ? ['codex','claude'] : ['claude','codex']);
-      assert.deepEqual(jobs.at(-1).steps[1].dependsOn,[0]);
+      assert.deepEqual(jobs.at(-1).steps.map(s => s.h),plan.cases.indexOf(item)%2 ? ['claude','codex','claude'] : ['codex','claude','codex']);
+      assert.deepEqual(jobs.at(-1).steps[2].dependsOn,[0,1]);
     }
     assert(!JSON.stringify(item.jobs).includes(JSON.stringify(q.tests[0]).slice(1,-1)));
     assert(!JSON.stringify(item.jobs).includes(q.ref ?? 'diff --git'));
@@ -32,13 +33,10 @@ test('official IDs and pair, frozen directions, two repeats, no grader data in j
   assert.equal(question(library).tests.length,140);
   assert(question(pair).parts.every(part => b.jobs[0].steps[0].prompt.includes(part)));
   assert.throws(() => question({...pair,pair:[6,99]}));
-  assert.throws(() => design({stage,cases:[pair,pair]}));
-  assert.throws(() => design({stage:'0.4',multiple:2,cases}));
-  assert.throws(() => design({stage:'0.4',cases}));
-  const formal = design({stage:'0.4',multiple:2,cases:[...cases,
-    {...library,repo:'fixture/tinydb'},{...pair,pair:[7,10]}]});
-  for (const group of Map.groupBy(formal.cases,c => c.suite).values())
-    assert.deepEqual(group.map(c => c.jobs.at(-1).steps[0].h),['codex','claude']);
+  for (const bad of [{stage,multiple:3,cases:[cases[2],cases[2]]},{stage,multiple:3,cases:cases.slice(0,1)},{stage,cases},
+    {stage,multiple:3,cases:[library,cases[1]]},{stage:'0.4-pilot',cases}]) assert.throws(() => design(bad));
+  const screen = design({stage:'0.4-screen',cases:[library]});
+  assert.deepEqual(screen.cases[0].jobs.map(j => [j.arm,j.repeat,j.steps.length]),[['claude',1,1]]);
 });
 
 test('missing test IDs, zero test runs, partial successes and missing usage never inflate scores', () => {
@@ -70,31 +68,33 @@ test('history, modified tests and test-only files are excluded from the submissi
   assert.doesNotMatch(patch,/input.js|x_test.go|test_api.py/);
 });
 
-test('direct CLIs and isolated main snapshot run both suites, including mixed handoff and cap', async t => {
-  const configs = clients(true), original = process.env.TRIFOLD_POINT_ID;
-  const base = archive();
-  for (const [i,row] of cases.entries()) {
-    const q = question(row);
-    const jobs = schedule(q,i === 1);
-    for (const job of jobs.slice(0,5)) {
-      const out = dir(t);
-      const result = await execute({job,archive:base,q,out,subject:'main',stage,stub:true,configs});
-      assert.equal(result.reason,null);
-      assert.equal(result.calls.length,job.steps.length);
-      assert.equal(process.env.TRIFOLD_POINT_ID,original);
-      for (const [j,call] of result.calls.entries()) {
-        assert.deepEqual(call.usage,{inputTokens:10,cachedInputTokens:3,cacheWriteTokens:1,outputTokens:2});
-        assert.equal(call.h,job.steps[j].h);
-        const prompt = read(join(out,j+'.txt'));
-        assert(!prompt.includes(library.reference_commit) && !prompt.includes('diff --git'));
-        if (job.arm === 'mixed' && j) assert.match(prompt,/Wrote a marker/);
-        if (job.steps.length === 1) assert.equal(prompt,job.steps[0].prompt);
-        else assert.equal(call.runStatus,'done');
-      }
-      if (i) assert.match(result.patch,/stub.txt/);
+test('the planner, its scheduler and both CLIs run one frozen graph, side by side, under a cap', async t => {
+  const configs = clients(true), original = process.env.TRIFOLD_POINT_ID, archived = archive();
+  const q = question(pair), base = {archive:archived,q,subject:'main',stage,stub:true,configs};
+  const planned = await propose({...base,out:dir(t)});
+  assert.deepEqual(planned.map(s => [s.title,s.dependsOn]),[['a',[]],['b',[]],['c',[0,1]]]);
+  const jobs = schedule(q,false,planned,stage);
+  for (const job of jobs.slice(0,5)) {
+    const out = dir(t), result = await execute({...base,job,out});
+    assert.equal(result.reason,null);
+    assert.equal(result.unmeasured,0);
+    assert.equal(process.env.TRIFOLD_POINT_ID,original);
+    assert.deepEqual(result.calls.map(c => c.h).sort(),job.steps.map(s => s.h).sort());
+    assert.match(result.patch,/stub.txt/);
+    for (const call of result.calls) {
+      assert.deepEqual(call.usage,{inputTokens:10,cachedInputTokens:3,cacheWriteTokens:1,outputTokens:2});
+      const prompt = read(join(out,(call.runId ?? 'solo')+'.txt'));
+      assert(!prompt.includes('diff --git'));
+      if (job.steps.length === 1) { assert.equal(prompt,job.steps[0].prompt); continue; }
+      assert.equal(call.runStatus,'done');
+      if (call.step === 2) assert.match(prompt,/Wrote a marker/);
     }
-    const limited = await execute({job:jobs.at(-1),archive:base,q,out:dir(t),subject:'main',stage,stub:true,configs,cap:11});
-    assert.equal(limited.reason,'over budget');
-    assert.equal(limited.calls.length,1);
+    if (job.steps.length > 1) {
+      const [a,b] = [0,1].map(i => result.calls.find(c => c.step === i));
+      assert(a.startedAt < b.endedAt && b.startedAt < a.endedAt,'independent steps must overlap');
+    }
   }
+  const limited = await execute({...base,job:jobs[4],out:dir(t),cap:11});
+  assert.equal(limited.reason,'over budget');
+  assert(limited.calls.every(c => c.step !== 2));
 });

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { accessSync, constants, existsSync, realpathSync, rmSync } from 'node:fs';
+import { accessSync, constants, existsSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { open, close } from '../lane.mjs';
 import { requireRun } from '../plan/check.mjs';
+import { applyGraphPatch } from '../../subjects/main/server/src/core/graph.ts';
 import { parseCodexStreamLine, parseClaudeStreamLine } from '../../subjects/main/server/src/harnesses/parsers.ts';
-import { read, root, save, temp, workspace } from './suites.mjs';
+import { install, read, root, save, temp, workspace } from './suites.mjs';
 
 const agent = join(import.meta.dirname,'agent.mjs');
 const keys = ['inputTokens','cachedInputTokens','cacheWriteTokens','outputTokens'];
@@ -17,19 +18,20 @@ export function usage(rows) {
 }
 export const total = u => u.inputTokens == null || u.outputTokens == null ? null : u.inputTokens+u.outputTokens;
 
-export function schedule(q, reverse) {
-  const rules = 'Work only in this directory. Edit the implementation, leave tests unchanged. No network or version control. Summarize changes and remaining work.';
-  const brief = rules+'\n'+q.parts.join('\n\n');
-  const prompts = q.suite === 'Commit0'
-    ? [rules+'\n'+q.parts[0],brief]
-    : [rules+'\nImplement the first feature.\n'+q.parts[0],
-       brief+'\nImplement the second feature and preserve the first in the same tree.'];
+const rules = 'Work only in this directory. Edit the implementation, leave tests unchanged. No network or version control. '+
+  'Dependencies are installed: run tests with `python -m pytest`. Summarize changes and remaining work.';
+export const brief = q => rules+'\n'+q.parts.join('\n\n');
+
+// steps is the graph the planner of the version before the fixes proposed. Every Trifold arm runs the same one.
+export function schedule(q, reverse, steps, stage) {
+  if (stage === '0.4-screen') return [{repeat:1,arm:'claude',steps:[{h:'claude',prompt:brief(q)}]}];
+  assert(steps?.length >= 2 && steps.every((s,i) => s.title && s.prompt && s.dependsOn.every(d => d < i)),'Missing frozen graph: '+q.id);
   const jobs = [];
   for (const repeat of [1,2]) {
-    for (const h of ['codex','claude']) jobs.push({repeat,arm:h,steps:[{h,prompt:brief}]});
+    for (const h of ['codex','claude']) jobs.push({repeat,arm:h,steps:[{h,prompt:brief(q)}]});
     for (const arm of ['trifold-codex','trifold-claude','mixed']) {
       const roles = arm === 'mixed' ? (reverse ? ['claude','codex'] : ['codex','claude']) : Array(2).fill(arm.slice(8));
-      jobs.push({repeat,arm,steps:roles.map((h,i) => ({h,prompt:prompts[i],dependsOn:i ? [0] : []}))});
+      jobs.push({repeat,arm,steps:steps.map((s,i) => ({...s,h:roles[i%2]}))});
     }
   }
   return jobs;
@@ -57,13 +59,16 @@ export function clients(stub) {
   return clients;
 }
 
+const limit = 3_600_000;
+
 // Solo arms launch the native CLI directly. Only the other three go through Trifold.
-async function solo({h,prompt},model,cwd,trace) {
+async function solo({h,prompt},model,cwd,out) {
   const args = h === 'codex' ? ['exec','-m',model,'-c','model_reasoning_effort="high"','-c','approval_policy="never"',
     '--skip-git-repo-check','--json','-C',cwd,'-'] :
     ['-p','--output-format','stream-json','--verbose','--model',model,'--effort','high','--include-partial-messages'];
-  const child = spawn(agent,args,{cwd,detached:true,stdio:['pipe','ignore','inherit']});
-  const timer = setTimeout(() => process.kill(-child.pid,'SIGKILL'),1_800_000);
+  const trace = join(out,'solo');
+  const child = spawn(process.env['TRIFOLD_'+h.toUpperCase()+'_BIN'],args,{cwd,detached:true,stdio:['pipe','ignore','inherit']});
+  const timer = setTimeout(() => process.kill(-child.pid,'SIGKILL'),limit);
   child.stdin.on('error',e => { if (e.code !== 'EPIPE') throw e; });
   child.stdin.end(prompt);
   let code;
@@ -76,7 +81,8 @@ async function solo({h,prompt},model,cwd,trace) {
   return {status:ok ? 'done' : 'failed',code,error,usage:usage(h === 'claude' ? counts : counts.slice(-1))};
 }
 
-export async function execute({job,archive,q,out,subject,stage,stub,configs,cap}) {
+// Isolated home, CLI shims and environment for one job or one planning call.
+async function isolated({archive,q,spec,out,subject,stage,stub,configs},work) {
   if (!stub) {
     assert(!process.env.TRIFOLD_POINT_ID && !process.env.TRIFOLD_RUN_ID,'Operator only');
     requireRun(stage,subject);
@@ -85,56 +91,25 @@ export async function execute({job,archive,q,out,subject,stage,stub,configs,cap}
   const listeners = ['exit','SIGINT','SIGTERM'].map(name => [name,process.listeners(name)]);
   let app;
   try {
-    const work = workspace(home,archive,q.src);
+    let grant = null;
+    const tree = workspace(home,archive,q.src,cwd => { if (spec) grant = install(home,cwd,spec); });
     for (const key of Object.keys(process.env)) delete process.env[key];
-    Object.assign(process.env,{HOME:home,PATH:join(root,'bench/no-keychain')+':'+original.PATH,
+    Object.assign(process.env,{HOME:home,PATH:(grant ? join(grant.env,'bin')+':' : '')+join(root,'bench/no-keychain')+':'+original.PATH,
       CODEX_HOME:configs.codex.dir ?? home, CLAUDE_CONFIG_DIR:configs.claude.dir ?? home,
-      PUBLIC_MODE:stub ? 'stub' : 'real',PUBLIC_STAGE:stage,PUBLIC_SUBJECT:subject,
-      TRIFOLD_CODEX_BIN:agent,TRIFOLD_CLAUDE_BIN:agent,TRIFOLD_DATA_DIR:join(home,'data')});
-    const ids = [], calls = [];
-    if (job.steps.length > 1) {
+      PUBLIC_MODE:stub ? 'stub' : 'real',PUBLIC_STAGE:stage,PUBLIC_SUBJECT:subject,PUBLIC_OUT:out,PUBLIC_ENV:JSON.stringify(grant),
+      TRIFOLD_DATA_DIR:join(home,'data')});
+    for (const h of ['codex','claude']) {
+      symlinkSync(agent,join(home,h));
+      process.env['TRIFOLD_'+h.toUpperCase()+'_BIN'] = join(home,h);
+      process.env['PUBLIC_'+h.toUpperCase()+'_BIN'] = configs[h].bin ?? '';
+      if (!stub) assert.equal(execFileSync(join(home,h),['--version'],{cwd:tree.cwd,encoding:'utf8',timeout:30000}).trim(),configs[h].version);
+    }
+    const start = async () => {
       app = await open(subject);
-      const {store} = app;
-      if (stub && process.platform !== 'darwin') store.updateSettings({permissionMode:'full-access'});
-      const goalId = store.createGoal({cwd:work.cwd,title:'Implement the requested changes',maxAutoSpawns:0}).id;
-      const taskId = store.createTask({goalId,title:'Implementation'}).id;
-      for (const {h,prompt,dependsOn} of job.steps) {
-        ids.push(store.createPoint({goalId,taskId,harness:h,model:configs[h].model,prompt,
-          title:'Step '+(ids.length+1),dependsOn:dependsOn.map(i => ids[i]),lockedByHuman:true}).point.id);
-      }
-    }
-    let reason = null;
-    for (const [i,step] of job.steps.entries()) {
-      const {h} = step, {bin,model,version} = configs[h], trace = join(out,String(i));
-      Object.assign(process.env,{PUBLIC_HARNESS:h,PUBLIC_BIN:bin ?? '',PUBLIC_TRACE:trace});
-      if (!stub) {
-        requireRun(stage,subject);
-        assert.equal(execFileSync(agent,['--version'],{cwd:work.cwd,encoding:'utf8',timeout:15000}).trim(),version);
-      }
-      let call;
-      if (!app) call = await solo(step,model,work.cwd,trace);
-      else {
-        const {store,runner} = app, pointId = ids[i];
-        const started = await runner.startPointRun({pointId,mode:'auto',effort:'high'});
-        const deadline = Date.now()+1_800_000;
-        while (runner.getLiveRunIds().length) {
-          if (Date.now() >= deadline) { await runner.stopPointRun(pointId); reason = 'timeout'; break; }
-          await sleep(stub ? 10 : 300);
-        }
-        const run = store.getRun(started.run.id), point = store.getPoint(pointId);
-        save(trace+'.events.jsonl',read(run.eventsPath));
-        call = {pointId,runId:run.id,status:point.status,runStatus:run.status,error:run.error,
-          strategy:run.sessionStrategy,usage:usage([run.usage])};
-        if (run.status !== 'done') reason ??= 'run failed';
-      }
-      calls.push({...call,h,model,version,effort:'high'});
-      const tokens = total(usage(calls.map(c => c.usage)));
-      if (call.status !== 'done') reason ??= 'agent failed';
-      if (tokens == null) reason ??= 'unknown token total';
-      if (cap != null && tokens > cap) reason ??= 'over budget';
-      if (reason) break;
-    }
-    return {patch:work.patch(),calls,reason,usage:usage(calls.map(c => c.usage))};
+      if (stub && process.platform !== 'darwin') app.store.updateSettings({permissionMode:'full-access'});
+      return app;
+    };
+    return await work(tree,start);
   } finally {
     try { if (app) await close(app); }
     finally {
@@ -146,4 +121,85 @@ export async function execute({job,archive,q,out,subject,stage,stub,configs,cap}
       rmSync(home,{recursive:true,force:true});
     }
   }
+}
+
+const goal = (q,cwd) => ({cwd,title:'Implement the requested changes',description:brief(q),maxAutoSpawns:0});
+
+// The planner sees what a user would give it: the request and the list of source files.
+export function propose({q,archive,...rest}) {
+  return isolated({q,archive,...rest},async (tree,start) => {
+    const {store,runner} = await start();
+    store.updateSettings({defaultModels:{codex:rest.configs.codex.model}});
+    const goalId = store.createGoal(goal(q,tree.cwd)).id;
+    const files = tree.git(['ls-files','--',q.src ?? '.']).split('\n').filter(f => /\.py$/.test(f) && !/(^|\/)(tests?|docs|examples)\//.test(f));
+    const {ops} = await runner.planGraph({goalId,harness:'codex',
+      instruction:'Plan this Goal as at least two Points that agents carry out in the same directory. Source files:\n'+files.slice(0,400).join('\n')});
+    const {createdPointIds} = applyGraphPatch(store,goalId,ops);
+    const points = createdPointIds.map(id => store.getPoint(id)), edges = store.listEdges(goalId);
+    const tasks = [...new Set(points.map(p => p.taskId))];
+    // Topological order, so a step only names earlier steps.
+    const order = [];
+    while (order.length < points.length) order.push(points.find(p => !order.includes(p) &&
+      edges.every(e => e.toPointId !== p.id || order.some(o => o.id === e.fromPointId))));
+    return order.map(p => ({title:p.title,prompt:p.prompt,task:tasks.indexOf(p.taskId),
+      dependsOn:edges.filter(e => e.toPointId === p.id).map(e => order.findIndex(o => o.id === e.fromPointId)).sort()}));
+  });
+}
+
+export function execute({job,cap,...rest}) {
+  const {q,out,stub,configs} = rest;
+  return isolated(rest,async (tree,start) => {
+    let calls = [], reason = null;
+    // A stopped or failed run may report no counters. Say how many, never count them as zero silently.
+    const measured = () => calls.filter(c => total(c.usage) != null), spent = () => total(usage(measured().map(c => c.usage)));
+    if (job.steps.length === 1) {
+      const [step] = job.steps, {model,version} = configs[step.h];
+      calls = [{...await solo(step,model,tree.cwd,out),h:step.h,model,version,effort:'high'}];
+      if (calls[0].status !== 'done') reason = 'agent failed';
+    } else {
+      const {store,runner} = await start();
+      const goalId = store.createGoal(goal(q,tree.cwd)).id, tasks = new Map(), ids = [];
+      for (const {h,title,prompt,task,dependsOn} of job.steps) {
+        if (!tasks.has(task)) tasks.set(task,store.createTask({goalId,title:'Part '+(tasks.size+1)}).id);
+        ids.push(store.createPoint({goalId,taskId:tasks.get(task),harness:h,model:configs[h].model,prompt,title,
+          dependsOn:dependsOn.map(i => ids[i]),lockedByHuman:true}).point.id);
+      }
+      // The product's own scheduler decides what runs side by side.
+      store.updateGoal(goalId,{autoAdvance:true});
+      let paused;
+      const deadline = Date.now()+3*limit;
+      const collect = () => {
+        calls = ids.flatMap((pointId,i) => store.listRunsForPoint(pointId).filter(r => r.status !== 'running').map(run => {
+          const {h} = job.steps[i], {model,version} = configs[h];
+          return {pointId,step:i,runId:run.id,status:store.getPoint(pointId).status,runStatus:run.status,error:run.error,startedAt:run.startedAt,
+            endedAt:run.endedAt,strategy:run.sessionStrategy,usage:usage([run.usage]),h,model,version,effort:'high'};
+        }));
+      };
+      while (!reason) {
+        ({pausedReason:paused} = await runner.maybeAutoAdvance(goalId));
+        const live = runner.getLiveRunIds();
+        collect();
+        const points = ids.map(id => store.getPoint(id));
+        if (calls.some(c => c.runStatus !== 'done')) reason = 'run failed';
+        else if (cap != null && calls.length && spent() > cap) reason = 'over budget';
+        else if (Date.now() >= deadline) reason = 'timeout';
+        else if (!live.length) {
+          if (points.every(p => p.status === 'done')) break;
+          // A run may have ended between the two reads, so only a second quiet look counts.
+          await sleep(500);
+          ({pausedReason:paused} = await runner.maybeAutoAdvance(goalId));
+          if (!runner.getLiveRunIds().length && ids.some(id => store.getPoint(id).status !== 'done'))
+            reason = 'stuck: '+(paused ?? ids.map(id => store.getPoint(id).status).join(','));
+        }
+        if (!reason) await sleep(stub ? 20 : 500);
+      }
+      store.updateGoal(goalId,{autoAdvance:false});
+      await Promise.all(ids.map(id => runner.stopPointRun(id)));
+      collect();
+      for (const c of calls) { const run = store.getRun(c.runId); if (existsSync(run.eventsPath)) save(join(out,c.runId+'.events.jsonl'),read(run.eventsPath)); }
+    }
+    const unmeasured = calls.length-measured().length;
+    if (unmeasured) reason ??= 'unknown token total';
+    return {patch:tree.patch(),calls,reason,unmeasured,usage:usage(measured().map(c => c.usage))};
+  });
 }

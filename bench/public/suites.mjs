@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { hash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 export const root = resolve(import.meta.dirname, '../..');
@@ -50,10 +50,12 @@ export function question(row) {
 }
 
 // Keep the index and object store outside the agent tree. No history or remote is copied.
-export function workspace(dir, archive, src) {
+export function workspace(dir, archive, src, setup = () => {}) {
   const cwd = join(dir,'work');
   mkdirSync(cwd);
   execFileSync('tar', ['-xf','-'], {...options,cwd,input:archive});
+  // Build files of the editable install belong to the base tree, not to the submission.
+  setup(cwd);
   const env = {PATH:process.env.PATH, HOME:dir, GIT_CONFIG_NOSYSTEM:'1',
     GIT_DIR:join(dir,'index.git'), GIT_WORK_TREE:cwd};
   const git = (args,input) => execFileSync('git', args, {...options,cwd,env,input,encoding:'utf8'});
@@ -66,6 +68,70 @@ export function workspace(dir, archive, src) {
       .split('\0').filter(p => p && !/(^|\/)(tests?|__tests__|spec|testdata)\/|(^|\/)(test_[^/]+|tests?\.py|[^/]+_test\.\w+|[^/]+\.(test|spec)\.\w+|[^/]+Tests?\.(java|kt|cs|scala))$/.test(p));
     return paths.length ? git(['--literal-pathspecs','diff','--cached','--no-renames','--binary',tree,'--',...paths]) : '';
   }};
+}
+
+const python = join(homedir(),'.trifold-bench/python'), cache = join(homedir(),'.cache/uv');
+const uv = (args,extra) => execFileSync('uv',['--quiet','pip','install',...args],{...options,timeout:900_000,stdio:['ignore','pipe','pipe'],
+  env:{PATH:process.env.PATH,HOME:process.env.HOME,UV_CACHE_DIR:cache,UV_PYTHON_INSTALL_DIR:python,...extra}});
+
+// The image's own package versions, so agents test in what the grader uses. Linux GPU wheels have no Mac build.
+export function packages(q) {
+  const script = (q.suite === 'Commit0' ? 'source .venv/bin/activate; ' : '')+`python - <<'P'
+import importlib.metadata as m, json, sys
+own, lock = [], {}
+for d in m.distributions():
+    name, url = d.metadata["Name"], json.loads(d.read_text("direct_url.json") or "{}")
+    if url.get("dir_info", {}).get("editable"): own.append([name, d.version, url["url"]])
+    else: lock[name.lower().replace("_", "-")] = d.version
+print(json.dumps({"python": "%d.%d" % sys.version_info[:2], "own": own, "lock": sorted(k + "==" + v for k, v in lock.items())}))
+P`;
+  const found = JSON.parse(docker(q,['bash','-c',script]).stdout.toString());
+  const base = 'file://'+q.cwd;
+  assert(found.own.length && found.own.every(([,,url]) => url === base || url.startsWith(base+'/')),'Unexpected editable install');
+  const names = found.own.map(([name]) => name.toLowerCase().replaceAll('_','-'));
+  return {python:found.python,own:found.own.map(([name,version,url]) => ({name,version,path:url.slice(base.length+1)})),
+    lock:found.lock.filter(l => !names.includes(l.split('==')[0]) && !/^(nvidia-|triton=|cuda)/.test(l))};
+}
+
+// One environment per job, outside the work tree. The tested package is only an editable link to that tree.
+export function install(home, cwd, spec, offline = true) {
+  const env = join(home,'env'), tmp = join(home,'tmp');
+  mkdirSync(tmp);
+  execFileSync('uv',['--quiet','venv','--managed-python','-p',spec.python,env],
+    {...options,env:{PATH:process.env.PATH,HOME:process.env.HOME,UV_CACHE_DIR:cache,UV_PYTHON_INSTALL_DIR:python}});
+  const list = join(home,'lock.txt');
+  save(list,spec.lock.join('\n')+'\n');
+  const flags = ['-p',env,'--no-deps',...(offline ? ['--offline'] : [])];
+  uv([...flags,'-r',list]);
+  for (const {version,path} of spec.own) uv([...flags,'-e',join(cwd,path)],{SETUPTOOLS_SCM_PRETEND_VERSION:version});
+  // Claude Code's sandbox points every shell at one shared temporary folder.
+  save(join(env,'lib/python'+spec.python,'site-packages/sitecustomize.py'),`import os\nos.environ["TMPDIR"] = ${JSON.stringify(tmp)}\n`);
+  return {env,tmp,python};
+}
+
+// The reference must pass on this machine too, or agents would chase failures of the environment.
+export function rehearse(q, archive, gold, spec) {
+  return gold.map((patch,i) => {
+    const home = temp();
+    try {
+      let env;
+      const work = workspace(home,archive,q.src,cwd => { env = install(home,cwd,spec,false); });
+      work.git(['apply','-'],patch);
+      let targets = q.paths, command = q.cmd;
+      if (q.suite === 'CooperBench') {
+        work.git(['apply','-'],q.tests[i]);
+        targets = [...new Set(Array.from(q.tests[i].matchAll(/^\+\+\+ b\/(\S*test\S*\.py)/gm),m => m[1]))];
+        command = ['pytest'];
+      }
+      assert(targets.length);
+      const r = spawnSync(join(env.env,'bin/python'),['-m',...command.slice(command.indexOf('pytest')),'-q','-x','--maxfail=1000',
+        '-p','no:cacheprovider',...targets],{...options,cwd:work.cwd,timeout:1_200_000,encoding:'utf8',
+        env:{HOME:home,PATH:join(env.env,'bin')+':/usr/bin:/bin:/usr/sbin:/sbin',TMPDIR:env.tmp}});
+      const count = word => Number(r.stdout?.match(new RegExp('(\\d+) '+word))?.[1] ?? 0);
+      const [passed,failed] = [count('passed'),count('failed')+count('error')];
+      return {passed,failed,tail:(r.stdout ?? '').trim().split('\n').slice(-4).join('\n')};
+    } finally { rmSync(home,{recursive:true,force:true}); }
+  });
 }
 
 export function commitScore(ids, report) {
