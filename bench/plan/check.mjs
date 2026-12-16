@@ -15,7 +15,7 @@ export function requireApproval(gate) {
 
 // 真实运行必须说明属于哪一步。没说明或不认识的一律按关卡 D 处理。
 export function requireRun(stage, subject) {
-  requireApproval(subject === 'main' ? { '0.2': 'A', '0.3': 'A', '0.4-pilot': 'A', '0.4': 'B', '1.1': 'C' }[stage] ?? 'D' : 'D');
+  requireApproval(subject === 'main' ? { '0.2': 'A', '0.3': 'A', '0.3a': 'A', '0.3b': 'A', '0.4-pilot': 'A', '0.4': 'B', '1.1': 'C' }[stage] ?? 'D' : 'D');
 }
 
 // 只核对覆盖范围和字段，不执行表中的命令，也不判定实验是否通过。

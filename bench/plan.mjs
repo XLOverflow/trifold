@@ -157,8 +157,14 @@ export function choose(groups) {
 }
 export function freeze(level,smoke=false,stage) {
   if (stage) {
-    assert.equal(stage,'0.3','unknown stage');
-    return {debug:[],planned:stage03(),reserves:[]};
+    // 0.3a needs only Codex logins. 0.3b holds every step that involves Claude, plus the strong tier it is paired with.
+    const part={'0.3':()=>true,'0.3a':q=>q.pairing?q.pairing==='codex':['weak','medium'],'0.3b':q=>q.pairing?q.pairing!=='codex':['strong','claude']}[stage];
+    assert(part,'unknown stage');
+    const planned=stage03().flatMap(q=>{
+      const keep=part(q);
+      return Array.isArray(keep)?[{...q,steps:q.steps.filter(s=>keep.includes(s.tier))}]:keep?[q]:[];
+    });
+    return {debug:[],planned,reserves:[]};
   }
   if (level===undefined) {
     const make=(phase,t,i)=>question(phase,t,3,i,smoke?'smoke':'v2');
@@ -223,7 +229,7 @@ export function diagnostics(text) {
       /Invalid prompt/i.test(text)&&/flagged as potentially violating our usage policy/i.test(text),
     quota:/quota exceeded|insufficient_quota|usage limit|out of credits/i.test(text),
     rate:http('429')||/rate.?limit|too many requests/i.test(text),
-    auth:http('40[13]')||/invalid.api.key|authentication.failed|token expired|unauthorized/i.test(text),
+    auth:http('40[13]')||/failed to authenticate|OAuth access token has expired|invalid.api.key|authentication.failed|token expired|unauthorized/i.test(text),
     service:http('5[0-9]{2}')||/service unavailable/i.test(text),
     network:/ECONNRESET|ENOTFOUND|EAI_AGAIN|connection (reset|interrupted|closed)|stream disconnected|DNS failure/i.test(text)
   };

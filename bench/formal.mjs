@@ -90,7 +90,7 @@ function configure() {
     proof[tier]={model:p.model,version:p.version,high:p.high,sentinel:p.sentinel,
       ...(!stub?{control:p.control,toolsOff:p.toolsOff,isolated:p.isolated,traceSha256:p.traceSha256}:{})};
   }
-  const scripts=readdirSync(here,{recursive:true}).filter(x=>x.endsWith('.mjs')&&!x.includes('batches/')).sort();
+  const scripts=readdirSync(here,{recursive:true}).filter(x=>x.endsWith('.mjs')&&!/batches\/|^public\//.test(x)).sort();
   return {stub,subject,...(opt.stage?{stage:opt.stage}:{}),commit:readFileSync(snapshotRoot+'.commit','utf8').trim(),node:process.version,
     models,versions,proof,configHash:hash(JSON.stringify({configs,bins})),design:2,lanes,smoke:!!opt.smoke,fixture:opt['fail-debug']?'fail-debug':null,
     ...budget,claudeUsdLimit:null,designHash:hash(readFileSync(join(here,'DESIGN.md'))),planSha256:hash(readFileSync(join(here,'PLAN.md'))),
