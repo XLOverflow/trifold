@@ -8,8 +8,9 @@ import { parseArgs } from 'node:util';
 
 const { values: opt } = parseArgs({ options: {
   check: { type: 'boolean' }, stub: { type: 'boolean' }, score: { type: 'string' },
+  command: { type: 'string' }, // argv as JSON, see external_adapter.py
 } });
-assert.equal(Object.keys(opt).length, 1, 'Choose --check, --stub or --score <native run directory>');
+assert.equal(Object.keys(opt).length, 1, 'Choose --check, --stub, --command <argv JSON> or --score <native run directory>');
 for (const k of Object.keys(process.env)) if (/^(TRIFOLD_|BENCH_)/.test(k)) delete process.env[k];
 const root = resolve(import.meta.dirname, '../../..');
 const ref = join(root, 'reference/public/AsynCodeBench');
@@ -69,7 +70,6 @@ if (opt.check) {
   const cwd = join(ref, 'reproductions/async-swe-agents');
   const cli = join(cwd, '.venv/bin/asyncodebench');
   const blockers = [];
-  if (process.platform !== 'linux' || process.arch !== 'x64') blockers.push('Upstream requires Linux x86_64');
   if (!existsSync(cli)) blockers.push('Missing native .venv/bin/asyncodebench');
   if (!existsSync(join(ref, 'reproductions/software-agent-sdk'))) blockers.push('Missing pinned OpenHands SDK checkout');
   if (spawnSync('docker', ['version', '--format', '{{.Server.Version}}'], { timeout: 10000 }).status !== 0)
@@ -78,17 +78,34 @@ if (opt.check) {
     console.error('BLOCKED:', blockers.join(' | '));
     process.exitCode = 2;
   } else {
+    // Upstream builds an LLM client even for custom adapters. Port 9 makes any accidental call fail.
     const env = { PATH: process.env.PATH, HOME: process.env.HOME, ASYNCODEBENCH_ROOT: ref,
-      PYTHONDONTWRITEBYTECODE: '1', LITELLM_LOCAL_MODEL_COST_MAP: 'True', WORKSPACE_PORT_STRATEGY: 'auto' };
-    const batch = mkdtempSync(join(root, 'runs/asyncodebench-stub-'));
+      PYTHONPATH: import.meta.dirname, PYTHONDONTWRITEBYTECODE: '1', LITELLM_LOCAL_MODEL_COST_MAP: 'True',
+      LLM_API_KEY: 'unused', LLM_BASE_URL: 'http://127.0.0.1:9/v1',
+      // The SDK omits --platform on local builds, so an arm64 host would tag the x86 image arm64.
+      DOCKER_DEFAULT_PLATFORM: 'linux/amd64' };
+    const command = opt.command === undefined ? undefined : JSON.parse(opt.command);
+    const agent = command
+      ? ['external_adapter:ExternalCommandAdapter', '--agent-config-json', JSON.stringify({ command })]
+      : ['examples.agents.diagnostic_adapter:DiagnosticAgentAdapter'];
+    const batch = mkdtempSync(join(root, command ? 'runs/asyncodebench-external-' : 'runs/asyncodebench-stub-'));
     console.log(batch);
-    for (const repeat of [1, 2]) {
+    for (const repeat of command ? [1] : [1, 2]) {
       const dir = join(batch, String(repeat));
-      const result = spawnSync(cli, ['run', '--task', task.task_id, '--protocol', protocol,
-        '--agent-import-path', 'examples.agents.diagnostic_adapter:DiagnosticAgentAdapter',
-        '--model', 'test/no-model-call', '--output-dir', dir], { cwd, env, stdio: 'inherit' });
-      if (result.error) throw result.error;
-      assert.equal(result.status, 0, 'Native diagnostic failed');
+      const started = Date.now();
+      const native = args => {
+        const result = spawnSync(cli, args, { cwd, env, stdio: 'inherit' });
+        if (result.error) throw result.error;
+        assert.equal(result.status, 0, 'Native ' + args[0] + ' failed');
+      };
+      native(['run', '--task', task.task_id, '--protocol', protocol, '--agent-import-path', ...agent,
+        '--model', 'test/no-model-call', '--output-dir', dir]);
+      native(['validate-run', dir]);
+      // A run with one failed worker still validates upstream, so check both here.
+      const calls = read(join(dir, 'agent_adapter_executions.jsonl')).trim().split('\n').map(JSON.parse);
+      assert.equal(calls.length, 2);
+      for (const call of calls) assert.equal(call.response.error, null, call.request.agent_id + ': ' + call.response.error);
+      console.log({ seconds: (Date.now() - started) / 1000 });
       score(dir);
     }
   }

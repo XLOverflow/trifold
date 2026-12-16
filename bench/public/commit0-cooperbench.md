@@ -8,7 +8,7 @@ node --test bench/public/run.test.mjs
 
 ## 操作窗口准备题目
 
-需要 Node 24、Git（支持 `git apply --3way --union`）、tar、bzip2 和本地 Docker。脚本只使用本地镜像，不拉取，不安装。评分容器断网。如果某个官方 runner 仍需临时下载依赖，先把依赖备入镜像并重新校准。
+需要 Node 24、Git、tar、bzip2 和本地 Docker。脚本只使用本地镜像，不拉取，不安装。Commit0 评分容器断网。CooperBench 的官方 runner 每次要装测试依赖，只有它的评分容器联网。
 
 把选题 JSON 放在 `reference/public/` 下。顶层为 `{"stage":"0.4-pilot","cases":[...]}`，每个库或功能对对应一项。
 
@@ -24,7 +24,7 @@ node bench/public/run.mjs freeze pilot reference/public/selection.json
 node bench/public/run.mjs run pilot main --stub
 ```
 
-冻结时只导出基础提交。评分端用 Commit0 的源码差异或 CooperBench 两份官方功能补丁生成标准答案。仅标准答案合并使用 union。标准答案满分、空白零分才写出 `runs/public/pilot/plan.json` 和校验值。复用同一批次时核对图、分工、题面、基础树、镜像 ID、测试和参考补丁。已存在的输出目录不会覆盖。
+冻结时只导出基础提交。Commit0 用源码差异作标准答案。CooperBench 没有合并后的标准答案，两份官方功能补丁分别对自己的测试校准。候选代码连导入都失败、pytest 没有报告时记 0 分。标准答案满分、空白零分才写出 `runs/public/pilot/plan.json` 和校验值。复用同一批次时核对图、分工、题面、基础树、镜像 ID、测试和参考补丁。已存在的输出目录不会覆盖。
 
 真实运行仅限图外操作窗口。沿用 `runs/preflight.json` 的强档和 Claude 配置以及独立登录目录环境变量 `BENCH_CODEX_DIR`、`BENCH_CLAUDE_DIR`。入口和执行器按 `bench/plan/check.mjs` 校验计划与关卡。试跑 main 需要 A，正式 main 需要 B，after 需要 D 和同批完整的 main 结果。
 

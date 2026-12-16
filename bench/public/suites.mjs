@@ -83,7 +83,9 @@ export function featurePassed(status, log) {
 // Only immutable local images. Mount individual inputs, never the answer store or Docker socket.
 function docker(q, args, files = []) {
   const name = 'public-bench-' + randomUUID();
-  const result = spawnSync('docker', ['run','--name',name,'--pull=never','--rm','--network=none',
+  const result = spawnSync('docker', ['run','--name',name,'--pull=never','--rm',
+    // The official CooperBench runner installs its test dependencies on every run.
+    '--network='+(q.suite==='CooperBench' && files.length ? 'bridge' : 'none'),
     '-w',q.cwd,...files.flatMap(([file,target]) => ['-v',file+':/patches/'+target+':ro']),
     '--entrypoint',args[0],q.image,...args.slice(1)], {...options,timeout:1_800_000});
   if (result.error || result.signal) {
@@ -102,17 +104,18 @@ export function prepare(row) {
   const archive = docker(q,['git','archive','--format=tar',q.base]).stdout;
   const dir = temp();
   try {
-    const work = workspace(dir,archive,q.src);
-    if (q.ref) {
-      const gold = docker(q,['git','diff','--binary',q.base,q.ref,'--',q.src]).stdout;
-      work.git(['apply','--index','-'],gold);
-    } else {
-      // Only for calibration. Both official feature patches can insert at the same line.
-      for (const patch of q.gold) work.git(['apply','--3way','--union','-'],patch);
-    }
-    const gold = work.patch();
-    assert(gold.trim(), 'Missing reference implementation');
-    const fingerprint = digest(JSON.stringify([q,digest(archive),digest(gold)]));
+    // CooperBench has no merged reference: most official pairs conflict. Each feature is checked alone.
+    const patches = q.ref ? [docker(q,['git','diff','--binary',q.base,q.ref,'--',q.src]).stdout] : q.gold;
+    const gold = patches.map((patch,i) => {
+      const home = join(dir,String(i));
+      mkdirSync(home);
+      const work = workspace(home,archive,q.src);
+      work.git(['apply','--index','-'],patch);
+      const clean = work.patch();
+      assert(clean.trim(), 'Missing reference implementation');
+      return clean;
+    });
+    const fingerprint = digest(JSON.stringify([q,digest(archive),digest(gold.join('\0'))]));
     return {q,archive,gold,fingerprint};
   } finally { rmSync(dir,{recursive:true,force:true}); }
 }
@@ -123,7 +126,8 @@ export function grade(q, patch, out) {
   if (q.suite === 'Commit0') {
     const script = 'set -e\ngit reset --hard "$1" >&2\nshift\nsource .venv/bin/activate\n' +
       'git apply --allow-empty /patches/candidate.patch\n' +
-      '"$@" >&2 || test $? -le 5\ncat /tmp/commit0-report.json';
+      // pytest writes no report when the candidate breaks conftest. That is a zero, not a grader fault.
+      'code=0\n"$@" >&2 || code=$?\ntest $code -le 5\ncat /tmp/commit0-report.json || { test $code -ne 0 && echo \'{"tests":[]}\'; }';
     const r = docker(q,['bash','-c',script,'grade',q.base,...q.cmd,'--json-report',
       '--json-report-file=/tmp/commit0-report.json','--continue-on-collection-errors',...q.paths],[[file,'candidate.patch']]);
     save(join(out,'pytest.log'),r.stderr);

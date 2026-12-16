@@ -28,7 +28,9 @@ function freeze(dir,plan) {
   for (const item of plan.cases) {
     const {q,gold,fingerprint} = prepare(item.row);
     const out = subdir(dir,item.id);
-    const reference = grade(q,gold,subdir(out,'gold'));
+    const checks = gold.map((patch,i) => grade(q,patch,subdir(out,'gold'+i)));
+    const reference = q.suite === 'Commit0' ? checks[0] :
+      {features:checks.map((c,i) => c.features[i]),score:Number(checks.every((c,i) => c.features[i].passed))};
     const blank = grade(q,'',subdir(out,'blank'));
     Object.assign(item,{fingerprint,reference,blank});
     item.row.image = q.image;
