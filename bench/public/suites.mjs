@@ -49,6 +49,9 @@ export function question(row) {
       'Review the implementation against the API and tests, finish missing behavior and fix integration errors.']};
 }
 
+// Caches, build files and tests never count as part of an answer.
+const skipped = p => /(^|\/)(__pycache__|\.pytest_cache|[^/]+\.egg-info)\/|\.pyc$/.test(p) || /(^|\/)(tests?|__tests__|spec|testdata)\/|(^|\/)(test_[^/]+|tests?\.py|[^/]+_test\.\w+|[^/]+\.(test|spec)\.\w+|[^/]+Tests?\.(java|kt|cs|scala))$/.test(p);
+
 // Keep the index and object store outside the agent tree. No history or remote is copied.
 export function workspace(dir, archive, src, setup = () => {}) {
   const cwd = join(dir,'work');
@@ -65,7 +68,7 @@ export function workspace(dir, archive, src, setup = () => {}) {
   return {cwd, git, patch() {
     git(['add','-Af','--','.']);
     const paths = git(['diff','--cached','--no-renames','--name-only','-z',tree,'--',src || '.'])
-      .split('\0').filter(p => p && !/(^|\/)(__pycache__|\.pytest_cache|[^/]+\.egg-info)\/|\.pyc$/.test(p) && !/(^|\/)(tests?|__tests__|spec|testdata)\/|(^|\/)(test_[^/]+|tests?\.py|[^/]+_test\.\w+|[^/]+\.(test|spec)\.\w+|[^/]+Tests?\.(java|kt|cs|scala))$/.test(p));
+      .split('\0').filter(p => p && !skipped(p));
     return paths.length ? git(['--literal-pathspecs','diff','--cached','--no-renames','--binary',tree,'--',...paths]) : '';
   }};
 }
@@ -184,6 +187,25 @@ export function prepare(row) {
     const fingerprint = digest(JSON.stringify([q,digest(archive),digest(gold.join('\0'))]));
     return {q,archive,gold,fingerprint};
   } finally { rmSync(dir,{recursive:true,force:true}); }
+}
+
+// CooperBench's rule for two agents: a clean git merge of both diffs is what counts. On a conflict only the first agent's diff is tried.
+export function merge(q, patches, out) {
+  const clean = patches.map(p => p.split(/^(?=diff --git )/m).filter(s => s.startsWith('diff --git ') && !skipped(s.match(/^diff --git a\/(\S+)/)[1])).join(''));
+  if (clean[0] && clean[0] === clean[1]) return {status:'identical',patch:clean[0]};
+  const files = clean.map((p,i) => { const file = join(out,`agent${i+1}.patch`); save(file,p); return [file,`patch${i+1}.patch`]; });
+  const r = docker(q,['bash','-c',`cd ${q.cwd}; git config user.email e@e; git config user.name e; BASE=$(git rev-parse HEAD)
+ok=1
+for n in 1 2; do git checkout -q $BASE; git checkout -qb agent$n
+if [ -s /patches/patch$n.patch ]; then git apply /patches/patch$n.patch || git apply --3way /patches/patch$n.patch || { ok=0; [ $n = 1 ] && exit 12; }; fi
+git add -A; git commit -qm agent$n --allow-empty; done >&2
+[ $ok = 1 ] || exit 11
+git merge agent1 --no-ff -m merged >&2 || exit 10
+git diff --binary $BASE HEAD`],files);
+  save(join(out,'merge.log'),r.stderr);
+  if (r.status === 0) return {status:'clean',patch:r.stdout.toString()};
+  assert([10,11,12].includes(r.status),'Merge check failed');
+  return {status:r.status === 10 ? 'conflict' : 'missing input',patch:r.status === 12 ? '' : clean[0]};
 }
 
 export function grade(q, patch, out) {

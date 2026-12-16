@@ -95,6 +95,14 @@ test('the planner, its scheduler and both CLIs run one frozen graph, side by sid
       assert(a.startedAt < b.endedAt && b.startedAt < a.endedAt,'independent steps must overlap');
     }
   }
+  const [coop] = schedule(q,false,planned,'0.4-probe'), out = dir(t);
+  const result = await execute({...base,stage:'0.4-probe',job:coop,out});
+  assert.equal(result.reason,null);
+  assert.deepEqual(result.patches.map(p => p.match(/^diff --git a\/(\S+)/)[1]),['stub-agent1.txt','stub-agent2.txt']);
+  for (const [i,name] of ['agent1','agent2'].entries()) {
+    const prompt = read(join(out,name+'.txt'));
+    assert(prompt.includes(q.parts[i]) && !prompt.includes(q.parts[1-i]) && !prompt.includes('/workspace/repo'));
+  }
   const limited = await execute({...base,job:jobs[4],out:dir(t),cap:11});
   assert.equal(limited.reason,'over budget');
   assert(limited.calls.every(c => c.step !== 2));

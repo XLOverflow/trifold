@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { existsSync, mkdirSync, openSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { requireRun } from '../plan/check.mjs';
-import { digest, grade, packages, prepare, question, read, rehearse, root, save } from './suites.mjs';
+import { digest, grade, merge, packages, prepare, question, read, rehearse, root, save } from './suites.mjs';
 import { clients, execute, propose, schedule, total, usage } from './execute.mjs';
 
 const json = path => JSON.parse(read(path));
@@ -13,7 +13,7 @@ const subdir = (parent,name) => { const path = join(parent,name); mkdirSync(path
 
 export function design({stage,cases,multiple = null}) {
   const formal = stage === '0.4';
-  assert(formal || stage === '0.4-screen');
+  assert(formal || ['0.4-screen','0.4-probe'].includes(stage));
   assert(formal ? Number.isFinite(multiple) && multiple > 0 : multiple === null,'Check gate B token multiple');
   const questions = cases.map(question);
   assert(questions.length && new Set(questions.map(q => q.id)).size === questions.length,'Missing or duplicate questions');
@@ -94,12 +94,13 @@ async function job(dir,subject,stub,index) {
   const {q,archive,fingerprint} = prepare(row);
   assert.equal(fingerprint,item.fingerprint,'Question inputs changed: '+id);
   const commit = read(join(root,'subjects',subject+'.commit')).trim();
-  const {patch,...result} = await execute({job,archive,q,spec:item.spec,out,subject,stage:plan.stage,stub,configs:clients(stub),cap});
+  const {patch:tree,patches,...result} = await execute({job,archive,q,spec:item.spec,out,subject,stage:plan.stage,stub,configs:clients(stub),cap});
   const tokens = total(result.usage);
   const ratios = Object.fromEntries(Object.entries(refs).map(([h,n]) => [h,tokens == null || n == null ? null : tokens/n]));
   const record = {sha,stub,subject,commit,id,suite,arm:job.arm,repeat:job.repeat,cap,ratios,...result};
   write(join(out,'execution.json'),record);
-  const tests = grade(q,patch,out);
+  const merged = patches && merge(q,patches,out), patch = merged ? merged.patch : tree;
+  const tests = {...grade(q,patch,out),...(merged && {merge:merged.status})};
   write(join(out,'row.json'),{...record,tests,score:result.reason || !patch ? 0 : tests.score});
 }
 
@@ -114,7 +115,7 @@ function outline(dir,subject) {
 // Before the formal freeze: the version before the fixes plans every chosen question once.
 async function plans(input,output,stub) {
   const selection = json(input), configs = clients(stub);
-  assert.equal(selection.stage,'0.4');
+  assert(['0.4','0.4-probe'].includes(selection.stage));
   const folder = output+'.trace';
   mkdirSync(folder);
   await Promise.all(selection.cases.map(async (_,i) => {
@@ -175,6 +176,7 @@ async function run(dir,subject,stub,lanes) {
         const refs = {};
         if (!j.solo) for (const h of new Set(steps.map(s => s.h))) {
           const solo = jobs.find(k => k.item === item && k.job.arm === h && k.job.repeat === repeat);
+          if (stage === '0.4-probe') break;
           const r = subject === 'after' ? baseline.find(r => r.id === item.id && r.arm === h && r.repeat === repeat)
             : done(solo) ? row(solo) : null;
           refs[h] = r && !r.reason ? total(r.usage) : null;

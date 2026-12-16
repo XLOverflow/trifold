@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -8,10 +8,10 @@ import { isolatedArgs } from '../handoff/agent.mjs';
 import { requireRun } from '../plan/check.mjs';
 
 const {PUBLIC_MODE:mode, PUBLIC_OUT:dir, PUBLIC_ENV, PUBLIC_STAGE:stage, PUBLIC_SUBJECT:subject,
-  TRIFOLD_RUN_ID, HOME, PATH, CODEX_HOME, CLAUDE_CONFIG_DIR} = process.env;
+  TRIFOLD_RUN_ID, PUBLIC_NAME, HOME, PATH, CODEX_HOME, CLAUDE_CONFIG_DIR} = process.env;
 // Points run side by side, so the launcher's name says which CLI this is and the Run says whose trace.
 const h = basename(process.argv[1]), bin = process.env['PUBLIC_'+h.toUpperCase()+'_BIN'];
-const trace = join(dir,TRIFOLD_RUN_ID ?? 'solo'), grant = JSON.parse(PUBLIC_ENV ?? 'null');
+const trace = join(dir,TRIFOLD_RUN_ID ?? PUBLIC_NAME ?? 'solo'), grant = JSON.parse(PUBLIC_ENV ?? 'null');
 assert(['stub','real'].includes(mode) && ['claude','codex'].includes(h));
 if (mode === 'real') requireRun(stage,subject);
 const flags = process.argv.slice(2);
@@ -34,7 +34,8 @@ if (mode === 'stub') {
   else {
     const id = randomUUID();
     // A visible edit, never a solution or a lookup of the hidden tests.
-    if (!planning) appendFileSync('stub.txt', h+'\n');
+    if (!planning) appendFileSync(PUBLIC_NAME ? `stub-${PUBLIC_NAME}.txt` : 'stub.txt', h+'\n');
+    if (PUBLIC_NAME) execFileSync('sh',['-c',`coop-broadcast hi; coop-recv; git add -A; git commit -qm work; git push -q team ${PUBLIC_NAME}; git diff team/main..HEAD > patch.txt`]);
     const text = planning ? JSON.stringify({summary:'stub',ops:[{op:'create_task',tempId:'t',title:'Build'},
       ...['a','b'].map(k => ({op:'create_point',taskId:'t',tempId:k,title:k,prompt:'Do '+k})),
       {op:'create_point',taskId:'t',title:'c',prompt:'Join',dependsOn:['a','b']}]}) : 'Wrote a marker.';
@@ -58,14 +59,14 @@ if (mode === 'stub') {
       enabled:true,failIfUnavailable:true,allowUnsandboxedCommands:false,autoAllowBashIfSandboxed:true,allowAppleEvents:false,
       network:{allowedDomains:[],allowLocalBinding:false},
       filesystem:{denyRead:['//Users','//Volumes','//private/tmp','//private/var/folders'],
-        allowRead:[process.cwd(),grant.env,grant.tmp,grant.python],allowWrite:[grant.tmp]}}});
+        allowRead:[process.cwd(),grant.env,grant.tmp,grant.python,...(grant.shared ?? [])],allowWrite:[grant.tmp,...(grant.shared ?? [])]}}});
     const at = args.indexOf('--settings');
     if (at < 0) args.push('--settings',settings); else args[at+1] = settings;
   } else if (!probe) {
     const index = args.findIndex(a => a.startsWith('permissions='));
     assert(args[index]?.includes('":workspace_roots"="read"'));
     if (!planning) args[index] = args[index].replace('":workspace_roots"="read"','":workspace_roots"="write"'+
-      [[grant.env,'read'],[grant.python,'read'],[grant.tmp,'write']].map(([path,mode]) => ','+JSON.stringify(path)+'="'+mode+'"').join(''));
+      [[grant.env,'read'],[grant.python,'read'],[grant.tmp,'write'],...(grant.shared ?? []).map(path => [path,'write'])].map(([path,mode]) => ','+JSON.stringify(path)+'="'+mode+'"').join(''));
   }
   if (!probe) writeFileSync(trace+'.args.json',JSON.stringify(args),{flag:'wx'});
   const child = spawn(bin,args,{env:{HOME,PATH,...(grant && {TMPDIR:grant.tmp}),...(claude ? {CLAUDE_CONFIG_DIR} : {CODEX_HOME})}});

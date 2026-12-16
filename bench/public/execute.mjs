@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { accessSync, constants, existsSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { open, close } from '../lane.mjs';
@@ -25,7 +25,11 @@ export const brief = q => rules+'\n'+q.parts.join('\n\n');
 // steps is the graph the planner of the version before the fixes proposed. Every Trifold arm runs the same one.
 export function schedule(q, reverse, steps, stage) {
   if (stage === '0.4-screen') return [{repeat:1,arm:'claude',steps:[{h:'claude',prompt:brief(q)}]}];
+  assert(['0.4','0.4-probe'].includes(stage));
   assert(steps?.length >= 2 && steps.every((s,i) => s.title && s.prompt && s.dependsOn.every(d => d < i)),'Missing frozen graph: '+q.id);
+  if (stage === '0.4-probe') return [
+    {repeat:1,arm:'coop-claude',steps:q.parts.map(prompt => ({h:'claude',prompt,peer:true}))},
+    {repeat:1,arm:'trifold-claude',steps:steps.map(s => ({...s,h:'claude'}))}];
   const jobs = [];
   for (const repeat of [1,2]) {
     for (const h of ['codex','claude']) jobs.push({repeat,arm:h,steps:[{h,prompt:brief(q)}]});
@@ -62,12 +66,12 @@ export function clients(stub) {
 const limit = 3_600_000;
 
 // Solo arms launch the native CLI directly. Only the other three go through Trifold.
-async function solo({h,prompt},model,cwd,out) {
+async function solo({h,prompt},model,cwd,out,extra = {}) {
   const args = h === 'codex' ? ['exec','-m',model,'-c','model_reasoning_effort="high"','-c','approval_policy="never"',
     '--skip-git-repo-check','--json','-C',cwd,'-'] :
     ['-p','--output-format','stream-json','--verbose','--model',model,'--effort','high','--include-partial-messages'];
-  const trace = join(out,'solo');
-  const child = spawn(process.env['TRIFOLD_'+h.toUpperCase()+'_BIN'],args,{cwd,detached:true,stdio:['pipe','ignore','inherit']});
+  const trace = join(out,extra.PUBLIC_NAME ?? 'solo');
+  const child = spawn(process.env['TRIFOLD_'+h.toUpperCase()+'_BIN'],args,{cwd,env:{...process.env,...extra},detached:true,stdio:['pipe','ignore','inherit']});
   const timer = setTimeout(() => process.kill(-child.pid,'SIGKILL'),limit);
   child.stdin.on('error',e => { if (e.code !== 'EPIPE') throw e; });
   child.stdin.end(prompt);
@@ -146,16 +150,60 @@ export function propose({q,archive,...rest}) {
   });
 }
 
+// CooperBench's own two-agent setting with git: one copy of the code per agent, its prompt, its messaging commands and a shared remote.
+// Only the transport differs: a locked file instead of Redis, so the sandbox can keep every port closed.
+function peers(home,{q,archive,spec}) {
+  const shared = join(home,'shared'), remote = join(shared,'team.git'), names = ['agent1','agent2'];
+  mkdirSync(shared);
+  const git = (cwd,...args) => execFileSync('git',args,{cwd,stdio:'pipe',env:{PATH:process.env.PATH,HOME:home}});
+  git(home,'init','-q','--bare',remote);
+  return names.map((name,i) => {
+    const own = join(home,name);
+    mkdirSync(own);
+    let grant = null;
+    const {cwd} = workspace(own,archive,q.src,dir => { if (spec) grant = install(own,dir,spec); });
+    git(cwd,'init','-q','-b',name);
+    git(cwd,'config','user.email','agent@cooperbench.local');
+    git(cwd,'config','user.name',name);
+    git(cwd,'remote','add','team',remote);
+    mkdirSync(join(cwd,'.git/info'),{recursive:true});
+    appendFileSync(join(cwd,'.git/info/exclude'),'*.egg-info/\n__pycache__/\npatch.txt\n');
+    if (i === 0) { git(cwd,'add','-A'); git(cwd,'commit','-qm','base'); git(cwd,'push','-q','team','HEAD:refs/heads/main'); }
+    else { git(cwd,'fetch','-q','team'); git(cwd,'reset','-q','--mixed','team/main'); }
+    git(cwd,'push','-qu','team',name);
+    const bin = join(shared,'bin-'+name);
+    mkdirSync(bin);
+    for (const command of ['send','recv','broadcast','peek','agents']) {
+      save(join(bin,'coop-'+command),`#!/bin/sh\nexec python3 ${JSON.stringify(join(shared,'coop.py'))} ${name} ${command} "$@"\n`);
+      chmodSync(join(bin,'coop-'+command),0o755);
+    }
+    if (i === 0) save(join(shared,'coop.py'),read(join(import.meta.dirname,'coop.py')));
+    const text = execFileSync('python3',['-I','-c','import runpy,sys; m=runpy.run_path(sys.argv[1]); sys.stdout.write(m["build_instruction"](sys.stdin.read(),agents=["agent1","agent2"],agent_id=sys.argv[2],git_enabled=True))',
+      join(root,'reference/public/CooperBench/src/cooperbench/agents/_coop/prompt.py'),name],{input:q.parts[i],encoding:'utf8'});
+    return {cwd,prompt:text.replaceAll('/workspace/repo',cwd)+'\n\nDependencies are installed: run tests with `python -m pytest`. No internet access.',
+      env:{PUBLIC_NAME:name,PATH:bin+':'+(grant ? join(grant.env,'bin')+':' : '')+process.env.PATH,PUBLIC_ENV:JSON.stringify(grant && {...grant,shared:[shared]})}};
+  });
+}
+
 export function execute({job,cap,...rest}) {
   const {q,out,stub,configs} = rest;
   return isolated(rest,async (tree,start) => {
-    let calls = [], reason = null;
+    let calls = [], reason = null, patches;
     // A stopped or failed run may report no counters. Say how many, never count them as zero silently.
     const measured = () => calls.filter(c => total(c.usage) != null), spent = () => total(usage(measured().map(c => c.usage)));
     if (job.steps.length === 1) {
       const [step] = job.steps, {model,version} = configs[step.h];
       calls = [{...await solo(step,model,tree.cwd,out),h:step.h,model,version,effort:'high'}];
       if (calls[0].status !== 'done') reason = 'agent failed';
+    } else if (job.steps[0].peer) {
+      const agents = peers(process.env.HOME,rest);
+      calls = await Promise.all(job.steps.map(async ({h},i) => {
+        const {model,version} = configs[h], {cwd,prompt,env} = agents[i];
+        return {...await solo({h,prompt},model,cwd,out,env),step:i,h,model,version,effort:'high'};
+      }));
+      // Official rule: only the diff an agent wrote to patch.txt counts.
+      patches = agents.map(({cwd}) => existsSync(join(cwd,'patch.txt')) ? read(join(cwd,'patch.txt')) : '');
+      if (calls.some(c => c.status !== 'done')) reason = 'agent failed';
     } else {
       const {store,runner} = await start();
       const goalId = store.createGoal(goal(q,tree.cwd)).id, tasks = new Map(), ids = [];
@@ -200,6 +248,6 @@ export function execute({job,cap,...rest}) {
     }
     const unmeasured = calls.length-measured().length;
     if (unmeasured) reason ??= 'unknown token total';
-    return {patch:tree.patch(),calls,reason,unmeasured,usage:usage(measured().map(c => c.usage))};
+    return {patch:tree.patch(),patches,calls,reason,unmeasured,usage:usage(measured().map(c => c.usage))};
   });
 }
