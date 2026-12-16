@@ -70,7 +70,7 @@ if (mode === 'stub') {
       [[grant.env,'read'],[grant.python,'read'],[grant.tmp,'write'],...(grant.shared ?? []).map(path => [path,'write'])].map(([path,mode]) => ','+JSON.stringify(path)+'="'+mode+'"').join(''));
   }
   if (!probe) writeFileSync(trace+'.args.json',JSON.stringify(args),{flag:'wx'});
-  const child = spawn(bin,args,{env:{HOME,PATH,...(grant && {TMPDIR:grant.tmp}),...(claude ? {CLAUDE_CONFIG_DIR,SHELL:'/bin/zsh',...(grant && {CLAUDE_CODE_TMPDIR:grant.tmp})} : {CODEX_HOME})}});
+  const child = spawn(bin,args,{env:{HOME:grant?.tmp ?? HOME,PATH,...(grant && {TMPDIR:grant.tmp}),...(claude ? {CLAUDE_CONFIG_DIR,SHELL:'/bin/zsh',...(grant && {CLAUDE_CODE_TMPDIR:grant.tmp})} : {CODEX_HOME})}});
   child.stdin.on('error',e => { if (e.code !== 'EPIPE') throw e; });
   child.stdin.end(prompt);
   child.stdout.on('data',output);

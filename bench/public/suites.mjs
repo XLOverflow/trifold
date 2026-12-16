@@ -11,7 +11,9 @@ export const read = file => readFileSync(file, 'utf8');
 export const save = (file, data) => writeFileSync(file, data, {flag:'wx'});
 export const digest = data => hash('sha256', data);
 // Short on purpose: Claude Code ignores CLAUDE_CODE_TMPDIR when the path is long and falls back to one shared folder.
-export const temp = () => mkdtempSync(join(realpathSync('/tmp'), 'public-bench-'));
+export const temp = () => mkdtempSync(join(realpathSync('/tmp'), 'pb-'));
+// Some test suites leave read-only folders behind.
+export const discard = dir => { execFileSync('chmod',['-R','u+rwX',dir]); rmSync(dir,{recursive:true,force:true}); };
 const options = {maxBuffer: 256 * 1024 * 1024, timeout: 120_000};
 
 export function question(row) {
@@ -74,9 +76,10 @@ export function workspace(dir, archive, src, setup = () => {}) {
   }};
 }
 
-const python = join(homedir(),'.trifold-bench/python'), cache = join(homedir(),'.cache/uv');
+// Read once: a job later replaces HOME, and uv finds its settings and cache there.
+const user = homedir(), python = join(user,'.trifold-bench/python'), cache = join(user,'.cache/uv');
 const uv = (args,extra) => execFileSync('uv',['--quiet','pip','install',...args],{...options,timeout:900_000,stdio:['ignore','pipe','pipe'],
-  env:{PATH:process.env.PATH,HOME:process.env.HOME,UV_CACHE_DIR:cache,UV_PYTHON_INSTALL_DIR:python,...extra}});
+  env:{PATH:process.env.PATH,HOME:user,UV_CACHE_DIR:cache,UV_PYTHON_INSTALL_DIR:python,...extra}});
 
 // The image's own package versions, so agents test in what the grader uses. Linux GPU wheels have no Mac build.
 export function packages(q) {
@@ -102,7 +105,7 @@ export function install(home, cwd, spec, offline = true) {
   const env = join(home,'env'), tmp = join(home,'tmp');
   mkdirSync(tmp);
   execFileSync('uv',['--quiet','venv','--managed-python','-p',spec.python,env],
-    {...options,env:{PATH:process.env.PATH,HOME:process.env.HOME,UV_CACHE_DIR:cache,UV_PYTHON_INSTALL_DIR:python}});
+    {...options,env:{PATH:process.env.PATH,HOME:user,UV_CACHE_DIR:cache,UV_PYTHON_INSTALL_DIR:python}});
   const list = join(home,'lock.txt');
   save(list,spec.lock.join('\n')+'\n');
   const flags = ['-p',env,'--no-deps',...(offline ? ['--offline'] : [])];
@@ -134,7 +137,7 @@ export function rehearse(q, archive, gold, spec) {
       const count = word => Number(r.stdout?.match(new RegExp('(\\d+) '+word))?.[1] ?? 0);
       const [passed,failed] = [count('passed'),count('failed')+count('error')];
       return {passed,failed,tail:(r.stdout ?? '').trim().split('\n').slice(-4).join('\n')};
-    } finally { rmSync(home,{recursive:true,force:true}); }
+    } finally { discard(home); }
   });
 }
 

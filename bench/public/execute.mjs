@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { open, close } from '../lane.mjs';
 import { requireRun } from '../plan/check.mjs';
 import { applyGraphPatch } from '../../subjects/main/server/src/core/graph.ts';
 import { parseCodexStreamLine, parseClaudeStreamLine } from '../../subjects/main/server/src/harnesses/parsers.ts';
-import { install, read, root, save, temp, workspace } from './suites.mjs';
+import { discard, install, read, root, save, temp, workspace } from './suites.mjs';
 
 const agent = join(import.meta.dirname,'agent.mjs');
 const keys = ['inputTokens','cachedInputTokens','cacheWriteTokens','outputTokens'];
@@ -122,7 +122,7 @@ async function isolated({archive,q,spec,out,subject,stage,stub,configs},work) {
         if (!before.includes(fn)) process.off(name,fn);
       for (const key of Object.keys(process.env)) delete process.env[key];
       Object.assign(process.env,original);
-      rmSync(home,{recursive:true,force:true});
+      discard(home);
     }
   }
 }
