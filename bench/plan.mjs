@@ -3,12 +3,20 @@ import { hash, problem } from './handoff/problem.mjs';
 import { conflictProblem } from './conflict/problem.mjs';
 
 export const standard = [48,24,12,12,24,18,0,4];
+// Historical cumulative limits are only used when replaying the old designs.
 export function budget(scale) {
   if (!scale) return {min:992,max:1512,reserves:72,previous:142,cap:1800};
   const [n,w,b,d,s,c,x,r]=scale;
   const min = 132+11*n+4*w+3*(b+d)+4*s+4*c+4*x;
   const max = min+4*n+8*w+4*s+4*x;
   return { min, max, cap:max+r*(15+(b?3:0)+(d?3:0)+(w?12:0)+(s?8:0)+(x?8:0)) };
+}
+export const callCount=q=>q.steps.reduce((n,s)=>n+(s.kind==='pair'?2:1),0);
+export function batchBudget(plan,cap) {
+  const maximum=[...plan.debug,...plan.planned,...plan.reserves].reduce((n,q)=>n+callCount(q),0);
+  cap??=maximum;
+  assert(Number.isSafeInteger(cap)&&cap>0,'--cap must be a positive integer');
+  return {cap,previous:0};
 }
 const seq = (start,n) => Array.from({length:n},(_,i)=>start+i);
 export const ordered = list => list.sort((a,b)=>hash('design-v2/order/'+a).localeCompare(hash('design-v2/order/'+b)) || a-b);

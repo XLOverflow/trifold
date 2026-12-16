@@ -4,18 +4,22 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { homedir,tmpdir } from 'node:os';
 import { dirname,join,resolve,sep } from 'node:path';
 import { parseArgs } from 'node:util';
-import { budget,freeze,providers,enough,account } from './plan.mjs';
+import { batchBudget,callCount,freeze,providers,enough,account,gate } from './plan.mjs';
+import { requireApproval } from './plan/check.mjs';
 import { hash } from './handoff/problem.mjs';
 import { allCalls,encode,hashes,load,meter,next,readBatch,debugResult,validate } from './replay.mjs';
 import { execute } from './execute.mjs';
 import { open,close } from './lane.mjs';
 
 const flag={type:'boolean'},str={type:'string'};
-const {values:opt}=parseArgs({options:{formal:flag,stub:flag,real:flag,out:str,resume:flag,preflight:str,smoke:flag,'fail-debug':flag,'pause-after':str,lanes:str,amend:flag}});
+const {values:opt}=parseArgs({options:{formal:flag,stub:flag,real:flag,out:str,resume:flag,preflight:str,smoke:flag,'fail-debug':flag,'pause-after':str,lanes:str,amend:flag,subject:str,cap:str}});
 assert(opt.formal && !!opt.stub!==!!opt.real && opt.out,'--formal (--stub | --real) --out runs/formal/NAME');
 if (opt.real && (process.env.TRIFOLD_POINT_ID||process.env.TRIFOLD_RUN_ID)) throw Error('Real runs forbidden inside a Point');
+const subject=(opt.subject??'main').replace(/^subjects\//,'');
+assert(['main','after'].includes(subject),'--subject main or after');
+if (opt.real) requireApproval(subject==='main'?'A':'D');
 const lanes=Number(opt.lanes??1);
-assert(Number.isInteger(lanes)&&lanes>=1&&lanes<=4,'--lanes 1 to 4');
+assert(Number.isInteger(lanes)&&lanes>=1&&lanes<=24,'--lanes 1 to 24');
 const stub=!!opt.stub,here=import.meta.dirname,root=dirname(here),out=resolve(opt.out);
 assert.equal(process.versions.node.split('.')[0],'24');
 if (opt['pause-after']) assert(stub && /^[1-9]\d*$/.test(opt['pause-after']),'stub checkpoints only');
@@ -25,11 +29,13 @@ if (existsSync(out)) {
   assert.equal(load(join(out,'index.json')).config.design,2,'legacy batch is read-only');
 }
 for (let d=dirname(out);d!==dirname(d);d=dirname(d)) assert(!existsSync(join(d,'index.json')),'nested batch forbidden');
+const plan=freeze(undefined,!!opt.smoke);
+const budget=batchBudget(plan,opt.cap===undefined?undefined:Number(opt.cap));
+const snapshotRoot=join(root,'subjects',subject);
 const home=realpathSync(mkdtempSync(join(tmpdir(),'measurement-')));
 const index=join(out,'index.json');
 const env=process.env;
 let app,batch,lock;
-const plan=freeze(undefined,!!opt.smoke);
 function configure() {
   const models={},versions={},proof={},bins={},configs={};
   const input=stub?{}:load(opt.preflight);
@@ -84,18 +90,13 @@ function configure() {
     proof[tier]={model:p.model,version:p.version,high:p.high,sentinel:p.sentinel,
       ...(!stub?{control:p.control,toolsOff:p.toolsOff,isolated:p.isolated,traceSha256:p.traceSha256}:{})};
   }
-  if (!stub && !opt.smoke) {
-    const old=['standard','smoke-1'].map(dir=>load(join(root,'runs/formal',dir,'index.json')));
-    const counts=old.map(b=>b.attempts.reduce((n,a)=>n+Object.keys(a.hashes).filter(f=>f.endsWith('.txt')).length,0));
-    assert.deepEqual(counts,[107,35],'prior ledger drift');
-  }
   const scripts=readdirSync(here,{recursive:true}).filter(x=>x.endsWith('.mjs')&&!x.includes('batches/')).sort();
-  return {stub,commit:readFileSync(join(root,'subjects/main.commit'),'utf8').trim(),node:process.version,
+  return {stub,subject,commit:readFileSync(snapshotRoot+'.commit','utf8').trim(),node:process.version,
     models,versions,proof,configHash:hash(JSON.stringify({configs,bins})),design:2,lanes,smoke:!!opt.smoke,fixture:opt['fail-debug']?'fail-debug':null,
-    cap:budget().cap,previous:opt.smoke?0:budget().previous,claudeUsdLimit:null,designHash:hash(readFileSync(join(here,'DESIGN.md'))),
+    ...budget,claudeUsdLimit:null,designHash:hash(readFileSync(join(here,'DESIGN.md'))),planSha256:hash(readFileSync(join(here,'PLAN.md'))),
     pairSeconds:input.pairSeconds??21,claudeSeconds:input.claudeSeconds??13,claudeCost:input.claudeCost??.04,
     scripts:Object.fromEntries(scripts.map(f=>[f,hash(readFileSync(join(here,f)))])),
-    snapshot:hash(JSON.stringify(['server','shared','bin'].map(d=>hashes(join(root,'subjects/main',d)))))};
+    snapshot:hash(JSON.stringify(['server','shared','bin'].map(d=>hashes(join(snapshotRoot,d)))))};
 }
 function save() {
   const slim=list=>list.map(({records,...a})=>a);
@@ -128,16 +129,11 @@ function balance(h,calls) {
 }
 try {
   const config=configure();
-  assert.equal(config.commit,'57adb8f');
   if (!opt.resume) {
     mkdirSync(dirname(out),{recursive:true});
     mkdirSync(out,{mode:0o700});
   }
-  if (!stub && !opt.smoke) {
-    const ledger=join(root,'runs/formal/.design-v2');
-    if (!opt.resume) writeFileSync(ledger,hash(realpathSync(out)),{mode:0o600,flag:'wx'});
-    assert.equal(readFileSync(ledger,'utf8'),hash(realpathSync(out)),'resume the original real batch');
-  }
+  // Exclusive creation and the resume lock are scoped to this batch's frozen index.
   mkdirSync(join(out,'.running'));
   lock=true;
   batch=opt.resume?readBatch(out):{config,plan,started:Date.now(),attempts:[],pauses:[],complete:false};
@@ -154,7 +150,7 @@ try {
   if (batch.complete) throw Error('already complete');
   if (batch.pauses.at(-1)?.end===null) batch.pauses.at(-1).end=Date.now();
   save();
-  app=await open();
+  app=await open(subject);
   const ready=new Map((batch.pending??[]).map(a=>[a.key,a])),flying=new Map();
   let hold=null,broken=null;
   const halted=a=>a.records.flatMap(r=>r.calls).find(c=>['quota','rate','auth'].includes(c.observation.fault));
@@ -190,7 +186,7 @@ try {
     child.on('message',x=>{item=x;});
     child.on('error',fail);
     child.on('exit',code=>code===0&&item?done(item):fail(Error('lane failed '+q.key)));
-    child.send({q,ctx:{out,stub,timeout,models:config.models,versions:config.versions,fixture:config.fixture}});
+    child.send({q,ctx:{out,stub,subject,timeout,models:config.models,versions:config.versions,fixture:config.fixture}});
   });
   // Starts in frozen order and commits in frozen order. Finished questions wait in `pending`.
   function fill(q) {
@@ -202,7 +198,10 @@ try {
       versions();
       assert(!existsSync(join(out,p.key)),'unfinished attempt: inspect before resuming');
       const room=[...flying.values()].reduce((n,f)=>n+f.steps,0)+[...ready.values()].reduce((n,a)=>n+allCalls([a]).length,0);
-      assert(calls.length+room+p.steps.length+config.previous<=config.cap,'cap');
+      if (gate(calls,room+callCount(p),config)) {
+        if (!flying.size) hold={reason:'cap'};
+        return;
+      }
       const timeout=batch.meter?.timeout??600;
       const run=lane(p,timeout).then(item=>{
         const a=seal(p,item,before,timeout),c=halted(a);
@@ -211,7 +210,7 @@ try {
         save();
         if (c) hold??=limit(c);
       }).catch(e=>{broken??=e;}).finally(()=>flying.delete(p.key));
-      flying.set(p.key,{run,steps:p.steps.length});
+      flying.set(p.key,{run,steps:callCount(p)});
     }
   }
   for (;;) {
@@ -247,6 +246,7 @@ try {
       continue;
     }
     if (hold) {pause(hold);break;}
+    if (gate(calls,callCount(q),config)) {pause({reason:'cap'});break;}
     assert(!existsSync(join(out,q.key)),'unfinished attempt: inspect before resuming');
     const before=readings(q);
     if (!Object.values(before).every(enough)) {pause(low(before));break;}

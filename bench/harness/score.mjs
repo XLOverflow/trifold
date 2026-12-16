@@ -3,6 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { parseCodexStreamLine, parseClaudeStreamLine, parseAgyStreamLine, parseDshStreamLine } from '../../subjects/main/server/src/harnesses/parsers.ts';
 import { dshVersionError, parseAgyModelsOutput } from '../../subjects/main/server/src/harnesses/detect.ts';
+import { gateCheck, gateSummary, handoffs, faults } from './gates.mjs';
 
 export const kinds = ['codex', 'claude', 'agy', 'dsh'];
 // Negative controls often end without counters, so run the ordinary probes first.
@@ -138,7 +139,7 @@ export function score(dir, plan, observations) {
   for (const obs of observations) {
     const { name, id, status, runStatus, usage, answer, strategy, runError } = obs;
     const eventsPath = id + '.jsonl', promptPath = id + '.txt';
-    const raw = inspect(h, read(join(dir, eventsPath)));
+    const raw = inspect(obs.harness, read(join(dir, eventsPath)));
     const prompt = read(join(dir, promptPath));
     const args = obs.launched ? json(join(dir, id + '.args.json')) : [];
     const ok = status === 'done' && runStatus === 'done';
@@ -148,7 +149,9 @@ export function score(dir, plan, observations) {
     files = [eventsPath, id + '.run.json', promptPath, ...(obs.launched ? [id + '.args.json', id + '.stderr'] : []), source];
     current = {};
     const uncertain = raw.unknown.length ? '待核验' : true;
-    if (name === 'seed') {
+    if (plan.gate) {
+      check(...gateCheck(obs, raw, prompt, plan));
+    } else if (name === 'seed') {
       sample = raw.result?.sample;
       seedId = obs.sessionId;
       seedFile = eventsPath;
@@ -193,8 +196,11 @@ export function score(dir, plan, observations) {
     }
     const unmet = Object.keys(current).filter(key => !['通过', '不支持'].includes(current[key].verdict));
     if (raw.unknown.length) unmet.push('待核验');
-    rows.push({ benchmark: 'harness', trial: trials.indexOf(name) + 1, repeat: 1, arm: arm + '-' + h, taskType: name, commit, harness: h,
-      harnessVersion: version, model: observedModel, effort: observedEffort, requestedModel: obs.requestedModel, requestedEffort: effort,
+    const slot = handoffs[name];
+    const trial = slot?.trial ?? (plan.gate ? Object.keys(faults) : trials).indexOf(name) + 1;
+    rows.push({ benchmark: 'harness', trial, repeat: 1, arm: arm + '-' + h, taskType: name, commit, harness: obs.harness,
+      harnessVersion: slot?.peer ? plan.peer.version : version, model: observedModel, effort: observedEffort,
+      requestedModel: obs.requestedModel, requestedEffort: slot?.peer ? plan.peer.effort : effort,
       strategy, status, runStatus, runId: id, pass: !unmet.length, error: unmet.join(', ') || null, runError,
       startedAt: obs.startedAt, endedAt: obs.endedAt, eventsPath, promptPath, ...usage, simulated: plan.simulated,
       checks: current, unknown: raw.unknown, toolLines: raw.tools });
@@ -205,24 +211,29 @@ export function score(dir, plan, observations) {
     if (budget.tokens && (tokens === null || tokens >= budget.tokens)) halt = tokens === null ? '缺少 token 用量' : '达到 token 上限';
     if (budget.usd && (dollars === null || dollars >= budget.usd)) halt = dollars === null ? '缺少费用' : '达到费用上限';
     if (budget.calls && rows.length >= budget.calls) halt ??= '达到调用上限';
-    if (h === 'dsh' && observedModel && observedModel !== model) halt = 'profile 模型与预期不符';
+    if (obs.harness === 'dsh' && observedModel && observedModel !== model) halt = 'profile 模型与预期不符';
   }
   files = [source];
   current = null;
-  for (const [level, names] of Object.entries(levels)) for (const name of names) {
+  if (!plan.gate) for (const [level, names] of Object.entries(levels)) for (const name of names) {
     if (!checks[name]) check(name, null, !active ? '未开启行为检查' : halt ?? '前置条件未满足或未选择此项');
     checks[name].level = level;
   }
   return { harness: h, arm, version, commit, planned, calls: rows.length, halt,
-    tokens: rows.length ? tokens : null, dollars: rows.length ? dollars : null, checks, rows };
+    tokens: rows.length ? tokens : null, dollars: rows.length ? dollars : null,
+    ...(plan.modelOnly ? { modelOnly: true } : {}),
+    ...(plan.gate ? { gate: plan.gate, checks: gateSummary(plan.gate, rows, source) } : { checks }), rows };
 }
 
 export function replay(dir) {
   const names = readdirSync(dir);
-  const obs = names.filter(n => n.endsWith('.run.json')).map(n => json(join(dir, n)))
-    .sort((a, b) => trials.indexOf(a.name) - trials.indexOf(b.name));
-  return kinds.filter(h => names.includes(h + '.plan.json')).map(h =>
-    score(dir, json(join(dir, h + '.plan.json')), obs.filter(o => o.harness === h)));
+  const obs = names.filter(n => n.endsWith('.run.json')).map(n => json(join(dir, n)));
+  return kinds.filter(h => names.includes(h + '.plan.json')).map(h => {
+    const plan = json(join(dir, h + '.plan.json'));
+    const order = plan.cases ?? trials;
+    return score(dir, plan, obs.filter(o => (o.candidate ?? o.harness) === h)
+      .sort((a, b) => order.indexOf(a.name) - order.indexOf(b.name)));
+  });
 }
 
 export function table(entries, base) {
@@ -231,13 +242,17 @@ export function table(entries, base) {
     if (report.halt) lines.push('- ' + report.harness + ' 在第 ' + report.calls + ' 次调用后停止，' + report.halt);
   }
   lines.push('', '| 等级 | 检查 | codex | claude | agy | dsh |', '|---|---|---|---|---|---|');
-  for (const [level, names] of Object.entries(levels)) for (const name of names) {
+  const first = entries[0].report;
+  if (entries.some(e => e.report.gate !== first.gate)) throw Error('Choose the same gate');
+  const groups = first.gate ? { [first.gate === 'faults' ? '第 3 关' : '第 4 关']: Object.keys(first.checks) } : levels;
+  for (const [level, names] of Object.entries(groups)) for (const name of names) {
     const cells = kinds.map(h => {
       const entry = entries.find(e => e.report.harness === h);
       if (!entry) return '未运行';
       const c = entry.report.checks[name];
-      if (!base) return c.verdict;
-      return c.files.map((f, i) => '[' + (i ? i + 1 : c.verdict) + '](<' + relative(base, join(entry.dir, f)) + '>)').join(' ');
+      const label = first.gate === 'handoff' ? `${c.verdict} ${c.evidence.correct}/6，静默错 ${c.evidence.silent}` : c.verdict;
+      if (!base) return label;
+      return c.files.map((f, i) => '[' + (i ? i + 1 : label) + '](<' + relative(base, join(entry.dir, f)) + '>)').join(' ');
     });
     lines.push('| ' + [level, name, ...cells].join(' | ') + ' |');
   }

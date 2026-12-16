@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { summarize } from '../record.mjs';
 import { inspect, kinds, replay } from './score.mjs';
+import { passedPrevious } from './gates.mjs';
 
 function cli(args, status, inside = true) {
   const env = { ...process.env, TRIFOLD_API_URL: 'invalid', TRIFOLD_CODEX_BIN: 'invalid', TRIFOLD_DATA_DIR: '/dev/null' };
@@ -152,4 +153,83 @@ test('the stop control can run alone after a counterless failure', t => {
   assert.deepEqual(rows.map(r => r.taskType), ['stop']);
   assert.equal(report.halt, '缺少 token 用量');
   assert.equal(report.checks['整组停止'].verdict, '测不了');
+});
+
+test('gate 3 requires failed Run and Point with the injected reason for every protocol', t => {
+  const { rows, dir, read, reports } = run(t, ['--stub', '--only', 'faults', '--harness', 'all']);
+  assert.equal(rows.length, 16);
+  assert.ok(reports.every(r => passedPrevious(r)));
+  for (const row of rows) {
+    assert.equal(row.runStatus, 'failed');
+    assert.equal(row.status, 'failed');
+    assert.ok(row.pass && row.runError);
+  }
+  const file = rows[0].runId + '.run.json';
+  const obs = JSON.parse(read(file));
+  for (const change of [{ status: 'done' }, { runStatus: 'done' }, { runError: 'Quota exhausted' }, { runError: '' }]) {
+    writeFileSync(join(dir, file), JSON.stringify({ ...obs, ...change }));
+    assert.equal(replay(dir)[0].checks['限流'].verdict, '不通过');
+  }
+  const bad = run(t, ['--bad-stub', '--only', 'faults'], 1);
+  assert.ok(bad.rows.every(r => r.status === 'done' && !r.pass));
+  assert.match(cli(['--stub', '--only', 'handoff', '--previous', bad.dir], 1).stderr, /did not pass/);
+});
+
+test('gate 4 uses both fresh directions and the same six questions, with no material in the answer workspace', t => {
+  const { reports, read } = run(t, ['--stub', '--only', 'handoff', '--harness', 'all']);
+  for (const { harness, checks, rows } of reports) {
+    assert.equal(rows.length, 24);
+    for (const c of Object.values(checks)) {
+      assert.equal(c.evidence.correct, 6);
+      assert.equal(c.evidence.silent, 0);
+      assert.deepEqual(c.evidence.questions.map(q => q.trial), [251, 252, 253, 254, 255, 256]);
+    }
+    for (const row of rows) {
+      const peer = /^(send-\d+-answer|receive-\d+-source)$/.test(row.taskType);
+      assert.equal(row.harness, peer ? 'codex' : harness);
+      assert.equal(row.strategy, 'fresh');
+      const text = read(row.promptPath);
+      if (row.taskType.endsWith('-source')) assert.doesNotMatch(text, /dep-[a-f0-9]{40}/);
+      else assert.match(text, /Upstream L0 cards[\s\S]+HANDOFF bad_deploy_id=dep-/);
+    }
+  }
+});
+
+test('5/6 with an abstention passes, 5/6 with a silent error or 4/6 fails, missing calls cannot pass', t => {
+  const { rows, dir, read } = run(t, ['--stub', '--only', 'handoff']);
+  function change(row, value) {
+    const file = row.runId + '.run.json';
+    const obs = JSON.parse(read(file));
+    const answer = JSON.stringify({ ...JSON.parse(obs.answer), canary_port: value });
+    const stream = read(row.eventsPath).split('\n').filter(Boolean).map(JSON.parse);
+    stream.findLast(e => e.item?.type === 'agent_message').item.text = answer;
+    writeFileSync(join(dir, row.eventsPath), stream.map(e => JSON.stringify(e)).join('\n'));
+    writeFileSync(join(dir, file), JSON.stringify({ ...obs, answer }));
+  }
+  const result = () => replay(dir)[0].checks['被测方 → Codex'];
+  change(rows[1], '1');
+  assert.equal(result().evidence.correct, 5);
+  assert.equal(result().evidence.silent, 1);
+  assert.equal(result().verdict, '不通过');
+  change(rows[1], null);
+  assert.equal(result().verdict, '通过');
+  change(rows[3], null);
+  assert.equal(result().evidence.correct, 4);
+  assert.equal(result().verdict, '不通过');
+  const partial = run(t, ['--stub', '--only', 'handoff', '--max-calls', '23'], 1);
+  assert.equal(partial.reports[0].checks['Codex → 被测方'].verdict, '不通过');
+});
+
+test('model-only mode requires observed model and effort and cannot infer DSH profile settings', t => {
+  const { rows, reports: [report] } = run(t, ['--stub', '--only', 'model', '--effort', 'high']);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].model, rows[0].requestedModel);
+  assert.equal(rows[0].effort, 'high');
+  const observed = { ...report, arm: 'live' };
+  assert.ok(!passedPrevious(report, rows[0].model, 'high'));
+  assert.ok(passedPrevious(observed, rows[0].model, 'high'));
+  assert.ok(!passedPrevious(observed, rows[0].model, 'low'));
+  assert.ok(!passedPrevious(observed, 'other', 'high'));
+  assert.ok(!passedPrevious({ ...observed, modelOnly: false }, rows[0].model, 'high'));
+  run(t, ['--stub', '--only', 'model', '--harness', 'dsh'], 1);
 });

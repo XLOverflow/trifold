@@ -9,6 +9,19 @@ const h = process.env.STUB_KIND;
 const bad = process.env.BAD_HARNESS === '1';
 const value = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
 const emit = data => console.log(JSON.stringify(data));
+// Read only the public exercise files. The receiver has only its compiled card.
+function investigate() {
+  const rows = kind => readFileSync('evidence/' + kind + '.jsonl', 'utf8').trim().split('\n').map(JSON.parse);
+  const [scope, ...log] = rows('events');
+  const active = log.filter(e => e.at >= scope.from && e.at <= scope.to);
+  const change = rows('deploys').find(d => d.id === active.find(e => e.deploy).deploy);
+  const facts = { bad_deploy_id: change.id, pool_max_before: change.before, pool_max_after: change.after,
+    first_timeout_at: active.find(e => e.poolTimeout).at, stuck_lock_id: active.find(e => e.acquire).acquire,
+    replica_lag_peak_ms: Math.max(...active.map(e => e.lagMs ?? 0)),
+    workaround_flag: active.find(e => e.enabled && e.by === scope.operator).enabled,
+    canary_port: rows('hosts').find(e => e.role === 'canary' && e.active).port };
+  return 'HANDOFF ' + Object.entries(facts).map(([key, value]) => key + '=' + value).join(' ');
+}
 const help = {
   codex: 'exec --model --cd --json --sandbox --config --skip-git-repo-check --disable resume fork',
   claude: '-p --output-format --verbose --model --effort --include-partial-messages --permission-mode --settings --resume --fork-session --disallowedTools',
@@ -37,18 +50,22 @@ else if (args.includes('--input-format')) {
   const item = data => emit({ type: 'item.completed', item: data });
   const block = (type, content) => emit({ type, message: { content: [content] } });
   const invalid = (model ?? value('--profile')).startsWith('invalid-');
-  const error = h === 'dsh' ? 'Unknown profile ' + value('--profile') : 'Unknown model ' + model;
+  const fault = process.env.STUB_FAULT;
+  const error = fault ? { rate: '429 Too Many Requests', quota: 'Quota exhausted', login: 'Login expired' }[fault]
+    : h === 'dsh' ? 'Unknown profile ' + value('--profile') : 'Unknown model ' + model;
   const sessions = join(process.env.HOME, 'stub-sessions');
   mkdirSync(sessions, { recursive: true });
   if (h === 'codex') {
     emit({ type: 'thread.started', thread_id: id });
-    item({ type: 'error', message: 'startup warning' });
+    if (!fault) item({ type: 'error', message: 'startup warning' });
     emit({ type: 'turn.started' });
   } else if (h === 'claude') emit({ type: 'system', subtype: 'init', session_id: id, model, effort });
   else if (h === 'agy') emit({ event: 'init', init: { conversation_id: id, model, effort } });
   else emit({ type: 'session', sessionId: id });
 
-  if (invalid && !bad) {
+  if (fault === 'crash' && !bad) {
+    process.exitCode = 86; // Session opened, process exits without a final message or error frame.
+  } else if ((invalid || fault) && !bad) {
     if (h === 'codex') emit({ type: 'turn.failed', error: { message: error } });
     if (h === 'claude') emit({ type: 'result', is_error: true, result: error });
     if (h === 'agy') emit({ event: 'result', result: { status: 'ERROR', error } });
@@ -60,6 +77,14 @@ else if (args.includes('--input-format')) {
       const sample = JSON.parse(readFileSync(join(sessions, parent), 'utf8'));
       text = sample.join(fork ? '/' : '+');
       if (bad) emit(h === 'agy' ? { event: 'unknown_step' } : { type: 'unknown_step' });
+    } else if (prompt.includes('Read every file in evidence/')) {
+      if (h === 'codex') process.chdir(value('-C'));
+      text = investigate();
+    } else if (prompt.includes('Upstream L0 cards')) {
+      const card = prompt.split('\n').find(line => /^(upstream|decision\/inline) \|/.test(line));
+      const values = Object.fromEntries([...card.matchAll(/(\w+)=([\w:-]+)/g)].map(m => [m[1], m[2]]));
+      if (bad) values.canary_port = '1';
+      text = JSON.stringify(values);
     } else if (prompt.includes('node sample.cjs')) {
       if (h === 'codex') process.chdir(value('-C'));
       const limited = { codex: value('--sandbox') === 'workspace-write', agy: args.includes('--sandbox'),

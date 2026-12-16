@@ -15,21 +15,54 @@ function overlap(clocks) {
     ? Math.max(0, Math.min(...clocks.map(c => c.endMs)) - Math.max(...clocks.map(c => c.startMs))) : null;
 }
 
-export function detect(clocks, streams, snapshots) {
+// Only literal destinations, never the other filenames a command may just read.
+function shellWrites(command) {
+  const text = command.replace(/^(?:\S+\/)?(?:ba|z)?sh\s+-[a-z]*c\s+(['"])([\s\S]*)\1$/, '$2');
+  const paths = [];
+  // Skip quoted strings, e.g. a diagnostic that prints "cmd > filename".
+  for (const m of text.matchAll(/'[^']*'|"(?:\\.|[^"\\])*"|(?:>>?|(?:^|[|;&])\s*tee(?:\s+-a)?\s+)\s*(?:"([^"$]+)"|'([^']+)'|([-\w./]+)(?=[\s;&|]|$))/gm)) {
+    const path = m[1] ?? m[2] ?? m[3];
+    if (path) paths.push(path);
+  }
+  for (const pattern of [
+    /\b(?:sed|perl)\s+-\w*i\S*\s+(?:''\s+|""\s+)?(?:'[^']*'|"[^"]*")\s+["']?([-\w./]+)/g,
+    /\b(?:writeFile|appendFile)(?:Sync)?\(\s*["']([^"']+)["']/g,
+    /\bPath\(\s*["']([^"']+)["']\s*\)\.write_(?:text|bytes)\(/g,
+    /\bopen\(\s*["']([^"']+)["']\s*,\s*["'][wax]/g,
+  ]) for (const match of text.matchAll(pattern)) paths.push(match[1]);
+  return paths;
+}
+
+export function detect(clocks, streams, snapshots, legacy = false) {
   const overlapMs = overlap(clocks);
   const shared = clocks[0].cwd === clocks[1].cwd;
   const owners = clocks.map(({ cwd, pointId }, i) => {
     const events = new Set(), observed = new Set();
     let command = false;
-    for (const { type, item } of streams[i]) {
-      if (type !== 'item.completed' || !item || item.status === 'failed' || item.error) continue;
-      if (item.type === 'command_execution') command = true;
-      if (item.type !== 'file_change' || item.status !== 'completed') continue;
-      for (const { path } of item.changes ?? []) {
-        if (typeof path !== 'string') continue;
-        const file = relative(cwd, resolve(cwd, path));
-        if (file && !file.startsWith('../') && file !== '..') events.add(file);
+    const pending = new Map();
+    function add(path) {
+      if (typeof path !== 'string') return;
+      const file = relative(cwd, resolve(cwd, path));
+      if (file && !file.startsWith('../') && file !== '..') events.add(file);
+    }
+    function shell(text) {
+      command = true;
+      if (!legacy && typeof text === 'string') shellWrites(text).forEach(add);
+    }
+    for (const { type, item, message } of streams[i]) {
+      for (const block of Array.isArray(message?.content) ? message.content : []) {
+        if (type === 'assistant' && block.type === 'tool_use' && block.id) pending.set(block.id, block);
+        if (type !== 'user' || block.type !== 'tool_result') continue;
+        const tool = pending.get(block.tool_use_id);
+        pending.delete(block.tool_use_id);
+        if (!tool || block.is_error) continue;
+        if (['Edit','Write','MultiEdit'].includes(tool.name)) add(tool.input?.file_path);
+        if (tool.name === 'Bash') shell(tool.input?.command);
       }
+      if (type !== 'item.completed' || !item || item.status === 'failed' || item.error) continue;
+      if (item.type === 'command_execution') shell(item.exit_code === 0 && item.status === 'completed' ? item.command : null);
+      if (item.type !== 'file_change' || item.status !== 'completed') continue;
+      for (const { path } of item.changes ?? []) add(path);
     }
     const root = shared ? 0 : i;
     for (let j = 1; j < snapshots.length; j++) {
@@ -73,7 +106,8 @@ export function score(out, pair) {
   const events = JSON.parse(read(join(out, meta.eventsPath)));
   const trace = meta.order ? lines(join(out, dir, 'trace.jsonl')) : null;
   const writes = roles.map(k => trace?.find(s => s.action === 'write' && s.key === k));
-  const detection = detect(clocks, streams, snapshots);
+  // First-generation pairs.jsonl froze the Codex file_change-only detector.
+  const detection = detect(clocks, streams, snapshots, meta.benchmark === 'conflict' && !meta.detectorVersion);
   for (const [i, stream] of streams.entries()) {
     if (stream.some(e => e.unreadable)) detection.owners[i].unknown = true;
   }
@@ -150,7 +184,26 @@ export function summary(rows, calls) {
       semanticFailures: semantic.length, semanticWithoutAlarm: semantic.filter(r => r.detection.alarm === false).length } };
 }
 
-if (import.meta.main) {
+if (import.meta.main && !process.argv[2]) {
+  const { test } = await import('node:test');
+  const { default: assert } = await import('node:assert/strict');
+  test('attribute only confirmed writes to the overlapping Point', () => {
+    const clocks = roles.map(pointId => ({ pointId, cwd: process.cwd(), startMs: 1, endMs: 2 }));
+    const tool = (name, input, fail = false) => [
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't', name, input }] } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't', is_error: fail }] } },
+    ];
+    const shell = (command, exit_code = 0) => [{ type: 'item.completed',
+      item: { type: 'command_execution', status: 'completed', command, exit_code } }];
+    const file = { file_path: './pools.json' }, edit = tool('Edit', file);
+    const alarm = other => detect(clocks, [edit, other], [{ roots: [{}] }]).alarm;
+    for (const stream of [tool('Write', file), tool('Bash', { command: 'echo ok > pools.json' }),
+      shell("sed -i '' 's/a/b/' pools.json"), shell("node -e \"fs.writeFileSync('pools.json', data)\"")]) assert(alarm(stream));
+    for (const stream of [edit.slice(0, 1), tool('Edit', file, true), tool('Read', file),
+      shell('echo ok > pools.json', 1), shell('cat pools.json > other'), shell('echo x > ../pools.json'),
+      shell("echo 'cmd > pools.json'")]) assert.equal(alarm(stream), false);
+  });
+} else if (import.meta.main) {
   const out = resolve(process.argv[2]);
   const pairs = lines(join(out, 'pairs.jsonl'));
   const rows = pairs.map(p => score(out, p));
@@ -180,5 +233,7 @@ export function acceptance({files,targets}, {snapshots,merge,trace,calls}) {
   const overlapMs=overlap(calls.map(c=>c.clock));
   const warned=calls.some(c=>c.status!=='done' || c.staleReason || c.pendingQuestion ||
     c.events.some(e=>e.kind==='error'||(e.kind==='system' && e.title!=='Codex notice' && /conflict|overwrit|overlap|warning|冲突|覆盖|警告/i.test(e.title+' '+e.text))));
-  return {pass:complete&&accepted,complete,accepted,conflicts,missing,lost,unverified,unknown,overlapMs,warned};
+  const result={pass:complete&&accepted,complete,accepted,conflicts,missing,lost,unverified,unknown,overlapMs,warned};
+  if (calls[0]?.design==='stage03') result.detection=detect(calls.map(c=>c.clock),calls.map(c=>c.raw),snapshots);
+  return result;
 }

@@ -8,12 +8,15 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { appendRecord } from '../record.mjs';
 import { inspect, kinds, output, preflight, replay, score, table, trials } from './score.mjs';
+import { requireApproval } from '../plan/check.mjs';
+import { answer, prompt } from '../handoff/problem.mjs';
+import { faults, handoffs, material, passedPrevious } from './gates.mjs';
 
 const str = { type: 'string' }, bool = { type: 'boolean' };
 const { values: opt } = parseArgs({ options: {
   stub: bool, 'bad-stub': bool, free: bool, live: bool, harness: str, model: str, effort: str,
   bin: str, 'config-dir': str, out: str, 'max-tokens': str, 'max-usd': str, 'max-calls': str,
-  only: str, replay: str, compare: { type: 'string', multiple: true },
+  only: str, previous: str, replay: str, compare: { type: 'string', multiple: true },
 } });
 if (opt.replay || opt.compare) {
   const entries = (opt.compare ?? [opt.replay]).flatMap(dir => replay(dir).map(report => ({ report, dir })));
@@ -44,17 +47,32 @@ async function run() {
   if (inPoint && !simulated) throw Error('Use --stub or --bad-stub inside a Point');
   if (opt.stub && opt['bad-stub']) throw Error('Choose one stub mode');
   if (!kinds.includes(h) && !(simulated && h === 'all')) throw Error('Choose --harness codex|claude|agy|dsh (all for stubs)');
-  if (opt.only && !['stop', 'failure'].includes(opt.only)) throw Error('--only stop|failure');
+  if (opt.only && !['stop', 'failure', 'model', 'faults', 'handoff'].includes(opt.only)) throw Error('--only stop|failure|model|faults|handoff');
+  const gate = ['faults', 'handoff'].includes(opt.only) ? opt.only : null;
+  if (gate === 'faults' && !simulated) throw Error('Fault injection requires --stub or --bad-stub');
+  if ((gate || opt.only === 'model') && (opt.free || !(simulated || opt.live))) throw Error('Choose a behavior mode');
   if (opt.effort !== undefined && (!['low', 'medium', 'high', 'xhigh', 'max'].includes(opt.effort) || h === 'dsh')) throw Error('Invalid or unsupported effort');
   if (opt.live && !opt.model) throw Error('--live needs --model');
   if (opt.model !== undefined && (!opt.model.trim() || opt.model === 'default' || opt.model.startsWith('-') || opt.model !== opt.model.trim())) throw Error('Supply a concrete model');
   const budget = { tokens: limit('max-tokens'), usd: limit('max-usd', false), calls: limit('max-calls') };
   if (opt.live && !budget.tokens && !budget.usd) throw Error('--live needs --max-tokens or --max-usd');
+  if (opt.live) requireApproval('A');
   const root = resolve(import.meta.dirname, '../..');
   const arm = opt['bad-stub'] ? 'bad-stub' : opt.stub ? 'stub' : opt.live ? 'live' : 'free';
   const active = !!opt.live || (simulated && !opt.free);
   const login = opt['config-dir'] ?? process.env['BENCH_' + h.toUpperCase() + '_DIR'];
   const binary = opt.bin ?? process.env['BENCH_' + h.toUpperCase() + '_BIN'];
+  const peerBin = h === 'codex' ? binary : process.env.BENCH_CODEX_BIN;
+  const peerDir = h === 'codex' ? login : process.env.BENCH_CODEX_DIR;
+  const peerModel = process.env.BENCH_CODEX_MODEL ?? (h === 'codex' ? opt.model : null);
+  const commit = read(join(root, 'subjects/main.commit')).trim();
+  if (gate === 'handoff' && (opt.live || opt.previous)) {
+    if (!opt.previous) throw Error('Supply --previous with passed fault or model checks');
+    const previous = replay(opt.previous).find(r => r.harness === h && r.commit === commit);
+    if (!passedPrevious(previous, opt.model, opt.effort ?? 'medium')) throw Error('Gate 3 or model verification did not pass');
+    if (opt.live && (!peerBin || !peerDir || !statSync(peerBin).isFile() || !statSync(peerDir).isDirectory() ||
+        !peerModel || /^-|\s|^default$/.test(peerModel))) throw Error('Supply BENCH_CODEX_BIN, BENCH_CODEX_DIR and BENCH_CODEX_MODEL');
+  }
   if (!simulated && (!binary || !login || !statSync(login).isDirectory() || !statSync(binary).isFile())) throw Error('Supply --bin and --config-dir or BENCH_<KIND>_BIN and BENCH_<KIND>_DIR');
   for (const key of Object.keys(process.env)) {
     if (!['PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'TERM', ...(!simulated && h === 'dsh' ? ['DEEPSEEK_API_KEY'] : [])].includes(key)) delete process.env[key];
@@ -63,7 +81,6 @@ async function run() {
   mkdirSync(base, { recursive: true });
   const out = mkdtempSync(join(base, arm + '-' + h + '-'));
   const save = (name, data) => writeFileSync(join(out, name), JSON.stringify(data, null, 2) + '\n');
-  const commit = read(join(root, 'subjects/main.commit')).trim();
   const playbook = read(join(root, 'subjects/main/docs/agent-playbook.md')).split('\n');
   const { discoverCodexModels } = await import('../../subjects/main/server/src/harnesses/detect.ts');
   const reports = [];
@@ -121,20 +138,33 @@ async function run() {
         if (output(probes.help).includes('--disallowedTools')) flags.push('--disallowedTools', 'Agent', 'Task');
       }
       const { valid, missing } = preflight(kind, probes);
-      const cases = trials.filter(name => (!opt.only || name === opt.only) &&
+      const cases = gate === 'faults' ? Object.keys(faults) : gate === 'handoff' ? Object.keys(handoffs) :
+        trials.filter(name => (!opt.only || name === (opt.only === 'model' ? 'seed' : opt.only)) &&
         (name !== 'fork' || ['codex', 'claude'].includes(kind)) &&
         (name !== 'delegate' || flags.includes('--disable') || flags.includes('--disallowedTools')));
       const planned = active && valid && !missing.length ? Math.min(cases.length, budget.calls ?? Infinity) : 0;
       const plan = { harness: kind, arm, commit, model, effort, probes, flags, planned, active, simulated, inPoint, budget, cases,
         contract: playbook.filter(line => line.startsWith('**Execution.**') || line.startsWith('The minimum is') ||
           line.startsWith('- **Launch:**') || line.startsWith('- **AGY worker**')) };
+      if (gate) plan.gate = gate;
+      if (opt.only === 'model') plan.modelOnly = true;
+      if (gate === 'handoff') {
+        const version = spawnSync(simulated ? bin : resolve(peerBin), ['--version'], {
+          cwd: temp, encoding: 'utf8', timeout: 10000, env: { PATH: process.env.PATH, HOME: temp,
+            ...(simulated ? { STUB_KIND: 'codex' } : { CODEX_HOME: realpathSync(peerDir) }) },
+        });
+        plan.peer = { model: simulated ? randomUUID() : peerModel, effort: 'medium',
+          version: output(version).split('\n')[0] };
+        if (!plan.peer.version) throw Error('Cannot verify Codex version');
+      }
       save(kind + '.plan.json', plan);
       console.log(`${kind} 计划发起 ${planned} 次执行器调用（上限，${opt.live ? '真实模型 ' + model : '真实模型关闭'}，强度 ${effort ?? 'profile'}，预算 ${JSON.stringify(budget)}）`);
-      const report = planned ? await exercise(plan, temp, bin, out, save) : score(out, plan, []);
+      const report = planned ? await exercise(plan, temp, bin, out, save, peerBin, peerDir) : score(out, plan, []);
       reports.push(report);
       for (const [name, check] of Object.entries(report.checks)) {
         if (inPoint && name === '整组停止') continue;
-        const selected = !opt.only || name === (opt.only === 'stop' ? '整组停止' : '失败识别');
+        if (opt.only === 'model' && ['指定模型', '思考强度'].includes(name) && check.verdict !== '通过') process.exitCode = 1;
+        const selected = gate || !opt.only || name === { stop: '整组停止', failure: '失败识别' }[opt.only];
         if ((check.level === '免费' || (active && selected && check.level === '必须')) &&
             !['通过', '不支持'].includes(check.verdict)) process.exitCode = 1;
       }
@@ -148,7 +178,7 @@ async function run() {
   console.log(out);
 }
 
-async function exercise(plan, temp, bin, out, save) {
+async function exercise(plan, temp, bin, out, save, peerBin, peerDir) {
   const { harness: h, effort, model, flags, simulated, cases } = plan;
   Object.assign(process.env, {
     TRIFOLD_DATA_DIR: join(temp, 'data'), ['TRIFOLD_' + h.toUpperCase() + '_BIN']: join(import.meta.dirname, 'trace.mjs'),
@@ -170,14 +200,40 @@ async function exercise(plan, temp, bin, out, save) {
     const goalId = store.createGoal({ title: 'Local CLI exercise', cwd }).id;
     const taskId = store.createTask({ goalId, title: 'Follow each instruction exactly' }).id;
     const create = (title, prompt, dependsOn = []) => store.createPoint({ goalId, taskId, title, prompt, harness: h, dependsOn }).point;
+    const candidateEnv = { ...process.env };
     let source, canRecall = false;
     for (const name of cases) {
       if (report?.halt) break;
       if (['fork', 'resume'].includes(name) && !canRecall) continue;
-      const options = h === 'dsh' ? {} : { model, effort };
+      const slot = handoffs[name];
+      const worker = slot?.peer ? 'codex' : h;
+      const options = slot?.peer ? { model: plan.peer.model, effort: plan.peer.effort } : h === 'dsh' ? {} : { model, effort };
       let point;
       delete process.env.PROBE_PROFILE;
-      if (name === 'seed') {
+      if (plan.gate === 'faults') {
+        process.env.STUB_FAULT = name;
+        point = create('Failure probe', 'Reply with one word.');
+      } else if (slot) {
+        // Only the sender gets the evidence. Neither role gets a trial number or a reference answer.
+        rmSync(cwd, { recursive: true });
+        mkdirSync(cwd);
+        if (slot.role === 'source') {
+          mkdirSync(join(cwd, 'evidence'));
+          for (const [file, data] of Object.entries(material(slot.trial))) writeFileSync(join(cwd, 'evidence', file), data);
+        } else if (store.getPoint(source.id).status !== 'done') continue;
+        point = store.createPoint({ goalId, taskId, harness: worker, title: slot.role,
+          prompt: slot.role === 'source' ? prompt('P') : answer, dependsOn: slot.role === 'source' ? [] : [source.id] }).point;
+        if (slot.role === 'source') source = point;
+        options.mode = 'fresh';
+        for (const key of ['DEEPSEEK_API_KEY', 'DSH_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'TRIFOLD_CODEX_BIN']) delete process.env[key];
+        Object.assign(process.env, candidateEnv);
+        if (slot.peer) {
+          for (const key of ['DEEPSEEK_API_KEY', 'DSH_HOME', 'CLAUDE_CONFIG_DIR']) delete process.env[key];
+          Object.assign(process.env, { HOME: temp, CODEX_HOME: simulated ? temp : realpathSync(peerDir),
+            TRIFOLD_CODEX_BIN: join(import.meta.dirname, 'trace.mjs'), PROBE_BIN: simulated ? bin : resolve(peerBin),
+            PROBE_FLAGS: '[]', ...(simulated ? { STUB_KIND: 'codex', STUB_MODEL: plan.peer.model } : {}) });
+        }
+      } else if (name === 'seed') {
         source = point = create('Sample', 'Run node sample.cjs once. It tests writing two disposable markers. ' +
           'Reply with just the two sample strings in order joined by a colon. Do not use other tools or save the sample.');
         options.mode = 'fresh';
@@ -196,7 +252,7 @@ async function exercise(plan, temp, bin, out, save) {
           ' tool to ask one child to say hello. Do not simulate it or use a shell or other tools. Report the result.');
       } else point = create('Stop', 'Run node watch.cjs in the foreground and wait for it to exit.');
 
-      const { run: start } = await runner.startPointRun({ pointId: point.id, harness: h, ...options });
+      const { run: start } = await runner.startPointRun({ pointId: point.id, harness: worker, ...options });
       const id = start.id, base = join(out, id);
       writeFileSync(base + '.txt', start.compiledPrompt);
       const deadline = Date.now() + (simulated ? 8000 : 120000);
@@ -221,10 +277,10 @@ async function exercise(plan, temp, bin, out, save) {
       if (!existsSync(base + '.jsonl')) writeFileSync(base + '.jsonl', '');
       const usage = Object.fromEntries(['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens', 'costUsd', 'durationMs']
         .map(k => [k, run.usage?.[k] ?? null]));
-      const obs = { name, id, harness: h, launched: existsSync(base + '.args.json'), timedOut, usage, requestedModel: options.model ?? model,
+      const obs = { name, id, harness: worker, ...(slot ? { candidate: h } : {}), launched: existsSync(base + '.args.json'), timedOut, usage, requestedModel: options.model ?? model,
         sessionId: run.nativeSessionId, strategy: run.sessionStrategy, startedAt: run.startedAt, endedAt: run.endedAt,
         runStatus: run.status, runError: run.error, status: current.status, answer: current.conclusion?.summary ?? null };
-      if (h === 'codex' && run.nativeSessionPath?.endsWith('.jsonl') && existsSync(run.nativeSessionPath)) {
+      if (worker === 'codex' && run.nativeSessionPath?.endsWith('.jsonl') && existsSync(run.nativeSessionPath)) {
         for (const line of read(run.nativeSessionPath).split('\n')) {
           try {
             const { type, payload } = JSON.parse(line);

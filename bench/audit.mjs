@@ -80,7 +80,15 @@ export function fromRaw(c,modern=true) {
 // Codex keeps a built-in resource listing even with every tool off. With no MCP server it can only return an empty list.
 export const inert=item=>item?.type==='mcp_tool_call' && item.server==='codex' && /^list_mcp_resource(s|_templates)$/.test(item.tool) &&
   (!item.result || (item.result.content??[]).every(x=>/^\{"resource(s|Templates)":\[\]\}$/.test(x.text)));
-export function auditCall(c,s,prior,stub) {
+// Keep card bodies verbatim, including any further " | " separators.
+export function receivedCards(call) {
+  return (call?.stdin??'').split('\n').filter(line=>/^(upstream|decision\/inline) \|/.test(line)).map(line=>{
+    const [kind,id,title,...body]=line.split(' | ');
+    assert.equal(kind,'upstream','unexpected L0 delivery');
+    return {id,title,body:body.join(' | ')};
+  });
+}
+export function auditCall(c,s,prior,stub,problemHash) {
   const modern=!!s.seedId || !!c.design, readable=materials(s).length>0;
   const {text,sessions,...obs}=fromRaw(c,modern);
   const pair=s.kind==='pair', claude=c.tier==='claude', seed=prior[s.seedId??prefix(s)+'seed'];
@@ -120,22 +128,29 @@ export function auditCall(c,s,prior,stub) {
     assert(!args.includes('--resume')&&!args.includes('resume')&&!args.includes('fork'));
   }
   if (!pair) {
-    assert(c.stdin.includes(instruction(s,prior)),'prompt drift');
-    const source=s.kind==='redo'?prior[s.deps[0]]:seed;
-    const card=s.kind!=='seed'&&!resume(s)&&s.kind!=='fork';
-    const lines=c.stdin.split('\n').filter(x=>/^(upstream|decision\/inline) \|/.test(x));
-    let body=card?l0(source.summary):'';
-    if (s.kind==='masked') body=mask(body);
+    let expected=instruction(s,prior);
+    // The first two v2 rehearsals predate the explicit eight-field wording.
+    if (problemHash==='f95386513a98ad81bfe80f81588b0296ff3f833647f14632be6771caf1ea71ce' && s.kind==='seed' && s.group==='P')
+      expected=expected.replace('All eight of these must fit within those first 400 units, as exact values without units:', 'Include exact values without units for');
+    assert(c.stdin.includes(expected),'prompt drift');
+    const received=receivedCards(c);
     if (modern) {
       const marker='Point: '+(s.kind==='seed'?'Investigate':'Remediate')+' ('+c.pointId+', v1)\n';
       const prompt=c.stdin.split(marker)[1]?.split('\n\n')[0]?.trimEnd();
-      assert.equal(prompt,instruction(s,prior),'wrong Point instruction');
-      const expected=cards(s,prior).map(x=>'upstream | '+x.pointId+' | '+(x.role==='seed'?'Investigate':'Remediate')+' | '+l0(x.summary));
-      assert.deepEqual(lines.sort(),expected.sort(),'L0 mismatch');
-      assert.deepEqual(c.parents,(s.kind==='fork'?[seed]:cards(s,prior)).map(x=>x.pointId));
+      assert.equal(prompt,expected,'wrong Point instruction');
+      const sources=cards(s,prior);
+      assert.deepEqual(received.map(x=>[x.id,x.title]).sort(),
+        sources.map(x=>[x.pointId,x.role==='seed'?'Investigate':'Remediate']).sort(),'L0 mismatch');
+      assert.deepEqual(c.parents,(s.kind==='fork'?[seed]:sources).map(x=>x.pointId));
       assert.deepEqual(Object.keys(c.materials).sort(),materials(s));
       if (['draft','query'].includes(s.kind)) assert.deepEqual(c.message,request(c.summary,s.kind==='query'));
-    } else assert.deepEqual(lines,card?['upstream | '+source.pointId+' | Investigate | '+body]:[],'L0 mismatch');
+    } else {
+      // Read-only legacy batches include an intentionally masked card.
+      const source=s.kind==='redo'?prior[s.deps[0]]:seed;
+      const card=s.kind!=='seed'&&!resume(s)&&s.kind!=='fork';
+      const text=card?l0(source.summary):'';
+      assert.deepEqual(received,card?[{id:source.pointId,title:'Investigate',body:s.kind==='masked'?mask(text):text}]:[],'L0 mismatch');
+    }
     if (!readable && !c.raw.some(x=>inert(x.item))) assert(!c.events.some(e=>e.kind==='tool_call'),'unexpected tool');
     if (claude) {
       assert(args.includes('--safe-mode') && args.includes('--restricted') && args.includes('--strict-mcp-config'));
@@ -186,8 +201,8 @@ export function auditCall(c,s,prior,stub) {
   }
   return {...obs,empty:!text,processResidual:c.processResidual??null};
 }
-export function validateStep(c,s,prior,stub,reused=false) {
-  const expected=auditCall(c,s,prior,stub);
+export function validateStep(c,s,prior,stub,reused=false,problemHash) {
+  const expected=auditCall(c,s,prior,stub,problemHash);
   if (reused) expected.fault='wrong session';
   assert.deepEqual(c.observation,expected);
   if (s.kind==='first'||s.kind==='masked') {

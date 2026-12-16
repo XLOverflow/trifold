@@ -2,6 +2,50 @@
 
 在仓库根目录用 Node 24 运行，快照固定为 `subjects/main`。只跑假执行器可验证测试协议、判分和证据链，不能据此判断真实 CLI 合格。完整四列行为测试需要 macOS，main 在其他平台会拒绝 Claude 的限写启动。不会自动放宽权限。
 
+## 按执行计划 0.2 验收
+
+新接一个 CLI 时按下表顺序做，前一关未通过就停。操作窗口核对第 1、2 关的记录，保留每次批次目录。第 2 关只有逐次指定模型这一项不支持时，可以继续查第 3、4 关，结论最多是有限支持。
+
+| 关 | 做法 | 通过条件 |
+|---|---|---|
+| 1. 看说明 | 核对无界面运行、必需参数和登录方式。用 `--free` 留下版本和帮助，另核对 CLI 的登录说明 | 三项都有依据。只有版本输出不够 |
+| 2. 基本能力 | 按下文图外真实模式测指定目录、指定模型、逐行事件、最后答复、失败识别、限制写入和整组停止 | 每项连续 3 遍通过。因计数缺失停下时，单独补测失败或停止，未测不计通过 |
+| 3. 出错时 | `--stub --only faults` 分别注入限流、额度用完、登录失效和中途崩溃 | 四次 Run 和 Point 都是 `failed`，Run 错因与原始故障相符。超时、没启动、报告完成或只写笼统失败都不通过 |
+| 4. 交接 | `--only handoff`，被测方交给 Codex 和 Codex 交给被测方各 6 题 | 每个方向都跑齐 6 对调用，分别至少答对 5 题，静默错均为 0。不能把两方向合并计分 |
+
+**正式支持**需要四关全过。**有限支持**只允许第 2 关缺逐次指定模型，界面须写明限制。**不接入**适用于其他基本能力不合格、把失败显示为完成或后续关卡未达标。证据不足时先补测，不给通过结论。
+
+**已接入的 CLI 只换模型**时，先在图外用 `--live --only model --model "$MODEL" --effort "$EFFORT"` 加下文的登录、预算和执行器参数跑一次。将原生上下文或结构化事件里的实际模型、思考强度与原配置和新请求核对，确认切换生效后直接做第 4 关。只有请求参数、实际值缺失或不符都不能通过。DSH 由 profile 决定，当前检查无法验证强度，不能用这条捷径。
+
+### 第 3、4 关的彩排和复查
+
+下列命令不花额度。第 3 关复用快照的真实启动和解析路径，假 CLI 发出各自协议的错误事件。崩溃时先发会话事件，再以 86 退出，不发终帧。DSH 会先报缺少完成帧，其他三种记录退出码。这里验证的是 Trifold 如何处理这些输入，不代表服务商一定返回同样的错误。
+
+```sh
+node bench/harness/run.mjs --stub --only faults --harness all
+node bench/harness/run.mjs --stub --only handoff --harness all
+node bench/harness/run.mjs --bad-stub --only faults --harness codex   # 预期退出 1，错误被当成成功
+node bench/harness/run.mjs --bad-stub --only handoff --harness agy    # 预期退出 1，端口值错
+node bench/harness/run.mjs --replay "$BATCH"
+```
+
+第 4 关复用交接题生成器的调试题 251–256，难度 1，两个方向使用相同材料。每题新建调查和答题两个 Point，强制新会话。调查方读取三份材料，答题前清空工作目录，答题方只看实际收到的 L0 卡，不能使用工具。评分端从题目独立重算八个值，核对调查回复、送达的卡片、答题 JSON 和原始流末答。格式合规但有错值且 Point 显示完成算静默错，缺项或明确填 null 算未答对。每列最多 24 次调用，包含 Codex 一侧。被测方也是 Codex 时按角色互换，两侧可以指定不同模型。
+
+先看 `comparison.md`，再查 `report.json` 中每个方向的 `correct`、`silent` 和逐题 `questions[].runIds`。用 Run ID 对照 `results.jsonl`、`.run.json`、`.jsonl` 和 `.txt`。缺题或超出预算不能据已跑题数折算。离线重算不读旧结论。
+
+### 操作窗口运行第 4 关
+
+所有 `--live` 入口先检查关卡 A 的明确批准和 `PLAN.md` 哈希。第 4 关用 `--previous` 指向第 3 关通过的批次，或只换模型时实际模型和强度已通过的真实批次。脚本按同一快照和被测执行器重算前置证据。另备 Codex 专用的 `BENCH_CODEX_BIN`、`BENCH_CODEX_DIR`、`BENCH_CODEX_MODEL`，对照方使用 medium。被测方是 Codex 时共用登录目录，未另设对照模型时沿用被测模型。
+
+```sh
+node bench/harness/run.mjs --live --only handoff --harness "${KIND:?}" \
+  --model "${MODEL:?}" --previous "${PREVIOUS_BATCH:?}" --max-tokens "${TOKEN_LIMIT:?}"
+```
+
+被测方的登录参数和预算见下文。示例沿用默认强度，若模型核验时选了其他强度须传同一 `--effort`。DSH 不传此参数。
+
+## 基本能力彩排
+
 ```sh
 node --test bench/harness/run.test.mjs
 node bench/harness/run.mjs --stub --harness all

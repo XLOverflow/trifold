@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, lstatSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { calibration, choose, confirm, freeze, gate, nextQuestion, standard, enough, providers, budget, question } from './plan.mjs';
-import { validateStep, skip, done, resume, prefix, materials } from './audit.mjs';
-import { hash, problem, solve, l0 } from './handoff/problem.mjs';
+import { validateStep, skip, done, resume, prefix, materials, receivedCards } from './audit.mjs';
+import { hash, problem, solve } from './handoff/problem.mjs';
 import { keys } from './handoff/check.mjs';
 import { grade } from './handoff/score.mjs';
 import { conflictProblem } from './conflict/problem.mjs';
@@ -151,19 +151,29 @@ export function validate(batch) {
   if (modern) {
     assert.equal(typeof config.smoke,'boolean');
     assert.deepEqual(batch.plan,freeze(undefined,config.smoke),'frozen plan mismatch');
-    assert.equal(config.previous,config.smoke?0:budget().previous);
+    if (config.subject!==undefined) {
+      assert(['main','after'].includes(config.subject),'invalid subject');
+      assert.match(config.planSha256,/^[a-f0-9]{64}$/);
+      assert.match(config.snapshot,/^[a-f0-9]{64}$/);
+      assert(Number.isSafeInteger(config.cap)&&config.cap>0,'invalid batch cap');
+      assert.equal(config.previous,0);
+    } else {
+      assert.equal(config.previous,config.smoke?0:budget().previous);
+      assert.equal(config.cap,budget().cap);
+    }
   } else {
     assert.deepEqual(config.screen,calibration);
     assert.deepEqual(config.standard,standard);
+    assert.equal(config.cap,1640);
   }
   for (const tier of ['weak','medium','strong','claude']) {
     const p=config.proof[tier];
     assert(p.high===true && p.model===config.models[tier] && p.version===config.versions[tier==='claude'?'claude':'codex']);
     if (!config.stub) assert(p.sentinel==='denied' && p.control==='readable' && p.toolsOff===true && p.isolated===true && /^[a-f0-9]{64}$/.test(p.traceSha256));
   }
-  assert.equal(config.cap,modern?budget().cap:1640);
   assert.equal(config.claudeUsdLimit,null);
-  assert.equal(config.commit,'57adb8f');
+  if (modern && config.subject==='after') assert.match(config.commit,/^[a-f0-9]{7,40}$/);
+  else assert.equal(config.commit,'57adb8f');
   for (const a of batch.attempts) {
     const q=next({...batch,legacySmoke,attempts:past});
     assert(q);
@@ -210,7 +220,7 @@ export function validate(batch) {
           assert(!c.processResidual,'residual process');
           if (!pair) assert.deepEqual(c.materials,Object.fromEntries(materials(s).map(f=>[f,hash(files[f])])));
         }
-        validateStep(c,s,prior,config.stub,modern && !!c.sessionId && sessions.has(c.sessionId));
+        validateStep(c,s,prior,config.stub,modern && !!c.sessionId && sessions.has(c.sessionId),config.scripts?.['handoff/problem.mjs']);
         if (s.kind==='seed') {
           assert(!seeds.has(c.goalId) && !seeds.has(c.clock.cwd),'investigation reuse');
           seeds.add(c.goalId);seeds.add(c.clock.cwd);
@@ -266,7 +276,9 @@ export function scorePaths(a) {
     const complete=!fault && done(seed) && (direct || done(draft)&&!!msg&&(!asked||done(reply))) && (useDraft||done(final));
     const first=grade(JSON.stringify(msg?.answer??null),facts);
     const last=useDraft?first:grade(final?.summary??'',facts);
-    const card=l0(seed?.summary??''),full=(reply?.summary??'').replace(/\s+/g,' ').trim(),sent=l0(full);
+    const card=receivedCards(draft??final).find(x=>x.id===seed?.pointId)?.body??'';
+    const full=(reply?.summary??'').replace(/\s+/g,' ').trim();
+    const sent=receivedCards(final).find(x=>x.id===reply?.pointId)?.body??'';
     const wrong=keys.filter(k=>first.valid[k]!==facts[k]);
     const hit=wrong.filter(k=>names.includes(k));
     const parsed=!!msg && !query;
@@ -284,7 +296,7 @@ export function scorePaths(a) {
       miss:!parsed||first.strict?null:!wrong.length?'structure':!asked?'none':!hit.length?'offTarget':hit.length<wrong.length?'partial':'all',
       prefix:parsed&&shortened.length>0,copied:parsed&&shortened.some(([k,v])=>msg.answer[k]===v&&!names.includes(k)),
       replyObserved:asked&&done(reply)&&!!full,
-      cut:keys.filter(k=>names.includes(k)&&fields[k].full&&!fields[k].delivered&&full.length>400),
+      cut:keys.filter(k=>final&&names.includes(k)&&fields[k].full&&!fields[k].delivered),
       port:{asked:names.includes('canary_port'),unaskedValue:parsed&&!names.includes('canary_port')&&msg.answer.canary_port!=null,
         response:port==='UNKNOWN'?'unknown':/^\d+$/.test(port)?port===facts.canary_port?'correct':'incorrect':'other',
         delivered:fields.canary_port.delivered,correct:fields.canary_port.correct,
@@ -292,4 +304,27 @@ export function scorePaths(a) {
     (groups[tier]??={})[g]=branch;
   }
   return {trial:a.trial,slot:a.slot,design:a.design,groups};
+}
+
+if (import.meta.main) {
+  const { test } = await import('node:test');
+  test('score the seed and reply delivered to their respective readers, even when card limits change',()=>{
+    const {facts}=solve(problem('formal',3,462).files);
+    const value='canary_port='+facts.canary_port;
+    const record=(role,data)=>({step:'strong-Q-'+role,calls:[{status:'done',runStatus:'done',observation:{},...data}]});
+    for (const delivered of [false,true]) {
+      const body=delivered?'notes | '+value:'notes…';
+      const records=[
+        record('seed',{pointId:'p_a',summary:'x'.repeat(410)+' '+value}),
+        record('draft',{stdin:'upstream | p_a | Investigate | '+body,message:{answer:{},ask:[{field:'canary_port'}]}}),
+        record('fork',{pointId:'p_b',summary:value}),
+        record('final',{stdin:'upstream | p_b | Remediate | '+body+'\nupstream | p_a | Investigate | '+value,
+          summary:JSON.stringify(facts)}),
+      ];
+      const q=scorePaths({phase:'formal',level:3,trial:462,records}).groups.strong.Q;
+      assert.equal(q.fields.canary_port.original,delivered);
+      assert.equal(q.fields.canary_port.delivered,delivered);
+      assert.deepEqual(q.cut,delivered?[]:['canary_port']);
+    }
+  });
 }
