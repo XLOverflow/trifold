@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - `POST /api/points/:id/answer` now returns `409` when the Point is not waiting for a decision, or when a planned gate still has unfinished inputs. Before, an answer could be recorded twice or on a Point that never asked.
+- A human gate now opens only when all its inputs are done. Before that a worker cannot be started on it (`409`), and it stays out of the Review list and badge, and shows as not due yet on the graph. Editing it no longer opens it early. A question from a worker still opens at once, and no longer disappears when its last input finishes or changes, or when the Goal background changes. If its inputs changed or are unfinished, answering without a rerun keeps the decision but marks the step stale, so later steps stay blocked.
 
 ### Added
 - Goals with auto-advance on recover by themselves: after a rate limit, an overloaded service, a dropped connection, the new 2-hour run time limit (`TRIFOLD_RUN_TIMEOUT_MS`) or a server exit, Codex, AGY and Claude Code Points resume their own session, at most twice in a row. **A server start now checks these Goals and can start billable work.** See [unattended recovery](./docs/agent-playbook.md#unattended-recovery).

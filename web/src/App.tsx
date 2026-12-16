@@ -61,6 +61,7 @@ import {
   useTrifoldEvents,
   type HealthResponse,
 } from './lib/api.ts';
+import { isActiveHumanGate } from '../../shared/human-gate.ts';
 import { computeReadyPointIds, getHarnessShortName, harnessStatusLabel, isPointLive } from './lib/layout.ts';
 import { Sidebar, TrifoldLogo, type GoalEditor } from './components/Sidebar.tsx';
 import { CommandBar } from './components/CommandBar.tsx';
@@ -362,11 +363,11 @@ export function App() {
     () =>
       points.filter(
         (p) =>
-          p.status === 'needs_human' ||
+          isActiveHumanGate(p, pointsById, edges) ||
           p.status === 'stale' ||
           p.status === 'failed',
       ).length,
-    [points],
+    [points, pointsById, edges],
   );
 
   const staleCount = useMemo(
@@ -665,7 +666,9 @@ export function App() {
     try {
       const res = await answerPoint(pointId, body);
       await refreshGraph(selectedGoalId, { silent: true });
-      if (res.staledPointIds.length > 0) {
+      if (res.point.status === 'stale') {
+        pushToast(tr('决定已记录，但本步的输入已变更，后续步骤不会继续。请检查后重跑本步。'), 'warning');
+      } else if (res.staledPointIds.length > 0) {
         pushToast(
           tr('已确认决定，{0} 个下游探索点标为需重算', res.staledPointIds.length),
           'warning',

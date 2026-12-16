@@ -15,7 +15,7 @@ import type {
 import { autoResumeCount, planPointContext } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
 import {
-  getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
+  gateNotDueReason, getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { TargetGoalNotFoundError } from '../core/store.ts';
@@ -667,8 +667,10 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
     const goal = store.getGoal(point.goalId);
     if (!goal) throw new Error('Goal not found');
-    if (goal.remote && !(await this.preflight(goal.remote, [point])).length) {
-      throw new WorkerConflictError('SSH launch cancelled');
+    if (goal.remote) {
+      const notDue = !applyAnswer && gateNotDueReason(store, point);
+      if (notDue) throw new WorkerConflictError(notDue);
+      if (!(await this.preflight(goal.remote, [point])).length) throw new WorkerConflictError('SSH launch cancelled');
     }
     return this.launchPointRun(args, point, goal, applyAnswer, autoResumeOf);
   }
@@ -694,6 +696,8 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (args.refuseNeedsHuman && current.status === 'needs_human') {
       throw new WorkerConflictError('This Point is waiting for a decision. Running it would drop the question');
     }
+    const notDue = applyAnswer ? null : gateNotDueReason(store, current);
+    if (notDue) throw new WorkerConflictError(notDue);
     const { goalId } = current;
     const task = store.getTask(current.taskId);
     if (!task) throw new Error('Task not found');
