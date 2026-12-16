@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, openSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { requireRun } from '../plan/check.mjs';
 import { digest, grade, prepare, question, read, root, save } from './suites.mjs';
 import { clients, execute, schedule, total, usage } from './execute.mjs';
@@ -66,11 +68,39 @@ export function summarize(rows) {
   });
 }
 
-async function run(dir,subject,stub) {
+// One job in its own process: execute() owns the whole environment, so jobs cannot share a process.
+async function job(dir,subject,stub,index) {
+  const {plan,jobs,sha} = outline(dir,subject);
+  const {item,job} = jobs[index], {id,suite,row} = item;
+  if (!stub) requireRun(plan.stage,subject);
+  const out = join(dir,(stub ? 'stub-' : 'real-')+subject,name(item,job));
+  const {refs,cap} = json(join(out,'input.json'));
+  const {q,archive,fingerprint} = prepare(row);
+  assert.equal(fingerprint,item.fingerprint,'Question inputs changed: '+id);
+  const commit = read(join(root,'subjects',subject+'.commit')).trim();
+  const {patch,...result} = await execute({job,archive,q,out,subject,stage:plan.stage,stub,configs:clients(stub),cap});
+  const tokens = total(result.usage);
+  const ratios = Object.fromEntries(Object.entries(refs).map(([h,n]) => [h,tokens == null || n == null ? null : tokens/n]));
+  const record = {sha,stub,subject,commit,id,suite,arm:job.arm,repeat:job.repeat,cap,ratios,...result};
+  write(join(out,'execution.json'),record);
+  const tests = grade(q,patch,out);
+  write(join(out,'row.json'),{...record,tests,score:result.reason || !patch ? 0 : tests.score});
+}
+
+const name = (item,job) => [item.id,job.arm,job.repeat].join('.');
+function outline(dir,subject) {
+  const plan = load(dir);
+  const jobs = plan.cases.flatMap(item => item.jobs.map(job => ({item,job,solo:job.steps.length === 1})))
+    .filter(j => subject === 'main' || !j.solo);
+  return {plan,jobs,sha:read(join(dir,'plan.sha256'))};
+}
+
+async function run(dir,subject,stub,lanes) {
   assert(['main','after'].includes(subject));
   const plan = load(dir);
   const {stage,multiple} = plan;
   if (!stub) requireRun(stage,subject);
+  assert(Number.isInteger(lanes) && lanes >= 1 && lanes <= 24,'--lanes 1 to 24');
   const configs = clients(stub);
   const commit = read(join(root,'subjects',subject+'.commit')).trim();
   assert.match(commit,/^[a-f0-9]{7,40}$/);
@@ -92,38 +122,51 @@ async function run(dir,subject,stub) {
       }
     }
   }
-  const output = subdir(dir,mode+subject);
-  const rows = [];
+  const output = join(dir,mode+subject);
+  mkdirSync(output,{recursive:true});
+  const {jobs} = outline(dir,subject);
+  const path = j => join(output,name(j.item,j.job)), done = j => existsSync(join(path(j),'row.json'));
+  const row = j => json(join(path(j),'row.json'));
   let failures = 0;
-  for (const {id,suite,row,fingerprint,jobs} of plan.cases) {
-    const {q,archive,fingerprint:current} = prepare(row);
-    assert.equal(current,fingerprint,'Question inputs changed: '+id);
-    for (const job of jobs) {
-      const {arm,repeat} = job, solo = job.steps.length === 1;
-      if (subject === 'after' && solo) continue;
-      const refs = {};
-      if (!solo) for (const h of new Set(job.steps.map(s => s.h))) {
-        const r = (subject === 'after' ? baseline : rows).find(r => r.id === id && r.arm === h && r.repeat === repeat);
-        assert(r && r.sha === sha && !r.reason && total(r.usage)>0,'Missing matched solo usage');
-        refs[h] = total(r.usage);
+  // Everything independent runs at once. A token cap needs the matching solo runs first, so only then are there two waves.
+  async function wave(list) {
+    const queue = list.filter(j => !done(j));
+    await Promise.all(Array.from({length:lanes},async () => {
+      while (queue.length && failures < 3) {
+        const j = queue.shift(), {item,job:{arm,repeat,steps}} = j, out = path(j);
+        const refs = {};
+        if (!j.solo) for (const h of new Set(steps.map(s => s.h))) {
+          const solo = jobs.find(k => k.item === item && k.job.arm === h && k.job.repeat === repeat);
+          const r = subject === 'after' ? baseline.find(r => r.id === item.id && r.arm === h && r.repeat === repeat)
+            : done(solo) ? row(solo) : null;
+          refs[h] = r && !r.reason ? total(r.usage) : null;
+        }
+        if (multiple && !j.solo) assert(Object.values(refs).every(n => n > 0),'Missing matched solo usage: '+item.id);
+        mkdirSync(out);
+        write(join(out,'input.json'),{refs,cap:multiple && !j.solo ? Math.floor(multiple*Math.min(...Object.values(refs))) : null});
+        const log = openSync(join(out,'job.log'),'wx');
+        const child = spawn(process.execPath,[import.meta.filename,'job',basename(dir),subject,stub ? '--stub' : '--real',String(jobs.indexOf(j))],
+          {stdio:['ignore',log,log]});
+        const [code] = await once(child,'close');
+        const r = done(j) ? row(j) : null;
+        console.log(item.id,arm,repeat,r ? r.score : 'no result',r ? r.reason ?? '' : 'exit '+code,r && total(r.usage));
+        if (!r || (r.reason && r.reason !== 'over budget')) failures++;
       }
-      const cap = solo || !multiple ? null : Math.floor(multiple*Math.min(...Object.values(refs)));
-      const out = subdir(output,[id,arm,repeat].join('.'));
-      const {patch,...result} = await execute({job,archive,q,out,subject,stage,stub,configs,cap});
-      const tokens = total(result.usage);
-      const ratios = Object.fromEntries(Object.entries(refs).map(([h,n]) => [h,tokens == null ? null : tokens/n]));
-      const record = {sha,stub,subject,commit,id,suite,arm,repeat,cap,ratios,...result};
-      write(join(out,'execution.json'),record);
-      const tests = grade(q,patch,out);
-      const score = result.reason || !patch ? 0 : tests.score;
-      const rowResult = {...record,tests,score};
-      rows.push(rowResult);
-      appendFileSync(join(output,'results.jsonl'),JSON.stringify(rowResult)+'\n');
-      console.log(id,arm,repeat,score,result.reason ?? '',tokens);
-      failures = result.reason && result.reason !== 'over budget' ? failures+1 : 0;
-      assert(failures < 3 && !(solo && result.reason),'Inspect failed calls before continuing');
-    }
+    }));
   }
+  if (multiple) for (const solo of [true,false]) await wave(jobs.filter(j => j.solo === solo));
+  else await wave(jobs);
+  assert(jobs.every(done),'Inspect jobs without row.json, move their folders aside, then run the same command again');
+  const rows = jobs.map(j => {
+    const r = row(j);
+    // Without a cap, ratios are filled in once every solo run is known.
+    if (!j.solo && subject === 'main') for (const h of Object.keys(r.ratios)) {
+      const solo = total(row(jobs.find(k => k.item === j.item && k.job.arm === h && k.job.repeat === r.repeat)).usage);
+      r.ratios[h] = solo && total(r.usage) ? total(r.usage)/solo : null;
+    }
+    return r;
+  });
+  save(join(output,'results.jsonl'),rows.map(r => JSON.stringify(r)+'\n').join(''));
   const countersComplete = rows.every(r => Object.values(r.usage).every(n => n !== null));
   write(join(output,'summary.json'),{sha,stub,subject,commit,countersComplete,
     resultsSha256:digest(read(join(output,'results.jsonl'))),groups:summarize(rows)});
@@ -131,8 +174,8 @@ async function run(dir,subject,stub) {
 }
 
 if (import.meta.main) {
-  const [action,name,param,mode,...extra] = process.argv.slice(2);
-  assert(/^[a-zA-Z0-9][\w-]*$/.test(name ?? '') && !extra.length,'Missing or invalid batch name');
+  const [action,batch,param,mode,extra,...rest] = process.argv.slice(2);
+  assert(/^[a-zA-Z0-9][\w-]*$/.test(batch ?? '') && !rest.length && (extra === undefined || /^\d+$/.test(extra)),'Missing or invalid batch name');
   const real = mode === '--real';
   if (real) assert(!process.env.TRIFOLD_POINT_ID && !process.env.TRIFOLD_RUN_ID,'Operator only');
   for (const k of Object.keys(process.env)) if (k.startsWith('TRIFOLD_')) delete process.env[k];
@@ -140,8 +183,10 @@ if (import.meta.main) {
   if (action === 'freeze' && param && !mode) {
     const plan = design(json(param));
     mkdirSync(parent,{recursive:true});
-    freeze(subdir(parent,name),plan);
+    freeze(subdir(parent,batch),plan);
   } else if (action === 'run' && (real || mode === '--stub')) {
-    await run(join(parent,name),param,!real);
-  } else throw Error('freeze BATCH selection.json | run BATCH main|after --stub|--real');
+    await run(join(parent,batch),param,!real,Number(extra ?? 12));
+  } else if (action === 'job' && extra) {
+    await job(join(parent,batch),param,!real,Number(extra));
+  } else throw Error('freeze BATCH selection.json | run BATCH main|after --stub|--real [jobs at once, default 12]');
 }
