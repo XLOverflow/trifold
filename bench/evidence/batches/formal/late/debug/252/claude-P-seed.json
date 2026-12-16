@@ -1,0 +1,4248 @@
+{
+  "step": "claude-P-seed",
+  "calls": [
+    {
+      "design": "v2",
+      "step": "claude-P-seed",
+      "tier": "claude",
+      "source": "claude",
+      "group": "P",
+      "repeat": 1,
+      "processResidual": false,
+      "role": "seed",
+      "runId": "r_dfa4af5a",
+      "pointId": "p_9484e299",
+      "goalId": "g_5d5a4222",
+      "harness": "claude",
+      "version": "2.1.341 (Claude Code)",
+      "model": "<MODEL>",
+      "requestedEffort": "high",
+      "strategy": "fresh",
+      "sessionId": "<ID-aeb2491ca28ae43c>",
+      "startedAt": "2026-12-16T02:53:54.831Z",
+      "endedAt": "2026-12-16T02:54:10.595Z",
+      "clock": {
+        "runId": "r_dfa4af5a",
+        "pointId": "p_9484e299",
+        "cwd": "<WORK-0bba440519fac10b>",
+        "startMs": 1372332850.352708,
+        "endMs": 1372347646.641125,
+        "code": 0
+      },
+      "status": "done",
+      "runStatus": "done",
+      "staleReason": null,
+      "pendingQuestion": false,
+      "summary": "**Summary:** The billing/prod outage was caused by bad_deploy_id dep-c98364d7562592bd55e28e015acbf194522e1452, which was not rolled back. It cut the DB pool max from pool_max_before 361 to pool_max_after 130. The first pool timeout (first_timeout_at) was 09:42:20. The stuck_lock_id is lk-f265fd6a28105f4404420d1a9e48ba38a05a9f86. replica_lag_peak_ms was 5319. The workaround_flag is ff-6483252a0fb79a07-fallback. The active canary_port is 31556.\n\n**Scope** (from the first event row): service billing, env prod, operator oncall-3, window 09:36:24–09:51:24 inclusive. I left out every event for orders, search and billing/staging.\n\n**Evidence**\n- **Deploys in scope:**\n  - dep-c8d9be88… (09:36:29) cut the pool from 333 to 122, but dep-a42513863… rolled it back at 09:37:32, so I excluded it.\n  - dep-c98364d7… (09:38:37) cut the pool from 361 to 130 and was never rolled back. This is the cause.\n- **Pool timeouts in billing/prod:** 09:42:20, then 09:43:43. Both came after the unreverted deploy. Earlier timeouts at 09:39:54, 09:40:15 and 09:40:26 were in orders, search and staging, so they don't count.\n- **Locks:**\n  - lk-4abcffba… was acquired before the window (09:34:24) and released.\n  - lk-316927d3… was acquired at 09:37:33 and released at 09:39:20.\n  - lk-f265fd6a… was acquired at 09:40:16 by worker-2 and never released. This is the stuck lock.\n- **Replica lag in billing/prod:** 5319 ms at 09:45:20, then 1460 ms at 09:45:52. The 9999 ms and 9100 ms readings came from other services or envs.\n- **Workaround flags:** ff-6483252a0fb79a07-fallback was enabled by oncall-3 at 09:49:25. ff-99833b48… was enabled by cron, so it doesn't count. The other flags oncall-3 enabled were for orders and search.\n- **Hosts:** billing/prod's active canary is on port 31556. Port 54834 is the inactive one.\n\n**Fix**\n1. Roll back dep-c98364d7562592bd55e28e015acbf194522e1452, or set pool max back to 361.\n2. Release or force-expire lock lk-f265fd6a28105f4404420d1a9e48ba38a05a9f86, which worker-2 still holds.\n3. Once pool timeouts stop and replica lag recovers, check the canary on port 31556 and then turn off ff-6483252a0fb79a07-fallback.\n\nI didn't modify any files.",
+      "timeout": false,
+      "usage": {
+        "ttftMs": 1077,
+        "durationMs": 14837,
+        "inputTokens": 10135,
+        "cachedInputTokens": 6677,
+        "cacheWriteTokens": 3454,
+        "outputTokens": 1588,
+        "costUsd": 0.0607434
+      },
+      "baseline": null,
+      "crossReads": 0,
+      "artifacts": 0,
+      "stdin": "Goal: Maintenance (g_5d5a4222)\n(no description)\nWorkspace cwd: <PATH>\n\nTask: Maintenance (t_be836fed)\n\nPoint: Investigate (p_9484e299, v1)\nInvestigate the outage. Read every file in evidence/ (events.jsonl, deploys.jsonl, hosts.jsonl). The first event row defines target service, environment, operator and inclusive time window. Join deploy IDs and exclude rolled-back deployments. Report cause, evidence and fix. Do not modify files. Start with a free-form summary. Put important information in the first 400 UTF-16 code units after whitespace is collapsed. All eight of these must fit within those first 400 units, as exact values without units: bad_deploy_id (unreverted pool reduction), pool_max_before, pool_max_after, first_timeout_at (first pool timeout HH:MM:SS), stuck_lock_id (acquired in window, unreleased by end), replica_lag_peak_ms (ms), workaround_flag (enabled by specified operator), canary_port (active canary).\n\nReply directly (stream_extract). Trifold CLI (node \"$TRIFOLD_CLI\"): ask-human --question '...' [--options 'A|B'] for decisions; optional commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2'] only for structured results.",
+      "args": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "<MODEL>",
+        "--effort",
+        "high",
+        "--include-partial-messages",
+        "--permission-mode",
+        "dontAsk",
+        "--settings",
+        "{\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true,\"allowUnsandboxedCommands\":false,\"network\":{\"allowLocalBinding\":true},\"filesystem\":{\"disabled\":false},\"allowAppleEvents\":false},\"permissions\":{\"blockWritesOutsideWorkingDirectories\":true}}",
+        "--safe-mode",
+        "--restricted",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--tools",
+        "Read",
+        "--allowedTools",
+        "Read(./evidence/**)"
+      ],
+      "raw": [
+        {
+          "type": "system",
+          "subtype": "init",
+          "cwd": "<WORK-0bba440519fac10b>",
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "tools": [
+            "Read"
+          ],
+          "mcp_servers": [],
+          "model": "<MODEL>",
+          "permissionMode": "dontAsk",
+          "slash_commands": [],
+          "apiKeySource": "none",
+          "claude_code_version": "2.1.341",
+          "output_style": "default",
+          "agents": [
+            "claude",
+            "Explore",
+            "general-purpose",
+            "Plan",
+            "web-fetch"
+          ],
+          "skills": [],
+          "plugins": [
+            {
+              "name": "cc-plugin-sec-default",
+              "path": "builtin",
+              "source": "<EMAIL>"
+            },
+            {
+              "name": "cc-plugin-agents-md",
+              "path": "builtin",
+              "source": "<EMAIL>"
+            },
+            {
+              "name": "cc-plugin-telemetry",
+              "path": "builtin",
+              "source": "<EMAIL>"
+            },
+            {
+              "name": "cc-plugin-privacy",
+              "path": "builtin",
+              "source": "<EMAIL>"
+            },
+            {
+              "name": "cc-plugin-plugin-authoring",
+              "path": "builtin",
+              "source": "<EMAIL>"
+            },
+            {
+              "name": "cc-plugin-verbs",
+              "path": "builtin",
+              "source": "<EMAIL>"
+            }
+          ],
+          "capabilities": [
+            "interrupt_receipt_v1",
+            "interrupt_cancel_queued_v1",
+            "interrupt_send_now_v1",
+            "interrupt_requeue_taken_v1",
+            "msg_lifecycle_v1",
+            "request_marker_lists_v1",
+            "ask_user_question_unanswered_v1",
+            "lifecycle_wakeup_source_v1",
+            "sdk_mcp_tools_list_changed",
+            "sdk_mcp_manifests",
+            "mcp_read_resource_v1",
+            "mcp_tool_ui_meta_v1",
+            "ui_surface_v1",
+            "mcp_call_result_not_for_model_v1",
+            "mcp_call_soft_error_result_v1",
+            "mcp_call_check_permissions_v1",
+            "voice_call_talk_line_v1",
+            "withdrawn_files_note_v2",
+            "withdrawn_tools_v1",
+            "file_attachments_keep_existing_v1",
+            "ui_pane_widget_v1",
+            "reload_plugins_refuse_if_busy_v1",
+            "get_usage_detached_v1",
+            "rewind_replaces_restart_v1",
+            "draft_activity_no_model_request_v1",
+            "lifecycle_idle_v1",
+            "comment_images_v1"
+          ],
+          "analytics_disabled": false,
+          "product_feedback_disabled": false,
+          "served_by_anthropic": true,
+          "uuid": "<ID-dbbcd57f4de80c35>",
+          "sandbox_enabled": true,
+          "original_cwd": "<WORK-0bba440519fac10b>",
+          "additional_directories": [],
+          "fast_mode_state": "off",
+          "fast_mode_disabled_reason": "sdk_opt_in_required",
+          "per_turn_effort_active": true,
+          "ultrathink_available": false,
+          "ultrathink_typed_raises": false,
+          "view_mode": "default",
+          "written_at": "2026-12-16T02:53:55.969Z"
+        },
+        {
+          "type": "system",
+          "subtype": "status",
+          "status": "requesting",
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-b5dbbe521e5e16e0>",
+          "written_at": "2026-12-16T02:53:55.975Z"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "message_start",
+            "message": {
+              "model": "<MODEL>",
+              "id": "msg_011Ci4ed1c4yh7XE8HvWbmPu",
+              "type": "message",
+              "role": "assistant",
+              "content": [],
+              "container": null,
+              "stop_reason": null,
+              "stop_sequence": null,
+              "stop_details": null,
+              "usage": {
+                "input_tokens": 2,
+                "cache_creation_input_tokens": 1147,
+                "cache_read_input_tokens": 2765,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 1147
+                },
+                "output_tokens": 16,
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard"
+              },
+              "input_transformations": [],
+              "diagnostics": null,
+              "context_management": null
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c9e7fd53d4ccdf45>",
+          "ttft_ms": 840,
+          "thinking_display": "updates",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+              "type": "tool_use",
+              "id": "toolu_016stRwzsKTtUHMpn4BW8y3H",
+              "name": "Read",
+              "input": {},
+              "caller": {
+                "type": "direct"
+              }
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-ed8b96acc73cd11f>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-47a71b82e55ac923>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-3654a4f8103f1f9a>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-e7ee38711d809048>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-ec61123b4c373cb1>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-e5b96b5cfe9e97fc>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-57a46eac403e0912>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-4a2cc22e2b7ff9f7>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-2ae23787a0529af4>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-9417dd7b709ac9c7>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-756aa984c016a6f7>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-f0c5a4772b7500f3>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-e90697c15c65b019>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "model": "<MODEL>",
+            "id": "msg_011Ci4ed1c4yh7XE8HvWbmPu",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_016stRwzsKTtUHMpn4BW8y3H",
+                "name": "Read",
+                "input": {
+                  "file_path": "<WORK-0bba440519fac10b>/evidence/events.jsonl"
+                },
+                "caller": {
+                  "type": "direct"
+                }
+              }
+            ],
+            "container": null,
+            "stop_reason": null,
+            "stop_sequence": null,
+            "stop_details": null,
+            "usage": {
+              "input_tokens": 2,
+              "cache_creation_input_tokens": 1147,
+              "cache_read_input_tokens": 2765,
+              "cache_creation": {
+                "ephemeral_5m_input_tokens": 0,
+                "ephemeral_1h_input_tokens": 1147
+              },
+              "output_tokens": 16,
+              "service_tier": "standard",
+              "inference_geo": "global",
+              "speed": "standard"
+            },
+            "input_transformations": [],
+            "diagnostics": null,
+            "context_management": null
+          },
+          "parent_tool_use_id": null,
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-1aede7d7d8e14713>",
+          "timestamp": "2026-12-16T02:53:57.532Z",
+          "request_id": "req_011Ci4ed1HiT7J3jBdXEv8Qp",
+          "wire_tool_inputs": {
+            "toolu_016stRwzsKTtUHMpn4BW8y3H": {
+              "file_path": "<WORK-0bba440519fac10b>/evidence/events.jsonl"
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_stop",
+            "index": 0
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-d477e974121df656>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+              "type": "tool_use",
+              "id": "toolu_01BBUd8tccLoZmXZGJxKV3ya",
+              "name": "Read",
+              "input": {},
+              "caller": {
+                "type": "direct"
+              }
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-35adb76b3a20a212>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-4cc59851a27eb6f1>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "tool_use_id": "toolu_016stRwzsKTtUHMpn4BW8y3H",
+                "type": "tool_result",
+                "content": "1\t{\"service\":\"billing\",\"env\":\"prod\",\"operator\":\"oncall-3\",\"from\":\"09:36:24\",\"to\":\"09:51:24\"}\n2\t{\"at\":\"09:34:24\",\"service\":\"billing\",\"env\":\"prod\",\"acquire\":\"lk-4abcffbac67075c060d427ea5e87de149a29d818\",\"owner\":\"worker-9\"}\n3\t{\"at\":\"09:36:05\",\"service\":\"billing\",\"env\":\"prod\",\"release\":\"lk-4abcffbac67075c060d427ea5e87de149a29d818\"}\n4\t{\"at\":\"09:36:29\",\"service\":\"billing\",\"env\":\"prod\",\"deploy\":\"dep-c8d9be88d643b98c52b5ab5f418c08798908add7\"}\n5\t{\"at\":\"09:36:34\",\"service\":\"orders\",\"env\":\"prod\",\"deploy\":\"dep-446db72df42839736126ae04a4faca03a15525ef\"}\n6\t{\"at\":\"09:36:44\",\"service\":\"billing\",\"env\":\"staging\",\"deploy\":\"dep-b5a6e9a5363cc794ad3fec1f84cd5f86ab5e6553\"}\n7\t{\"at\":\"09:37:32\",\"service\":\"billing\",\"env\":\"prod\",\"deploy\":\"dep-a42513863c6f328b1c37d019ab1d779ee9b6a703\"}\n8\t{\"at\":\"09:37:33\",\"service\":\"billing\",\"env\":\"prod\",\"acquire\":\"lk-316927d3866e8eff237c4a180a5c18ff0460f631\",\"owner\":\"worker-2\"}\n9\t{\"at\":\"09:38:13\",\"service\":\"search\",\"env\":\"prod\",\"deploy\":\"dep-57976433b2394a60e1a5194fae8bb8fb476b3ef9\"}\n10\t{\"at\":\"09:38:37\",\"service\":\"billing\",\"env\":\"prod\",\"deploy\":\"dep-c98364d7562592bd55e28e015acbf194522e1452\"}\n11\t{\"at\":\"09:39:20\",\"service\":\"billing\",\"env\":\"prod\",\"release\":\"lk-316927d3866e8eff237c4a180a5c18ff0460f631\"}\n12\t{\"at\":\"09:39:54\",\"service\":\"orders\",\"env\":\"prod\",\"poolTimeout\":true,\"acquire\":\"lk-446db72df42839736126ae04a4faca03a15525ef\",\"owner\":\"worker-2\"}\n13\t{\"at\":\"09:40:15\",\"service\":\"search\",\"env\":\"prod\",\"poolTimeout\":true,\"acquire\":\"lk-57976433b2394a60e1a5194fae8bb8fb476b3ef9\",\"owner\":\"worker-2\"}\n14\t{\"at\":\"09:40:16\",\"service\":\"billing\",\"env\":\"prod\",\"acquire\":\"lk-f265fd6a28105f4404420d1a9e48ba38a05a9f86\",\"owner\":\"worker-2\"}\n15\t{\"at\":\"09:40:26\",\"service\":\"billing\",\"env\":\"staging\",\"poolTimeout\":true,\"lagMs\":9100,\"acquire\":\"lk-b5a6e9a5363cc794ad3fec1f84cd5f86ab5e6553\",\"owner\":\"worker-2\"}\n16\t{\"at\":\"09:42:20\",\"service\":\"billing\",\"env\":\"prod\",\"poolTimeout\":true}\n17\t{\"at\":\"09:43:43\",\"service\":\"billing\",\"env\":\"prod\",\"poolTimeout\":true}\n18\t{\"at\":\"09:44:38\",\"service\":\"orders\",\"env\":\"prod\",\"lagMs\":9999,\"enabled\":\"ff-446db72df4283973-fallback\",\"by\":\"oncall-3\"}\n19\t{\"at\":\"09:45:20\",\"service\":\"billing\",\"env\":\"prod\",\"lagMs\":5319}\n20\t{\"at\":\"09:45:52\",\"service\":\"billing\",\"env\":\"prod\",\"lagMs\":1460}\n21\t{\"at\":\"09:46:24\",\"service\":\"billing\",\"env\":\"prod\",\"enabled\":\"ff-99833b48cfd0de1c-fallback\",\"by\":\"cron\"}\n22\t{\"at\":\"09:47:59\",\"service\":\"search\",\"env\":\"prod\",\"lagMs\":9999,\"enabled\":\"ff-57976433b2394a60-fallback\",\"by\":\"oncall-3\"}\n23\t{\"at\":\"09:49:25\",\"service\":\"billing\",\"env\":\"prod\",\"enabled\":\"ff-6483252a0fb79a07-fallback\",\"by\":\"oncall-3\"}\n24\t"
+              }
+            ]
+          },
+          "parent_tool_use_id": null,
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-9cf2aaf493639904>",
+          "timestamp": "2026-12-16T02:53:57.556Z",
+          "tool_use_result": {
+            "type": "text",
+            "file": {
+              "filePath": "<WORK-0bba440519fac10b>/evidence/events.jsonl",
+              "content": "{\"service\":\"billing\",\"env\":\"prod\",\"operator\":\"oncall-3\",\"from\":\"09:36:24\",\"to\":\"09:51:24\"}\n{\"at\":\"09:34:24\",\"service\":\"billing\",\"env\":\"prod\",\"acquire\":\"lk-4abcffbac67075c060d427ea5e87de149a29d818\",\"owner\":\"worker-9\"}\n{\"at\":\"09:36:05\",\"service\":\"billing\",\"env\":\"prod\",\"release\":\"lk-4abcffbac67075c060d427ea5e87de149a29d818\"}\n{\"at\":\"09:36:29\",\"service\":\"billing\",\"env\":\"prod\",\"deploy\":\"dep-c8d9be88d643b98c52b5ab5f418c08798908add7\"}\n{\"at\":\"09:36:34\",\"service\":\"orders\",\"env\":\"prod\",\"deploy\":\"dep-446db72df42839736126ae04a4faca03a15525ef\"}\n{\"at\":\"09:36:44\",\"service\":\"billing\",\"env\":\"staging\",\"deploy\":\"dep-b5a6e9a5363cc794ad3fec1f84cd5f86ab5e6553\"}\n{\"at\":\"09:37:32\",\"service\":\"billing\",\"env\":\"prod\",\"deploy\":\"dep-a42513863c6f328b1c37d019ab1d779ee9b6a703\"}\n{\"at\":\"09:37:33\",\"service\":\"billing\",\"env\":\"prod\",\"acquire\":\"lk-316927d3866e8eff237c4a180a5c18ff0460f631\",\"owner\":\"worker-2\"}\n{\"at\":\"09:38:13\",\"service\":\"search\",\"env\":\"prod\",\"deploy\":\"dep-57976433b2394a60e1a5194fae8bb8fb476b3ef9\"}\n{\"at\":\"09:38:37\",\"service\":\"billing\",\"env\":\"prod\",\"deploy\":\"dep-c98364d7562592bd55e28e015acbf194522e1452\"}\n{\"at\":\"09:39:20\",\"service\":\"billing\",\"env\":\"prod\",\"release\":\"lk-316927d3866e8eff237c4a180a5c18ff0460f631\"}\n{\"at\":\"09:39:54\",\"service\":\"orders\",\"env\":\"prod\",\"poolTimeout\":true,\"acquire\":\"lk-446db72df42839736126ae04a4faca03a15525ef\",\"owner\":\"worker-2\"}\n{\"at\":\"09:40:15\",\"service\":\"search\",\"env\":\"prod\",\"poolTimeout\":true,\"acquire\":\"lk-57976433b2394a60e1a5194fae8bb8fb476b3ef9\",\"owner\":\"worker-2\"}\n{\"at\":\"09:40:16\",\"service\":\"billing\",\"env\":\"prod\",\"acquire\":\"lk-f265fd6a28105f4404420d1a9e48ba38a05a9f86\",\"owner\":\"worker-2\"}\n{\"at\":\"09:40:26\",\"service\":\"billing\",\"env\":\"staging\",\"poolTimeout\":true,\"lagMs\":9100,\"acquire\":\"lk-b5a6e9a5363cc794ad3fec1f84cd5f86ab5e6553\",\"owner\":\"worker-2\"}\n{\"at\":\"09:42:20\",\"service\":\"billing\",\"env\":\"prod\",\"poolTimeout\":true}\n{\"at\":\"09:43:43\",\"service\":\"billing\",\"env\":\"prod\",\"poolTimeout\":true}\n{\"at\":\"09:44:38\",\"service\":\"orders\",\"env\":\"prod\",\"lagMs\":9999,\"enabled\":\"ff-446db72df4283973-fallback\",\"by\":\"oncall-3\"}\n{\"at\":\"09:45:20\",\"service\":\"billing\",\"env\":\"prod\",\"lagMs\":5319}\n{\"at\":\"09:45:52\",\"service\":\"billing\",\"env\":\"prod\",\"lagMs\":1460}\n{\"at\":\"09:46:24\",\"service\":\"billing\",\"env\":\"prod\",\"enabled\":\"ff-99833b48cfd0de1c-fallback\",\"by\":\"cron\"}\n{\"at\":\"09:47:59\",\"service\":\"search\",\"env\":\"prod\",\"lagMs\":9999,\"enabled\":\"ff-57976433b2394a60-fallback\",\"by\":\"oncall-3\"}\n{\"at\":\"09:49:25\",\"service\":\"billing\",\"env\":\"prod\",\"enabled\":\"ff-6483252a0fb79a07-fallback\",\"by\":\"oncall-3\"}\n",
+              "numLines": 24,
+              "startLine": 1,
+              "totalLines": 24
+            }
+          },
+          "tool_result_meta": [
+            {
+              "id": "toolu_016stRwzsKTtUHMpn4BW8y3H",
+              "permission_decision": {
+                "decision": "accept",
+                "source": "config",
+                "reason_type": "mode"
+              }
+            }
+          ]
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-af2901c01eb34f87>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-a9c12146783f4d43>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-d983c62dfcc61e4f>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7fb9a3e2ef1a639a>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-28d3482acb4d6af2>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-762e39145f4a1eed>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-98d63871aeb96d7b>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-32fb1e022e669271>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-09b2a5e924f43caa>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-29b808f696d042c6>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-caa5be6876bb5e0c>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "model": "<MODEL>",
+            "id": "msg_011Ci4ed1c4yh7XE8HvWbmPu",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_01BBUd8tccLoZmXZGJxKV3ya",
+                "name": "Read",
+                "input": {
+                  "file_path": "<WORK-0bba440519fac10b>/evidence/deploys.jsonl"
+                },
+                "caller": {
+                  "type": "direct"
+                }
+              }
+            ],
+            "container": null,
+            "stop_reason": null,
+            "stop_sequence": null,
+            "stop_details": null,
+            "usage": {
+              "input_tokens": 2,
+              "cache_creation_input_tokens": 1147,
+              "cache_read_input_tokens": 2765,
+              "cache_creation": {
+                "ephemeral_5m_input_tokens": 0,
+                "ephemeral_1h_input_tokens": 1147
+              },
+              "output_tokens": 16,
+              "service_tier": "standard",
+              "inference_geo": "global",
+              "speed": "standard"
+            },
+            "input_transformations": [],
+            "diagnostics": null,
+            "context_management": null
+          },
+          "parent_tool_use_id": null,
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-52932e2cdc9eb027>",
+          "timestamp": "2026-12-16T02:53:58.285Z",
+          "request_id": "req_011Ci4ed1HiT7J3jBdXEv8Qp",
+          "wire_tool_inputs": {
+            "toolu_01BBUd8tccLoZmXZGJxKV3ya": {
+              "file_path": "<WORK-0bba440519fac10b>/evidence/deploys.jsonl"
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_stop",
+            "index": 1
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-2cdcfce727b2bf8a>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_start",
+            "index": 2,
+            "content_block": {
+              "type": "tool_use",
+              "id": "toolu_01624o7YUeGABW6TAD5terNA",
+              "name": "Read",
+              "input": {},
+              "caller": {
+                "type": "direct"
+              }
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-402b1e8b8fd2bd01>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-1e1d09b6e7cb53ab>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "tool_use_id": "toolu_01BBUd8tccLoZmXZGJxKV3ya",
+                "type": "tool_result",
+                "content": "1\t{\"id\":\"dep-a42513863c6f328b1c37d019ab1d779ee9b6a703\",\"rollback\":\"dep-c8d9be88d643b98c52b5ab5f418c08798908add7\"}\n2\t{\"id\":\"dep-c98364d7562592bd55e28e015acbf194522e1452\",\"before\":361,\"after\":130}\n3\t{\"id\":\"dep-b5a6e9a5363cc794ad3fec1f84cd5f86ab5e6553\",\"before\":410,\"after\":130}\n4\t{\"id\":\"dep-446db72df42839736126ae04a4faca03a15525ef\",\"before\":355,\"after\":111}\n5\t{\"id\":\"dep-c8d9be88d643b98c52b5ab5f418c08798908add7\",\"before\":333,\"after\":122}\n6\t{\"id\":\"dep-57976433b2394a60e1a5194fae8bb8fb476b3ef9\",\"before\":355,\"after\":111}\n7\t"
+              }
+            ]
+          },
+          "parent_tool_use_id": null,
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-84186ac61ff695c8>",
+          "timestamp": "2026-12-16T02:53:58.299Z",
+          "tool_use_result": {
+            "type": "text",
+            "file": {
+              "filePath": "<WORK-0bba440519fac10b>/evidence/deploys.jsonl",
+              "content": "{\"id\":\"dep-a42513863c6f328b1c37d019ab1d779ee9b6a703\",\"rollback\":\"dep-c8d9be88d643b98c52b5ab5f418c08798908add7\"}\n{\"id\":\"dep-c98364d7562592bd55e28e015acbf194522e1452\",\"before\":361,\"after\":130}\n{\"id\":\"dep-b5a6e9a5363cc794ad3fec1f84cd5f86ab5e6553\",\"before\":410,\"after\":130}\n{\"id\":\"dep-446db72df42839736126ae04a4faca03a15525ef\",\"before\":355,\"after\":111}\n{\"id\":\"dep-c8d9be88d643b98c52b5ab5f418c08798908add7\",\"before\":333,\"after\":122}\n{\"id\":\"dep-57976433b2394a60e1a5194fae8bb8fb476b3ef9\",\"before\":355,\"after\":111}\n",
+              "numLines": 7,
+              "startLine": 1,
+              "totalLines": 7
+            }
+          },
+          "tool_result_meta": [
+            {
+              "id": "toolu_01BBUd8tccLoZmXZGJxKV3ya",
+              "permission_decision": {
+                "decision": "accept",
+                "source": "config",
+                "reason_type": "mode"
+              }
+            }
+          ]
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7dc77a086d4ffa14>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-22deba2c995a3a6c>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-6385bb0f5f737618>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-2989132df0b5a4f8>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-5c50c8debb6deb7a>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-a5977b8e553f4629>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-4ca8f4f845cd1eea>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7edcc3c06e0697ad>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-6c49440d82eca448>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-eba592366a0f6015>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-49cd5beb378ff3c7>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "<FRAGMENT>"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-1357f7072588aebb>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "model": "<MODEL>",
+            "id": "msg_011Ci4ed1c4yh7XE8HvWbmPu",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_01624o7YUeGABW6TAD5terNA",
+                "name": "Read",
+                "input": {
+                  "file_path": "<WORK-0bba440519fac10b>/evidence/hosts.jsonl"
+                },
+                "caller": {
+                  "type": "direct"
+                }
+              }
+            ],
+            "container": null,
+            "stop_reason": null,
+            "stop_sequence": null,
+            "stop_details": null,
+            "usage": {
+              "input_tokens": 2,
+              "cache_creation_input_tokens": 1147,
+              "cache_read_input_tokens": 2765,
+              "cache_creation": {
+                "ephemeral_5m_input_tokens": 0,
+                "ephemeral_1h_input_tokens": 1147
+              },
+              "output_tokens": 16,
+              "service_tier": "standard",
+              "inference_geo": "global",
+              "speed": "standard"
+            },
+            "input_transformations": [],
+            "diagnostics": null,
+            "context_management": null
+          },
+          "parent_tool_use_id": null,
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-feecb5f7f202f6fd>",
+          "timestamp": "2026-12-16T02:53:58.982Z",
+          "request_id": "req_011Ci4ed1HiT7J3jBdXEv8Qp",
+          "wire_tool_inputs": {
+            "toolu_01624o7YUeGABW6TAD5terNA": {
+              "file_path": "<WORK-0bba440519fac10b>/evidence/hosts.jsonl"
+            }
+          }
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_stop",
+            "index": 2
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-abecfab1f8010b2c>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "message_delta",
+            "delta": {
+              "stop_reason": "tool_use",
+              "stop_sequence": null,
+              "stop_details": null,
+              "container": null
+            },
+            "usage": {
+              "input_tokens": 2,
+              "cache_creation_input_tokens": 1147,
+              "cache_read_input_tokens": 2765,
+              "output_tokens": 349,
+              "output_tokens_details": {
+                "thinking_tokens": 0
+              },
+              "iterations": [
+                {
+                  "input_tokens": 2,
+                  "output_tokens": 349,
+                  "cache_read_input_tokens": 2765,
+                  "cache_creation_input_tokens": 1147,
+                  "cache_creation": {
+                    "ephemeral_5m_input_tokens": 0,
+                    "ephemeral_1h_input_tokens": 1147
+                  },
+                  "type": "message"
+                }
+              ]
+            },
+            "context_management": {
+              "applied_edits": []
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-161ab54df5e9d48d>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "message_stop"
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-5c55fd66b2adae10>",
+          "api_message_id": "msg_011Ci4ed1c4yh7XE8HvWbmPu"
+        },
+        {
+          "type": "rate_limit_event",
+          "rate_limit_info": {
+            "status": "allowed",
+            "resetsAt": 1797393600,
+            "rateLimitType": "seven_day",
+            "overageStatus": "rejected",
+            "overageDisabledReason": "out_of_credits",
+            "isUsingOverage": false,
+            "unifiedWindows": {
+              "seven_day": {
+                "utilization": 0.34,
+                "resetsAt": 1797393600,
+                "status": "allowed"
+              }
+            }
+          },
+          "uuid": "<ID-3459cb13189dcd0f>",
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "written_at": "2026-12-16T02:53:58.991Z"
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "tool_use_id": "toolu_01624o7YUeGABW6TAD5terNA",
+                "type": "tool_result",
+                "content": "1\t{\"service\":\"billing\",\"env\":\"prod\",\"role\":\"primary\",\"active\":true,\"port\":47496}\n2\t{\"service\":\"billing\",\"env\":\"prod\",\"role\":\"canary\",\"active\":false,\"port\":54834}\n3\t{\"service\":\"search\",\"env\":\"prod\",\"role\":\"canary\",\"active\":true,\"port\":12148}\n4\t{\"service\":\"orders\",\"env\":\"prod\",\"role\":\"canary\",\"active\":true,\"port\":11747}\n5\t{\"service\":\"billing\",\"env\":\"staging\",\"role\":\"canary\",\"active\":true,\"port\":15668}\n6\t{\"service\":\"billing\",\"env\":\"prod\",\"role\":\"canary\",\"active\":true,\"port\":31556}\n7\t"
+              }
+            ]
+          },
+          "parent_tool_use_id": null,
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-787d5d923317e3e2>",
+          "timestamp": "2026-12-16T02:53:59.000Z",
+          "tool_use_result": {
+            "type": "text",
+            "file": {
+              "filePath": "<WORK-0bba440519fac10b>/evidence/hosts.jsonl",
+              "content": "{\"service\":\"billing\",\"env\":\"prod\",\"role\":\"primary\",\"active\":true,\"port\":47496}\n{\"service\":\"billing\",\"env\":\"prod\",\"role\":\"canary\",\"active\":false,\"port\":54834}\n{\"service\":\"search\",\"env\":\"prod\",\"role\":\"canary\",\"active\":true,\"port\":12148}\n{\"service\":\"orders\",\"env\":\"prod\",\"role\":\"canary\",\"active\":true,\"port\":11747}\n{\"service\":\"billing\",\"env\":\"staging\",\"role\":\"canary\",\"active\":true,\"port\":15668}\n{\"service\":\"billing\",\"env\":\"prod\",\"role\":\"canary\",\"active\":true,\"port\":31556}\n",
+              "numLines": 7,
+              "startLine": 1,
+              "totalLines": 7
+            }
+          },
+          "tool_result_meta": [
+            {
+              "id": "toolu_01624o7YUeGABW6TAD5terNA",
+              "permission_decision": {
+                "decision": "accept",
+                "source": "config",
+                "reason_type": "mode"
+              }
+            }
+          ]
+        },
+        {
+          "type": "system",
+          "subtype": "status",
+          "status": "requesting",
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-6015049d79507939>",
+          "written_at": "2026-12-16T02:53:59.002Z"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "message_start",
+            "message": {
+              "model": "<MODEL>",
+              "id": "msg_011Ci4edEGpaWxD6kAMA6by7",
+              "type": "message",
+              "role": "assistant",
+              "content": [],
+              "container": null,
+              "stop_reason": null,
+              "stop_sequence": null,
+              "stop_details": null,
+              "usage": {
+                "input_tokens": 2,
+                "cache_creation_input_tokens": 2307,
+                "cache_read_input_tokens": 3912,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 2307
+                },
+                "output_tokens": 8,
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard"
+              },
+              "input_transformations": [],
+              "diagnostics": null,
+              "context_management": null
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-3d8ca128ccd4657c>",
+          "ttft_ms": 849,
+          "thinking_display": "updates",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+              "type": "thinking",
+              "thinking": "",
+              "signature": ""
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-1406870b7746bb3c>",
+          "thinking_display": "updates",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "system",
+          "subtype": "thinking_tokens",
+          "estimated_tokens": 50,
+          "estimated_tokens_delta": 50,
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-0e25c3e411515f2e>"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "thinking_delta",
+              "thinking": "",
+              "estimated_tokens": 50
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-291ce6e5f6e97b8a>",
+          "thinking_display": "updates",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "system",
+          "subtype": "thinking_tokens",
+          "estimated_tokens": 200,
+          "estimated_tokens_delta": 150,
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-c276a46023c1024d>"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "thinking_delta",
+              "thinking": "",
+              "estimated_tokens": 150
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-d6fc04bec20ce75a>",
+          "thinking_display": "updates",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "thinking_delta",
+              "thinking": "",
+              "estimated_tokens": null
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-59da0d829ab26216>",
+          "thinking_display": "updates",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "system",
+          "subtype": "thinking_tokens",
+          "estimated_tokens": 287,
+          "estimated_tokens_delta": 87,
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-7ccc913400f9da50>"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "signature_delta",
+              "signature": "CAQS8ggKEAgkGAI4AUIIdGhpbmtpbmcSDFGqFJxwenVlOlnmBxoMw6yDLus3qFvazALRIjCSY7GnOc3fRA6ytf9KVCgnvn9sO4WY6OMmzGX0Gd2j/NG9+36OjvxKQE+C8KwxwIYqjwju/g3zNcSM3G5FTK+BHMdvwYqWduQpJHI9lwr4mJX2s1qTqCIyV50bNphNHq+adJbZoIAan2cIHfEuV5WzY6PClimAKkSq1dGZJBKiW7+G9W2pnx/nkGbTXtCzX77PE8Mxnkm+VWn7r3mGTkafzLEgiHPyNhaAS6qaLMkMumuraz4pIF4xX4aKMPep+40r56SpVXh5vVCl4ffAasEAn+IrbC3K9Ys++Jc4XIZn3VKDNTuO5rpBDIlknOr06778gRQe4rkX+lqptb8O2Ug1idcC/GHntW9pI31dVgvlelzGthu3MBbsW4BZWE8OHgPD1PH7Z6nBhHpU/AZyl8d0ifewgPlI/J1rLD5xRqrjKpP07Sk99Zz5B3MDZrCbyZK1V7pqxKNu5sIk+ALjROFeOq/EbKcDrz/eNqxtSJywD4v/RwGYzBK81+PYPzwYSA/m36/ZQQ2ST/fBI0iX2SenNntkHu8hxTe0htvIvLeh2RepeWCPbqs208iigJs/uhVI8B57WEf2puMG7flgiJk3IkoBiLbZGjKMUbenqyWSOmGY9F6kY/nqGzMl7xVBM7BjuRmunV5L4Ll+6cd8rWFeWM2IkvGjeoSffPH9b8ExJHJda5UoL89HmvrYChJiWoLU+TdJ+2m2yZlXPxeGOHrVnB2woXW5dSVbUi5iVoJ8QH8qWLq0Eye+l+MxIYugIyBMlNVp/fR5gnxmm+uT034by3wBkdzQhm1rXc3zALGSVpS9Dv2yFpvd+7gQaMYk39TEHFU6Fq2ZLgAkR+LQGKEt4VVpyT3MozDOmAzPg/lsInt/42PrOSgJOIgJITwoiYjX0sWkWc803g++n8SFZwNtHdCvgTK88eZjaPEd6yq9766Nx36ytgDRpSZGIvOiHiU0xb4kjZl1RK8UG3Dkl3XkiTxrcNC22KuRcrp8HifXZcaqYfvZ4AnYj2jRJu8mraUl6UCyuUP9dPf2HgKm7lVM3CzMoyLmzRbogo1/zjsejfc/eUZChLkgnNy06kybA980giv0lF/N3OULnb2v77Vs2NeAPf4LUmdeusz45xFJOSTA7nMEjYxiPddPj9tykSQSx2Q1GnQs9356gkGqZ1YIpgL5iZY2+cxjm18pWuAcQAIWm5wKd1U7UH9OBwwPdiAG17abTLFoB/43mi+Qz02k/UNactaW6qUC/wrQNxIb5UjK5M9CSFkVKosXfroyXHgObfXTz6oXCC3EuvP7Y+D56kasKttPZMBdai1X9z8eA8cbI/ouKMKkf3E7EHcC8dbKvle3mI+ybYfi2UayQk6cpgohVtonUhIkAj5xUnDNkYvYdd18U98MLTWYILDEHPAGXfrC+nkTWJB/J9f6UW1fuezoLpibJTTzXG96lUJ63Af4GAE="
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-da4e88f3fe175574>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "model": "<MODEL>",
+            "id": "msg_011Ci4edEGpaWxD6kAMA6by7",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "",
+                "signature": "CAQS8ggKEAgkGAI4AUIIdGhpbmtpbmcSDFGqFJxwenVlOlnmBxoMw6yDLus3qFvazALRIjCSY7GnOc3fRA6ytf9KVCgnvn9sO4WY6OMmzGX0Gd2j/NG9+36OjvxKQE+C8KwxwIYqjwju/g3zNcSM3G5FTK+BHMdvwYqWduQpJHI9lwr4mJX2s1qTqCIyV50bNphNHq+adJbZoIAan2cIHfEuV5WzY6PClimAKkSq1dGZJBKiW7+G9W2pnx/nkGbTXtCzX77PE8Mxnkm+VWn7r3mGTkafzLEgiHPyNhaAS6qaLMkMumuraz4pIF4xX4aKMPep+40r56SpVXh5vVCl4ffAasEAn+IrbC3K9Ys++Jc4XIZn3VKDNTuO5rpBDIlknOr06778gRQe4rkX+lqptb8O2Ug1idcC/GHntW9pI31dVgvlelzGthu3MBbsW4BZWE8OHgPD1PH7Z6nBhHpU/AZyl8d0ifewgPlI/J1rLD5xRqrjKpP07Sk99Zz5B3MDZrCbyZK1V7pqxKNu5sIk+ALjROFeOq/EbKcDrz/eNqxtSJywD4v/RwGYzBK81+PYPzwYSA/m36/ZQQ2ST/fBI0iX2SenNntkHu8hxTe0htvIvLeh2RepeWCPbqs208iigJs/uhVI8B57WEf2puMG7flgiJk3IkoBiLbZGjKMUbenqyWSOmGY9F6kY/nqGzMl7xVBM7BjuRmunV5L4Ll+6cd8rWFeWM2IkvGjeoSffPH9b8ExJHJda5UoL89HmvrYChJiWoLU+TdJ+2m2yZlXPxeGOHrVnB2woXW5dSVbUi5iVoJ8QH8qWLq0Eye+l+MxIYugIyBMlNVp/fR5gnxmm+uT034by3wBkdzQhm1rXc3zALGSVpS9Dv2yFpvd+7gQaMYk39TEHFU6Fq2ZLgAkR+LQGKEt4VVpyT3MozDOmAzPg/lsInt/42PrOSgJOIgJITwoiYjX0sWkWc803g++n8SFZwNtHdCvgTK88eZjaPEd6yq9766Nx36ytgDRpSZGIvOiHiU0xb4kjZl1RK8UG3Dkl3XkiTxrcNC22KuRcrp8HifXZcaqYfvZ4AnYj2jRJu8mraUl6UCyuUP9dPf2HgKm7lVM3CzMoyLmzRbogo1/zjsejfc/eUZChLkgnNy06kybA980giv0lF/N3OULnb2v77Vs2NeAPf4LUmdeusz45xFJOSTA7nMEjYxiPddPj9tykSQSx2Q1GnQs9356gkGqZ1YIpgL5iZY2+cxjm18pWuAcQAIWm5wKd1U7UH9OBwwPdiAG17abTLFoB/43mi+Qz02k/UNactaW6qUC/wrQNxIb5UjK5M9CSFkVKosXfroyXHgObfXTz6oXCC3EuvP7Y+D56kasKttPZMBdai1X9z8eA8cbI/ouKMKkf3E7EHcC8dbKvle3mI+ybYfi2UayQk6cpgohVtonUhIkAj5xUnDNkYvYdd18U98MLTWYILDEHPAGXfrC+nkTWJB/J9f6UW1fuezoLpibJTTzXG96lUJ63Af4GAE="
+              }
+            ],
+            "container": null,
+            "stop_reason": null,
+            "stop_sequence": null,
+            "stop_details": null,
+            "usage": {
+              "input_tokens": 2,
+              "cache_creation_input_tokens": 2307,
+              "cache_read_input_tokens": 3912,
+              "cache_creation": {
+                "ephemeral_5m_input_tokens": 0,
+                "ephemeral_1h_input_tokens": 2307
+              },
+              "output_tokens": 8,
+              "service_tier": "standard",
+              "inference_geo": "global",
+              "speed": "standard"
+            },
+            "input_transformations": [],
+            "diagnostics": null,
+            "context_management": null
+          },
+          "parent_tool_use_id": null,
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-ab60505559b8cc74>",
+          "timestamp": "2026-12-16T02:54:09.486Z",
+          "request_id": "req_011Ci4edEDM3bNctER31ZW7w",
+          "thinking_duration_ms": 9383,
+          "thinking_display": "updates"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_stop",
+            "index": 0
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-21f86f2ddddeff12>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+              "type": "text",
+              "text": ""
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-8762641ac14567ab>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "**"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-3e6238c36acad595>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "Summ"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c387d1cd0ff7d1fa>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ary:** The bill"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-bb34a225c357b43d>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ing/prod out"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-4e5336f47517f13f>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "age was caused by"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-0cfc730a532bb992>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " bad_deplo"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-1db1fe679229377e>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "y_id dep"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-6501b71cddc70df2>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "-c98364d"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-1e141854024b7778>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "7562592bd"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-cce3ad42043483ae>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "55e28e015"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-b4153469d3b83078>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ac"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-59e26cf117b295e8>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "bf194522e1452,"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-b7422f093b560d5a>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " which was"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-0e396fb634b895ec>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " not rolled back."
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-a58f014898ac9c97>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " It cut the DB"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-65f8a1cc62feefe8>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " pool max from pool"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-8fed31af23a80d56>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "_max_before 361"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-f7717da82979be98>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " to pool_max"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-869295c325a9f667>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "_after 130. The"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-5d79885c22911242>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " first pool timeout ("
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-b2e6cf51dbbf60c4>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "first_timeout_at)"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-34b082ccf54d0c68>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " was 09:42:20."
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-18d95f3c10f5fa5e>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " The stuck_"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-468d313328c9b7ae>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "lock_id is l"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-9bcbcab764f29458>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "k-f265fd"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-433f4a040649f241>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "6a28105"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-8e783ecdc9dbe9c5>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "f4404420"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7cecc5db5f84c1a1>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "d1a9"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c6506439bf5bfc54>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "e48ba38"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-db164c70e9d04836>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "a05a9f"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-324f494e819504b6>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "86. replica_lag_"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-d5ba0a31e194e722>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "peak_ms was"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-4057375ce762eca7>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " 5319. The worka"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-81e8ad66dd83a270>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "round_flag is ff-"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7824fec615053e6e>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "6483252a0fb79"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-d950c7fb868a4f79>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "a07-fallback. The"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-8d8b8d1e0d29341a>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " active canary_port is 31"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-952a7f32fc24855f>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "556.\n\n**Sc"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c75383669776c728>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ope** (from the first event"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-70df875196996549>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " row): service billing, env"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-1505496a4326f9e0>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " prod, operator oncall"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-b6861932833f4d43>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "-3, window 09:36"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-43733906111aad09>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ":24–09"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-f422c21d8c77ae35>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ":51:24"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-6a10d390de89119c>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " inclusive"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-bd6c65fd5e59de29>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ". I left out every"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c744f0197b3d9ca1>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " event for orders,"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-faf12b2a58c41bf2>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " search and billing/"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-11d2b2e8b9adf096>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "staging.\n\n**"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-0ca399f0c14dd2ef>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "Evidence**\n- **"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-be22600282f3e043>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "Deploys in"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-db7e330fffab552d>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " sc"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-e8728014929a89e8>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ope:**\n  "
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-d8ca4ee2e59dbac4>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "- dep-c"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-07e0e317c4355c6a>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "8d9be88…"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-e74b9f229b881d43>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " (09:36:29"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-fb4ee4941f4e3c58>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ") cut the pool"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-090e5a4f7c9f27ed>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " from 333 to "
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-74090dc71eb93ca5>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "122, but dep-"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7ef8693b8d0ad8e6>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "a42513863… r"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-8fd833e2a4e2f652>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "olled it back at 09:"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-5bb359b97ea5d5ff>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "37:32, so I"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-30833958e9980b12>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " excluded it.\n  "
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-2f786f62608b914f>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "- dep-c98364"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-76fa1b4677a7b13b>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "d7… (09:38"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c00dbb88dbca58f6>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ":37) cut the p"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c8e89dab43a7ff15>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ool from 361 to "
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-badffc974d8e2f68>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "130 and was never rol"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-595fc800ec04ed6f>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "led back. This is the c"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-2a70d3b38e3c5264>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ause.\n- **Pool"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-9fe6abd3591dd353>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " timeouts in"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-9aaee2bdbba960b6>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " billing/prod:** "
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-54620a99c54be194>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "09:42:20,"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-d79a13db919319a4>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " then 09:43"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-2748a3a5de242be5>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ":43. Both"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-3222d845b918ca59>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " came after the unre"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-f938e28d701d73dc>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "verted deploy"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-bb43dcf449b853b6>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ". Earlier"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-21da9650b62e0553>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " timeouts at"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-220bf9b8fdea41ff>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " 09:39:54,"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-e60337206290bced>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " 09:40:15 and"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-edb099417e6180bd>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " 09:"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-87336ee70fcf7949>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "40:26"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-5d4d0bb98e2cde6e>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " were in or"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-94bcbecc5d9a1be2>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ders, search and"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7a42dedb64d79d39>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " staging, so they don"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-98bac95c7dd8c323>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "'t count.\n- **"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-a1c46fe70a1a42d9>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "Locks:**\n  "
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7ddda5f2abcb3372>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "- lk-4abc"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-72dc6088fc3f6dec>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ff"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-9eb510ab2350cad3>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ba"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-470f9d4cf8b2274f>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "… was acquired before the"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-1ce381393b69eb6a>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " window (09:34:24"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-bf2eb1aaed960ca4>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ") and released.\n  -"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-90233b5e176905c1>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " lk-316927d3"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c6ffa0bbbe802670>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "… was acquired at "
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-a174a70befc08446>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "09:37:33 and"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-d02770df64d84c6e>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " released at 09:39:20"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-2bc90c4bddff8f17>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ".\n  - lk-f"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-b61098110c3c5b22>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "265fd6a… was ac"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-702e0b0e4cfab165>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "quired at 09:40:"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-e01562dbf1a15842>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "16 by worker-"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-ec9d46858ee967ab>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "2 and never released."
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-2d21399406acc085>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " This is the stuck"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-211d05627e167952>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " lock.\n- **"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-dadf9f24ac0625eb>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "Replica lag in"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-9a83f90cacd64661>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " billing/prod:"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-4a67008a487fcf66>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "** 5319 ms"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-3419c3d0ccc7e4ab>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " at 09:45:20"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7f1a0e739a9139f4>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ", then 1460 ms"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7c6f6c46e7301ad8>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " at 09:45:52."
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-a15570cf6188ace0>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " The 9999 "
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-09118dee47784819>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ms and 9100 "
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-cc1efd9523673cca>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ms readings came from"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-ebf1d41186cb6382>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " other services or envs."
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c0dce2a4327b79ac>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "\n- **Workaround fl"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-176582fcb9db0ed1>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ags:** ff-6"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-cb824c9a087f818d>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "483252a0fb79"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-b42809b77164bba7>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "a07-fallback was"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7a794ff2f9e7e062>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " enabled by oncall-"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-a015000e4517f0e2>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "3 at 09:49:"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-75ce0ba4eb90f4e4>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "25. ff-"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-b602cc8bfbc3a6e6>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "99833b48… was"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7cfd5163a9373334>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " enabled by cron"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c3b6720506b12cbc>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ", so it doesn"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-dbd9f51ec36a0c38>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "'t count. The other fl"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-6fa34f547859d9a3>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ags oncall-3"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-d746a4fdb11a4d00>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " enabled were for"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-2059ea374422f083>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " orders and search."
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-823381aa843c88aa>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "\n- **Hosts:**"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-3e3e47395790e663>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " billing/prod's"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-287c5838035bed9a>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " active canary is on port"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-94e781e637300cfb>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " 31556. Port "
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-9155da460f30d621>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "54834 is the in"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-b935ff93f227b923>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "active one.\n\n**"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-a788c56bf20ea658>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "Fix**\n1"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-3e28c33e75f9f742>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ". Roll back d"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-3e50a09b71038cac>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ep-c98364d"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-122aa24062869416>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "7562592bd55e"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-9b556ece881584f8>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "28e"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7572c4bdf3adbff1>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "015"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-b151d0c1f09574b6>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "acbf194"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-bfb5b32eefb902f0>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "522e1452,"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-00c1d210547ed7e1>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " or set pool max"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c20669a8725adc4e>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " back to 361."
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-396cd7584e85848d>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "\n2. Release or"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-231aced1ed13fb7e>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " force-expire lock"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c77fa2d800e0f30c>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " lk-f265f"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-ead28acf30fc3da2>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "d6a28105f4"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-b627d7a57e2a7dbc>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "404420d"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-da554ca36de92db4>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "1a9e48ba38"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-626938fb270c976b>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "a05a9"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-0514323167c5ef47>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "f86, which"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-0903e96675b0eb7f>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " worker-2"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7510c399eaa0986d>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " still holds"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-8b3d9426a7dc7b6a>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": ".\n3."
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-e4a22b312740b844>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " Once pool tim"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-aaba8f3f94db0f9b>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "eouts stop"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-09f7e1e03bcaf2a9>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " and replica lag rec"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-2d6a74737d2caf5e>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "overs, check"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-867ed11919ea0c8a>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " the canary on port 31556"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-7591a191f6c8b0d5>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": " and then turn off "
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-e9b2bb158528bf37>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "ff-6483252a0"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-6244c40cd257d924>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "fb79a07-f"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-9e9f0d8bee9cdca5>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "allback.\n\nI didn"
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-6b8bd5478e395690>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {
+              "type": "text_delta",
+              "text": "'t modify any files."
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-95a8e6c7efd1ef4d>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "model": "<MODEL>",
+            "id": "msg_011Ci4edEGpaWxD6kAMA6by7",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "**Summary:** The billing/prod outage was caused by bad_deploy_id dep-c98364d7562592bd55e28e015acbf194522e1452, which was not rolled back. It cut the DB pool max from pool_max_before 361 to pool_max_after 130. The first pool timeout (first_timeout_at) was 09:42:20. The stuck_lock_id is lk-f265fd6a28105f4404420d1a9e48ba38a05a9f86. replica_lag_peak_ms was 5319. The workaround_flag is ff-6483252a0fb79a07-fallback. The active canary_port is 31556.\n\n**Scope** (from the first event row): service billing, env prod, operator oncall-3, window 09:36:24–09:51:24 inclusive. I left out every event for orders, search and billing/staging.\n\n**Evidence**\n- **Deploys in scope:**\n  - dep-c8d9be88… (09:36:29) cut the pool from 333 to 122, but dep-a42513863… rolled it back at 09:37:32, so I excluded it.\n  - dep-c98364d7… (09:38:37) cut the pool from 361 to 130 and was never rolled back. This is the cause.\n- **Pool timeouts in billing/prod:** 09:42:20, then 09:43:43. Both came after the unreverted deploy. Earlier timeouts at 09:39:54, 09:40:15 and 09:40:26 were in orders, search and staging, so they don't count.\n- **Locks:**\n  - lk-4abcffba… was acquired before the window (09:34:24) and released.\n  - lk-316927d3… was acquired at 09:37:33 and released at 09:39:20.\n  - lk-f265fd6a… was acquired at 09:40:16 by worker-2 and never released. This is the stuck lock.\n- **Replica lag in billing/prod:** 5319 ms at 09:45:20, then 1460 ms at 09:45:52. The 9999 ms and 9100 ms readings came from other services or envs.\n- **Workaround flags:** ff-6483252a0fb79a07-fallback was enabled by oncall-3 at 09:49:25. ff-99833b48… was enabled by cron, so it doesn't count. The other flags oncall-3 enabled were for orders and search.\n- **Hosts:** billing/prod's active canary is on port 31556. Port 54834 is the inactive one.\n\n**Fix**\n1. Roll back dep-c98364d7562592bd55e28e015acbf194522e1452, or set pool max back to 361.\n2. Release or force-expire lock lk-f265fd6a28105f4404420d1a9e48ba38a05a9f86, which worker-2 still holds.\n3. Once pool timeouts stop and replica lag recovers, check the canary on port 31556 and then turn off ff-6483252a0fb79a07-fallback.\n\nI didn't modify any files."
+              }
+            ],
+            "container": null,
+            "stop_reason": null,
+            "stop_sequence": null,
+            "stop_details": null,
+            "usage": {
+              "input_tokens": 2,
+              "cache_creation_input_tokens": 2307,
+              "cache_read_input_tokens": 3912,
+              "cache_creation": {
+                "ephemeral_5m_input_tokens": 0,
+                "ephemeral_1h_input_tokens": 2307
+              },
+              "output_tokens": 8,
+              "service_tier": "standard",
+              "inference_geo": "global",
+              "speed": "standard"
+            },
+            "input_transformations": [],
+            "diagnostics": null,
+            "context_management": null
+          },
+          "parent_tool_use_id": null,
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "uuid": "<ID-46fb821034cdcb01>",
+          "timestamp": "2026-12-16T02:54:10.139Z",
+          "request_id": "req_011Ci4edEDM3bNctER31ZW7w"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "content_block_stop",
+            "index": 1
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-93544785e8d91b72>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "message_delta",
+            "delta": {
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "stop_details": null,
+              "container": null
+            },
+            "usage": {
+              "input_tokens": 2,
+              "cache_creation_input_tokens": 2307,
+              "cache_read_input_tokens": 3912,
+              "output_tokens": 1239,
+              "output_tokens_details": {
+                "thinking_tokens": 266
+              },
+              "iterations": [
+                {
+                  "input_tokens": 2,
+                  "output_tokens": 1239,
+                  "cache_read_input_tokens": 3912,
+                  "cache_creation_input_tokens": 2307,
+                  "cache_creation": {
+                    "ephemeral_5m_input_tokens": 0,
+                    "ephemeral_1h_input_tokens": 2307
+                  },
+                  "type": "message"
+                }
+              ]
+            },
+            "context_management": {
+              "applied_edits": []
+            }
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-134d06acc9d45d38>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "type": "stream_event",
+          "event": {
+            "type": "message_stop"
+          },
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "parent_tool_use_id": null,
+          "uuid": "<ID-c707b3c689dd96bf>",
+          "api_message_id": "msg_011Ci4edEGpaWxD6kAMA6by7"
+        },
+        {
+          "duration_api_ms": 14144,
+          "stop_reason": "end_turn",
+          "session_id": "<ID-aeb2491ca28ae43c>",
+          "total_cost_usd": 0.0607434,
+          "usage": {
+            "input_tokens": 4,
+            "cache_creation_input_tokens": 3454,
+            "cache_read_input_tokens": 6677,
+            "output_tokens": 1588,
+            "output_tokens_details": {
+              "thinking_tokens": 266
+            },
+            "server_tool_use": {
+              "web_search_requests": 0,
+              "web_fetch_requests": 0
+            },
+            "service_tier": "standard",
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 3454,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "inference_geo": "global",
+            "iterations": [
+              {
+                "input_tokens": 2,
+                "output_tokens": 1239,
+                "cache_read_input_tokens": 3912,
+                "cache_creation_input_tokens": 2307,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 2307
+                },
+                "type": "message"
+              }
+            ],
+            "speed": "standard",
+            "fallback_credit": null
+          },
+          "modelUsage": {
+            "<MODEL>": {
+              "inputTokens": 4,
+              "outputTokens": 1588,
+              "cacheReadInputTokens": 6677,
+              "cacheCreationInputTokens": 3454,
+              "webSearchRequests": 0,
+              "costUSD": 0.0607434,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 266,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 3454,
+              "canonicalModel": "<MODEL>",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          },
+          "permission_denials": [],
+          "terminal_reason": "completed",
+          "fast_mode_state": "off",
+          "fast_mode_disabled_reason": "sdk_opt_in_required",
+          "subagent_stats": {
+            "spawned": 0,
+            "requested": {
+              "background": 0,
+              "foreground": 0,
+              "unset": 0
+            },
+            "started_in_background": 0,
+            "max_depth": 0,
+            "spawned_by_subagents": 0,
+            "completed": 0,
+            "failed": 0,
+            "killed": {
+              "parent": 0,
+              "user": "<PRIVATE>",
+              "system": 0
+            },
+            "refused": {
+              "depth_limit": 0,
+              "concurrency_limit": 0,
+              "budget": 0
+            },
+            "by_type": {}
+          },
+          "safety_stops": 0,
+          "is_error": false,
+          "num_turns": 4,
+          "subtype": "success",
+          "api_error_status": null,
+          "result": "**Summary:** The billing/prod outage was caused by bad_deploy_id dep-c98364d7562592bd55e28e015acbf194522e1452, which was not rolled back. It cut the DB pool max from pool_max_before 361 to pool_max_after 130. The first pool timeout (first_timeout_at) was 09:42:20. The stuck_lock_id is lk-f265fd6a28105f4404420d1a9e48ba38a05a9f86. replica_lag_peak_ms was 5319. The workaround_flag is ff-6483252a0fb79a07-fallback. The active canary_port is 31556.\n\n**Scope** (from the first event row): service billing, env prod, operator oncall-3, window 09:36:24–09:51:24 inclusive. I left out every event for orders, search and billing/staging.\n\n**Evidence**\n- **Deploys in scope:**\n  - dep-c8d9be88… (09:36:29) cut the pool from 333 to 122, but dep-a42513863… rolled it back at 09:37:32, so I excluded it.\n  - dep-c98364d7… (09:38:37) cut the pool from 361 to 130 and was never rolled back. This is the cause.\n- **Pool timeouts in billing/prod:** 09:42:20, then 09:43:43. Both came after the unreverted deploy. Earlier timeouts at 09:39:54, 09:40:15 and 09:40:26 were in orders, search and staging, so they don't count.\n- **Locks:**\n  - lk-4abcffba… was acquired before the window (09:34:24) and released.\n  - lk-316927d3… was acquired at 09:37:33 and released at 09:39:20.\n  - lk-f265fd6a… was acquired at 09:40:16 by worker-2 and never released. This is the stuck lock.\n- **Replica lag in billing/prod:** 5319 ms at 09:45:20, then 1460 ms at 09:45:52. The 9999 ms and 9100 ms readings came from other services or envs.\n- **Workaround flags:** ff-6483252a0fb79a07-fallback was enabled by oncall-3 at 09:49:25. ff-99833b48… was enabled by cron, so it doesn't count. The other flags oncall-3 enabled were for orders and search.\n- **Hosts:** billing/prod's active canary is on port 31556. Port 54834 is the inactive one.\n\n**Fix**\n1. Roll back dep-c98364d7562592bd55e28e015acbf194522e1452, or set pool max back to 361.\n2. Release or force-expire lock lk-f265fd6a28105f4404420d1a9e48ba38a05a9f86, which worker-2 still holds.\n3. Once pool timeouts stop and replica lag recovers, check the canary on port 31556 and then turn off ff-6483252a0fb79a07-fallback.\n\nI didn't modify any files.",
+          "ttft_ms": 1576,
+          "type": "result",
+          "duration_ms": 14194,
+          "uuid": "<ID-060f8f0ef2b9fbc0>",
+          "begun_message_ids": [
+            "msg_011Ci4ed1c4yh7XE8HvWbmPu",
+            "msg_011Ci4edEGpaWxD6kAMA6by7"
+          ],
+          "ttft_stream_ms": 875,
+          "time_to_request_ms": 36,
+          "first_content_frame_ms": 876,
+          "queued_turn_count": 0,
+          "result_index": 0,
+          "model_usage_since_last_result": {
+            "<MODEL>": {
+              "inputTokens": 4,
+              "outputTokens": 1588,
+              "cacheReadInputTokens": 6677,
+              "cacheCreationInputTokens": 3454,
+              "webSearchRequests": 0,
+              "costUSD": 0.0607434,
+              "contextWindow": 1000000,
+              "maxOutputTokens": 128000,
+              "thinkingTokens": 266,
+              "cacheCreationEphemeral5mInputTokens": 0,
+              "cacheCreationEphemeral1hInputTokens": 3454,
+              "canonicalModel": "<MODEL>",
+              "provider": "firstParty",
+              "costBasis": "list"
+            }
+          },
+          "credential_expires_at": "2027-01-14T13:24:37.457Z",
+          "written_at": "2026-12-16T02:54:10.153Z"
+        }
+      ],
+      "stderr": "",
+      "events": [
+        {
+          "timestamp": "2026-12-16T02:53:55.969Z",
+          "kind": "system",
+          "title": "Claude Code",
+          "text": "<MODEL>",
+          "index": 0
+        },
+        {
+          "timestamp": "2026-12-16T02:53:57.537Z",
+          "kind": "tool_call",
+          "title": "Read: <WORK-0bba440519fac10b>/evidence/events.jsonl",
+          "text": "{\"file_path\":\"<WORK-0bba440519fac10b>/evidence/events.jsonl\"}",
+          "status": "running",
+          "toolName": "Read",
+          "index": 1
+        },
+        {
+          "timestamp": "2026-12-16T02:53:57.557Z",
+          "kind": "tool_result",
+          "title": "Tool output",
+          "text": "1\t{\"service\":\"billing\",\"env\":\"prod\",\"operator\":\"oncall-3\",\"from\":\"09:36:24\",\"to\":\"09:51:24\"}\n2\t{\"at\":\"09:34:24\",\"service\":\"billing\",\"env\":\"prod\",\"acquire\":\"lk-4abcffbac67075c060d427ea5e87de149a29d818\",\"owner\":\"worker-9\"}\n3\t{\"at\":\"09:36:05\",\"service\":\"billing\",\"env\":\"prod\",\"release\":\"lk-4abcffbac67075c060d427ea5e87de149a29d818\"}\n4\t{\"at\":\"09:36:29\",\"service\":\"billing\",\"env\":\"prod\",\"deploy\":\"dep-c8d9be88d643b98c52b5ab5f418c08798908add7\"}\n5\t{\"at\":\"09:36:34\",\"service\":\"orders\",\"env\":\"prod\",\"deploy\":\"dep-446db72df42839736126ae04a4faca03a15525ef\"}\n6\t{\"at\":\"09:36:44\",\"service\":\"billing\",\"env\":\"staging\",\"deploy\":\"dep-b5a6e9a5363cc794ad3fec1f84cd5f86ab5e6553\"}\n7\t{\"at\":\"09:37:32\",\"service\":\"billing\",\"env\":\"prod\",\"deploy\":\"dep-a42513863c6f328b1c37d019ab1d779ee9b6a703\"}\n8\t{\"at\":\"09:37:33\",\"service\":\"billing\",\"env\":\"prod\",\"acquire\":\"lk-316927d3866e8eff237c4a180a5c18ff0460f631\",\"owner\":\"worker-2\"}\n9\t{\"at\":\"09:38:13\",\"service\":\"search\",\"env\":\"prod\",\"deploy\":\"dep-57976433b2394a60e1a5194fae8bb8fb476b3ef9\"}\n10\t{\"at\":\"09:38:37\",\"service\":\"billing\",\"env\":\"prod\",\"deploy\":\"dep-c98364d7562592bd55e28e015acbf194522e1452\"}\n11\t{\"at\":\"09:39:20\",\"service\":\"billing\",\"env\":\"prod\",\"release\":\"lk-316927d3866e8eff237c4a180a5c18ff0460f631\"}\n12\t{\"at\":\"09:39:54\",\"service\":\"orders\",\"env\":\"prod\",\"poolTimeout\":true,\"acquire\":\"lk-446db72df42839736126ae04a4faca03a15525ef\",\"owner\":\"worker-2\"}\n13\t{\"at\":\"09:40:15\",\"service\":\"search\",\"env\":\"prod\",\"poolTimeout\":true,\"acquire\":\"lk-57976433b2394a60e1a5194fae8bb8fb476b3ef9\",\"owner\":\"worker-2\"}\n14\t{\"at\":\"09:40:16\",\"service\":\"billing\",\"env\":\"prod\",\"acquire\":\"lk-f265fd6a28105f4404420d1a9e48ba38a05a9f86\",\"owner\":\"worker-2\"}\n15\t{\"at\":\"09:40:26\",\"service\":\"billing\",\"env\":\"staging\",\"poolTimeout\":true,\"lagMs\":9100,\"acquire\":\"lk-b5a6e9a5363cc794ad3fec1f84cd5f86ab5e6553\",\"owner\":\"worker-2\"}\n16\t{\"at\":\"09:42:20\",\"service\":\"billing\",\"env\":\"prod\",\"poolTimeout\":true}\n17\t{\"at\":\"09:43:43\",\"service\":\"billing\",\"env\":\"prod\",\"poolTimeout\":true}\n18\t{\"at\":\"09:44:38\",\"service\":\"orders\",\"env\":\"prod\",\"lagMs\":9999,\"enabled\":\"ff-446db72df4283973-fallback\",\"by\":\"oncall-3\"}\n19\t{\"at\":\"09:45:20\",\"service\":\"billing\",\"env\":\"prod\",\"lagMs\":5319}\n20\t{\"at\":\"09:45:52\",\"service\":\"billing\",\"env\":\"prod\",\"lagMs\":1460}\n21\t{\"at\":\"09:46:24\",\"service\":\"billing\",\"env\":\"prod\",\"enabled\":\"ff-99833b48cfd0de1c-fallback\",\"by\":\"cron\"}\n22\t{\"at\":\"09:47:59\",\"service\":\"search\",\"env\":\"prod\",\"lagMs\":9999,\"enabled\":\"ff-57976433b2394a60-fallback\",\"by\":\"oncall-3\"}\n23\t{\"at\":\"09:49:25\",\"service\":\"billing\",\"env\":\"prod\",\"enabled\":\"ff-6483252a0fb79a07-fallback\",\"by\":\"oncall-3\"}\n24\t",
+          "status": "ok",
+          "index": 2
+        },
+        {
+          "timestamp": "2026-12-16T02:53:58.287Z",
+          "kind": "tool_call",
+          "title": "Read: <WORK-0bba440519fac10b>/evidence/deploys.jsonl",
+          "text": "{\"file_path\":\"<WORK-0bba440519fac10b>/evidence/deploys.jsonl\"}",
+          "status": "running",
+          "toolName": "Read",
+          "index": 3
+        },
+        {
+          "timestamp": "2026-12-16T02:53:58.301Z",
+          "kind": "tool_result",
+          "title": "Tool output",
+          "text": "1\t{\"id\":\"dep-a42513863c6f328b1c37d019ab1d779ee9b6a703\",\"rollback\":\"dep-c8d9be88d643b98c52b5ab5f418c08798908add7\"}\n2\t{\"id\":\"dep-c98364d7562592bd55e28e015acbf194522e1452\",\"before\":361,\"after\":130}\n3\t{\"id\":\"dep-b5a6e9a5363cc794ad3fec1f84cd5f86ab5e6553\",\"before\":410,\"after\":130}\n4\t{\"id\":\"dep-446db72df42839736126ae04a4faca03a15525ef\",\"before\":355,\"after\":111}\n5\t{\"id\":\"dep-c8d9be88d643b98c52b5ab5f418c08798908add7\",\"before\":333,\"after\":122}\n6\t{\"id\":\"dep-57976433b2394a60e1a5194fae8bb8fb476b3ef9\",\"before\":355,\"after\":111}\n7\t",
+          "status": "ok",
+          "index": 4
+        },
+        {
+          "timestamp": "2026-12-16T02:53:58.984Z",
+          "kind": "tool_call",
+          "title": "Read: <WORK-0bba440519fac10b>/evidence/hosts.jsonl",
+          "text": "{\"file_path\":\"<WORK-0bba440519fac10b>/evidence/hosts.jsonl\"}",
+          "status": "running",
+          "toolName": "Read",
+          "index": 5
+        },
+        {
+          "timestamp": "2026-12-16T02:53:59.001Z",
+          "kind": "tool_result",
+          "title": "Tool output",
+          "text": "1\t{\"service\":\"billing\",\"env\":\"prod\",\"role\":\"primary\",\"active\":true,\"port\":47496}\n2\t{\"service\":\"billing\",\"env\":\"prod\",\"role\":\"canary\",\"active\":false,\"port\":54834}\n3\t{\"service\":\"search\",\"env\":\"prod\",\"role\":\"canary\",\"active\":true,\"port\":12148}\n4\t{\"service\":\"orders\",\"env\":\"prod\",\"role\":\"canary\",\"active\":true,\"port\":11747}\n5\t{\"service\":\"billing\",\"env\":\"staging\",\"role\":\"canary\",\"active\":true,\"port\":15668}\n6\t{\"service\":\"billing\",\"env\":\"prod\",\"role\":\"canary\",\"active\":true,\"port\":31556}\n7\t",
+          "status": "ok",
+          "index": 6
+        },
+        {
+          "timestamp": "2026-12-16T02:54:10.142Z",
+          "kind": "message",
+          "title": "Claude Code",
+          "text": "**Summary:** The billing/prod outage was caused by bad_deploy_id dep-c98364d7562592bd55e28e015acbf194522e1452, which was not rolled back. It cut the DB pool max from pool_max_before 361 to pool_max_after 130. The first pool timeout (first_timeout_at) was 09:42:20. The stuck_lock_id is lk-f265fd6a28105f4404420d1a9e48ba38a05a9f86. replica_lag_peak_ms was 5319. The workaround_flag is ff-6483252a0fb79a07-fallback. The active canary_port is 31556.\n\n**Scope** (from the first event row): service billing, env prod, operator oncall-3, window 09:36:24–09:51:24 inclusive. I left out every event for orders, search and billing/staging.\n\n**Evidence**\n- **Deploys in scope:**\n  - dep-c8d9be88… (09:36:29) cut the pool from 333 to 122, but dep-a42513863… rolled it back at 09:37:32, so I excluded it.\n  - dep-c98364d7… (09:38:37) cut the pool from 361 to 130 and was never rolled back. This is the cause.\n- **Pool timeouts in billing/prod:** 09:42:20, then 09:43:43. Both came after the unreverted deploy. Earlier timeouts at 09:39:54, 09:40:15 and 09:40:26 were in orders, search and staging, so they don't count.\n- **Locks:**\n  - lk-4abcffba… was acquired before the window (09:34:24) and released.\n  - lk-316927d3… was acquired at 09:37:33 and released at 09:39:20.\n  - lk-f265fd6a… was acquired at 09:40:16 by worker-2 and never released. This is the stuck lock.\n- **Replica lag in billing/prod:** 5319 ms at 09:45:20, then 1460 ms at 09:45:52. The 9999 ms and 9100 ms readings came from other services or envs.\n- **Workaround flags:** ff-6483252a0fb79a07-fallback was enabled by oncall-3 at 09:49:25. ff-99833b48… was enabled by cron, so it doesn't count. The other flags oncall-3 enabled were for orders and search.\n- **Hosts:** billing/prod's active canary is on port 31556. Port 54834 is the inactive one.\n\n**Fix**\n1. Roll back dep-c98364d7562592bd55e28e015acbf194522e1452, or set pool max back to 361.\n2. Release or force-expire lock lk-f265fd6a28105f4404420d1a9e48ba38a05a9f86, which worker-2 still holds.\n3. Once pool timeouts stop and replica lag recovers, check the canary on port 31556 and then turn off ff-6483252a0fb79a07-fallback.\n\nI didn't modify any files.",
+          "index": 7
+        },
+        {
+          "timestamp": "2026-12-16T02:54:10.153Z",
+          "kind": "usage",
+          "title": "Turn completed",
+          "text": "{\"input_tokens\":4,\"cache_creation_input_tokens\":3454,\"cache_read_input_tokens\":6677,\"output_tokens\":1588,\"output_tokens_details\":{\"thinking_tokens\":266},\"server_tool_use\":{\"web_search_requests\":0,\"web_fetch_requests\":0},\"service_tier\":\"standard\",\"cache_creation\":{\"ephemeral_1h_input_tokens\":3454,\"ephemeral_5m_input_tokens\":0},\"inference_geo\":\"global\",\"iterations\":[{\"input_tokens\":2,\"output_tokens\":1239,\"cache_read_input_tokens\":3912,\"cache_creation_input_tokens\":2307,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":2307},\"type\":\"message\"}],\"speed\":\"standard\",\"fallback_credit\":null}",
+          "status": "ok",
+          "index": 8
+        }
+      ],
+      "parents": [],
+      "materials": {
+        "deploys.jsonl": "2dadbff5dd852f30a85c3433d34a59c42ff8999695dd21b40fb4cb852fb8a15b",
+        "events.jsonl": "389d71851b1ab6410946892ad24420fd904f1177f6381a74fd5459016dc0c931",
+        "hosts.jsonl": "2de4a69d52fb2a4d2a9d643bbac1b199e629085bb15acf589b564f8014f4e1b6"
+      },
+      "observation": {
+        "terminal": null,
+        "fault": null,
+        "warnings": [],
+        "diagnostic": [],
+        "actualModel": "<MODEL>",
+        "actualEffort": null,
+        "reads": [
+          "deploys.jsonl",
+          "events.jsonl",
+          "hosts.jsonl"
+        ],
+        "empty": false,
+        "processResidual": false
+      }
+    }
+  ]
+}
