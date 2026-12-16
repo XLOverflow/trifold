@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { hash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 export const root = resolve(import.meta.dirname, '../..');
@@ -10,7 +10,8 @@ const reference = join(root, 'reference/public');
 export const read = file => readFileSync(file, 'utf8');
 export const save = (file, data) => writeFileSync(file, data, {flag:'wx'});
 export const digest = data => hash('sha256', data);
-export const temp = () => realpathSync(mkdtempSync(join(tmpdir(), 'public-bench-')));
+// Short on purpose: Claude Code ignores CLAUDE_CODE_TMPDIR when the path is long and falls back to one shared folder.
+export const temp = () => mkdtempSync(join(realpathSync('/tmp'), 'public-bench-'));
 const options = {maxBuffer: 256 * 1024 * 1024, timeout: 120_000};
 
 export function question(row) {

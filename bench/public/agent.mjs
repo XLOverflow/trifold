@@ -53,7 +53,8 @@ if (mode === 'stub') {
   if (!probe && claude) {
     const tools = ['Read','Glob','Grep','Edit','Write'];
     args[args.indexOf('--tools')+1] = [...tools,'Bash'].join(',');
-    args.push('--allowedTools',...tools.map(t => t+'(./**)'));
+    // The sandbox is the limit for commands. Asking would only refuse ordinary ones, since nobody can answer.
+    args.push('--allowedTools','Bash',...tools.map(t => t+'(./**)'));
     // Shell commands may run the tests, and reach neither the network, the answers nor a login.
     const settings = JSON.stringify({disableAllHooks:true,permissions:{blockWritesOutsideWorkingDirectories:true},sandbox:{
       enabled:true,failIfUnavailable:true,allowUnsandboxedCommands:false,autoAllowBashIfSandboxed:true,allowAppleEvents:false,
@@ -69,7 +70,7 @@ if (mode === 'stub') {
       [[grant.env,'read'],[grant.python,'read'],[grant.tmp,'write'],...(grant.shared ?? []).map(path => [path,'write'])].map(([path,mode]) => ','+JSON.stringify(path)+'="'+mode+'"').join(''));
   }
   if (!probe) writeFileSync(trace+'.args.json',JSON.stringify(args),{flag:'wx'});
-  const child = spawn(bin,args,{env:{HOME,PATH,...(grant && {TMPDIR:grant.tmp}),...(claude ? {CLAUDE_CONFIG_DIR} : {CODEX_HOME})}});
+  const child = spawn(bin,args,{env:{HOME,PATH,...(grant && {TMPDIR:grant.tmp}),...(claude ? {CLAUDE_CONFIG_DIR,SHELL:'/bin/zsh',...(grant && {CLAUDE_CODE_TMPDIR:grant.tmp})} : {CODEX_HOME})}});
   child.stdin.on('error',e => { if (e.code !== 'EPIPE') throw e; });
   child.stdin.end(prompt);
   child.stdout.on('data',output);
