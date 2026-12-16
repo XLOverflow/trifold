@@ -24,14 +24,16 @@ export function hashes(dir) {
 export function readBatch(out) {
   assert(lstatSync(join(out,'index.json')).isFile());
   const batch=load(join(out,'index.json'));
+  // Parallel questions may finish before an earlier one. They are sealed but not yet in order.
+  const all=[...batch.attempts,...(batch.pending??[])];
   for (const phase of ['debug','screen','confirm','formal','conflict']) {
     const dir=join(out,phase);
     if (!existsSync(dir)) continue;
     assert(lstatSync(dir).isDirectory());
-    const sealed=batch.attempts.filter(a=>a.phase===phase).map(a=>String(a.trial)).sort();
+    const sealed=all.filter(a=>a.phase===phase).map(a=>String(a.trial)).sort();
     assert.deepEqual(readdirSync(dir).sort(),sealed,'unsealed or missing attempt, inspect before resuming');
   }
-  for (const a of batch.attempts) {
+  for (const a of all) {
     assert.match(a.key,/^(debug|screen|confirm|formal|conflict)\/\d+$/);
     const dir=join(out,a.key);
     assert(lstatSync(dir).isDirectory() && lstatSync(join(out,a.phase)).isDirectory());
@@ -239,6 +241,7 @@ export function validate(batch) {
   }
   if (batch.complete) {
     assert.equal(next(batch),undefined);
+    assert(!batch.pending?.length,'uncommitted question');
     assert(batch.ended>=batch.started);
   }
   return calls;

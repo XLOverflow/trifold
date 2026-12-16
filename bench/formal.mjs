@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { once } from 'node:events';
+import { execFileSync, fork } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir,tmpdir } from 'node:os';
 import { dirname,join,resolve,sep } from 'node:path';
@@ -9,11 +8,14 @@ import { budget,freeze,providers,enough,account } from './plan.mjs';
 import { hash } from './handoff/problem.mjs';
 import { allCalls,encode,hashes,load,meter,next,readBatch,debugResult,validate } from './replay.mjs';
 import { execute } from './execute.mjs';
+import { open,close } from './lane.mjs';
 
 const flag={type:'boolean'},str={type:'string'};
-const {values:opt}=parseArgs({options:{formal:flag,stub:flag,real:flag,out:str,resume:flag,preflight:str,smoke:flag,'fail-debug':flag,'pause-after':str}});
+const {values:opt}=parseArgs({options:{formal:flag,stub:flag,real:flag,out:str,resume:flag,preflight:str,smoke:flag,'fail-debug':flag,'pause-after':str,lanes:str,amend:flag}});
 assert(opt.formal && !!opt.stub!==!!opt.real && opt.out,'--formal (--stub | --real) --out runs/formal/NAME');
 if (opt.real && (process.env.TRIFOLD_POINT_ID||process.env.TRIFOLD_RUN_ID)) throw Error('Real runs forbidden inside a Point');
+const lanes=Number(opt.lanes??1);
+assert(Number.isInteger(lanes)&&lanes>=1&&lanes<=4,'--lanes 1 to 4');
 const stub=!!opt.stub,here=import.meta.dirname,root=dirname(here),out=resolve(opt.out);
 assert.equal(process.versions.node.split('.')[0],'24');
 if (opt['pause-after']) assert(stub && /^[1-9]\d*$/.test(opt['pause-after']),'stub checkpoints only');
@@ -89,14 +91,15 @@ function configure() {
   }
   const scripts=readdirSync(here,{recursive:true}).filter(x=>x.endsWith('.mjs')&&!x.includes('batches/')).sort();
   return {stub,commit:readFileSync(join(root,'subjects/main.commit'),'utf8').trim(),node:process.version,
-    models,versions,proof,configHash:hash(JSON.stringify({configs,bins})),design:2,smoke:!!opt.smoke,fixture:opt['fail-debug']?'fail-debug':null,
+    models,versions,proof,configHash:hash(JSON.stringify({configs,bins})),design:2,lanes,smoke:!!opt.smoke,fixture:opt['fail-debug']?'fail-debug':null,
     cap:budget().cap,previous:opt.smoke?0:budget().previous,claudeUsdLimit:null,designHash:hash(readFileSync(join(here,'DESIGN.md'))),
     pairSeconds:input.pairSeconds??21,claudeSeconds:input.claudeSeconds??13,claudeCost:input.claudeCost??.04,
     scripts:Object.fromEntries(scripts.map(f=>[f,hash(readFileSync(join(here,f)))])),
     snapshot:hash(JSON.stringify(['server','shared','bin'].map(d=>hashes(join(root,'subjects/main',d)))))};
 }
 function save() {
-  const compact={...batch,attempts:batch.attempts.map(({records,...a})=>a)};
+  const slim=list=>list.map(({records,...a})=>a);
+  const compact={...batch,attempts:slim(batch.attempts),...(batch.pending?{pending:slim(batch.pending)}:{})};
   writeFileSync(index+'.tmp',encode(compact));
   renameSync(index+'.tmp',index);
 }
@@ -138,16 +141,79 @@ try {
   mkdirSync(join(out,'.running'));
   lock=true;
   batch=opt.resume?readBatch(out):{config,plan,started:Date.now(),attempts:[],pauses:[],complete:false};
+  if (opt.amend) {
+    // Only between accepted debug questions and the first formal one. Keeps the old configuration.
+    assert(batch.attempts.length===12 && batch.debug?.accepted && !batch.amended && !batch.pending?.length,'too late to amend');
+    const fixed=({scripts,designHash,lanes,...c})=>c;
+    assert.deepEqual(fixed(config),fixed(batch.config),'only scheduling may change');
+    batch.amended={at:Date.now(),after:12,config:batch.config};
+    batch.config=config;
+  }
   assert.deepEqual(batch.config,config,'frozen configuration drift');
   const calls=validate(batch);
   if (batch.complete) throw Error('already complete');
   if (batch.pauses.at(-1)?.end===null) batch.pauses.at(-1).end=Date.now();
   save();
-  const {startServer}=await import('../subjects/main/server/src/index.ts');
-  app=startServer({port:0,host:'127.0.0.1',dataDir:env.TRIFOLD_DATA_DIR,seed:false});
-  app.server.listen(0,'127.0.0.1');
-  await once(app.server,'listening');
-  assert.notEqual(app.server.address().port,4319);
+  app=await open();
+  const ready=new Map((batch.pending??[]).map(a=>[a.key,a])),flying=new Map();
+  let hold=null,broken=null;
+  const halted=a=>a.records.flatMap(r=>r.calls).find(c=>['quota','rate','auth'].includes(c.observation.fault));
+  const readings=q=>Object.fromEntries(providers(q).map(h=>[h,balance(h,calls)]));
+  const low=before=>({reason:'balance',before,until:Math.max(...Object.values(before).map(b=>b.until??0))});
+  function limit(c) {
+    const reading=balance(c.harness,calls);
+    return {reason:c.observation.fault,reading,until:reading.until??Date.now()+300000};
+  }
+  function pause(why) {
+    batch.pauses.push({start:Date.now(),end:null,...why});save();
+    if (why.until) console.log('resume after',why.until);
+  }
+  function versions() {
+    if (stub) return;
+    for (const h of ['codex','claude']) {
+      env.BENCH_HARNESS=h;
+      const version=execFileSync(join(here,'handoff/agent.mjs'),['--version'],{encoding:'utf8',cwd:home,timeout:15000}).trim();
+      assert.equal(version,config.versions[h],'CLI version drift');
+    }
+  }
+  const seal=(q,item,before,timeout)=>{
+    const {steps,...meta}=q;
+    return {...meta,...item,before,timeout,steps:item.records.map(r=>r.step),hashes:hashes(join(out,q.key))};
+  };
+  function commit(a) {
+    batch.attempts.push(a);
+    console.log(a.key,calls.length,a.void??'sealed');
+  }
+  const lane=(q,timeout)=>new Promise((done,fail)=>{
+    const child=fork(join(here,'lane.mjs'),{env:{...env}});
+    let item;
+    child.on('message',x=>{item=x;});
+    child.on('error',fail);
+    child.on('exit',code=>code===0&&item?done(item):fail(Error('lane failed '+q.key)));
+    child.send({q,ctx:{out,stub,timeout,models:config.models,versions:config.versions,fixture:config.fixture}});
+  });
+  // Starts in frozen order and commits in frozen order. Finished questions wait in `pending`.
+  function fill(q) {
+    for (const p of [q,...plan.planned.filter(p=>p.phase==='formal')]) {
+      if (hold||broken||flying.size>=lanes) return;
+      if (ready.has(p.key)||flying.has(p.key)||batch.attempts.some(a=>a.key===p.key)) continue;
+      const before=readings(p);
+      if (!Object.values(before).every(enough)) {hold=low(before);return;}
+      versions();
+      assert(!existsSync(join(out,p.key)),'unfinished attempt: inspect before resuming');
+      const room=[...flying.values()].reduce((n,f)=>n+f.steps,0)+[...ready.values()].reduce((n,a)=>n+allCalls([a]).length,0);
+      assert(calls.length+room+p.steps.length+config.previous<=config.cap,'cap');
+      const timeout=batch.meter?.timeout??600;
+      const run=lane(p,timeout).then(item=>{
+        const a=seal(p,item,before,timeout),c=halted(a);
+        ready.set(p.key,a);
+        batch.pending=[...ready.values()];
+        save();
+        if (c) hold??=limit(c);
+      }).catch(e=>{broken??=e;}).finally(()=>flying.delete(p.key));
+      flying.set(p.key,{run,steps:p.steps.length});
+    }
+  }
   for (;;) {
     const q=next(batch);
     if (!q) {
@@ -158,29 +224,37 @@ try {
       break;
     }
     if (batch.attempts.length===Number(opt['pause-after'])) {
-      batch.pauses.push({start:Date.now(),end:null,reason:'stub checkpoint'});save();break;
+      await Promise.all([...flying.values()].map(f=>f.run));
+      pause({reason:'stub checkpoint'});break;
     }
-    assert(!existsSync(join(out,q.key)),'unfinished attempt: inspect before resuming');
-    const before={};
-    for (const h of providers(q)) before[h]=balance(h,calls);
-    if (!Object.values(before).every(enough)) {
-      const until=Math.max(...Object.values(before).map(b=>b.until??0));
-      batch.pauses.push({start:Date.now(),end:null,reason:'balance',before,until});save();
-      console.log('resume after',until);break;
-    }
-    if (!stub) {
-      for (const h of ['codex','claude']) {
-        env.BENCH_HARNESS=h;
-        const version=execFileSync(join(here,'handoff/agent.mjs'),['--version'],{encoding:'utf8',cwd:home,timeout:15000}).trim();
-        assert.equal(version,config.versions[h],'CLI version drift');
+    if (lanes>1 && q.phase==='formal') {
+      while (!ready.has(q.key)) {
+        fill(q);
+        if (!flying.size) break;
+        await Promise.race([...flying.values()].map(f=>f.run));
       }
+      if (broken) {
+        await Promise.all([...flying.values()].map(f=>f.run));
+        throw broken;
+      }
+      if (!ready.has(q.key)) {pause(hold);break;}
+      const a=ready.get(q.key),used=new Set(calls.map(c=>c.sessionId).filter(Boolean));
+      assert(allCalls([a]).every(c=>!used.has(c.sessionId)),'reused session across questions');
+      calls.push(...allCalls([a]));
+      ready.delete(q.key);
+      batch.pending=[...ready.values()];
+      commit(a);save();
+      continue;
     }
+    if (hold) {pause(hold);break;}
+    assert(!existsSync(join(out,q.key)),'unfinished attempt: inspect before resuming');
+    const before=readings(q);
+    if (!Object.values(before).every(enough)) {pause(low(before));break;}
+    versions();
     const timeout=(q.phase==='conflict'?batch.meter?.parallel:batch.meter?.timeout)??600;
     const item=await execute(q,{app,home,out,stub,calls,timeout,...config});
-    const {steps,...meta}=q;
-    const a={...meta,...item,before,timeout,steps:item.records.map(r=>r.step),hashes:hashes(join(out,q.key))};
-    batch.attempts.push(a);
-    console.log(q.key,calls.length,item.void??'sealed');
+    const a=seal(q,item,before,timeout);
+    commit(a);
     if (!config.smoke && batch.attempts.length===12) {
       batch.debug=debugResult(batch.attempts);
       batch.meter=meter(calls,config);
@@ -189,21 +263,13 @@ try {
     }
     save();
     if (!config.smoke && batch.attempts.length===12) validate(readBatch(out));
-    const halt=item.records.flatMap(r=>r.calls).find(c=>['quota','rate','auth'].includes(c.observation.fault));
-    if (halt && !batch.stop) {
-      const reading=balance(halt.harness,calls);
-      const until=reading.until??Date.now()+300000;
-      batch.pauses.push({start:Date.now(),end:null,reason:halt.observation.fault,reading,until});save();
-      console.log('resume after',until);break;
-    }
+    const halt=halted(a);
+    if (halt && !batch.stop) {pause(limit(halt));break;}
   }
   console.log(out,allCalls(batch.attempts).length,batch.stop??(batch.complete?'complete':'paused'));
 } finally {
   if (app) {
-    await app.runner.shutdown();
-    await new Promise(done=>app.server.close(done));
-    app.store.close();
-    assert(!app.server.listening && !app.runner.getLiveRunIds().length);
+    await close(app);
   }
   if (lock) rmSync(join(out,'.running'),{recursive:true});
   rmSync(home,{recursive:true,force:true});

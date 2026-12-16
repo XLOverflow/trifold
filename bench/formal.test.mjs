@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { request } from './handoff/request.mjs';
 import { account, budget, standard, trials, choose, diagnostics, enough, providers, freeze, gate, nextQuestion, numbers, question, reason } from './plan.mjs';
-import { allCalls, meter, readBatch, validate } from './replay.mjs';
+import { allCalls, meter, readBatch, validate,scorePaths } from './replay.mjs';
 import { analyze } from './analyze.mjs';
 import { skip, inert, fromRaw, instruction, materials } from './audit.mjs';
 import { problem, solve } from './handoff/problem.mjs';
@@ -99,6 +99,24 @@ test('both real routes refuse injected Point identities before looking up a CLI'
       {env:{TRIFOLD_POINT_ID:'outer',PATH:'',TMPDIR:tmpdir()},encoding:'utf8'});
     assert.match(r.stderr,/forbidden inside a Point/);
   }
+});
+
+test('parallel questions keep frozen order and scores, and a pause keeps finished ones',t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'formal-lanes-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const drive=(out,...flags)=>execFileSync(process.execPath,[run,'--formal','--stub','--out',join(root,out),...flags],
+    {env:{HOME:root,PATH:process.env.PATH,TMPDIR:tmpdir()},timeout:60000,stdio:'pipe'});
+  const scores=out=>readBatch(join(root,out)).attempts.map(a=>a.phase==='conflict'?a.key:[a.key,a.void,
+    JSON.stringify(scorePaths(a),(k,v)=>['runs','extra'].includes(k)?v?.length:v)]);
+  drive('serial','--pause-after','16');
+  drive('lanes','--pause-after','12');
+  assert.throws(()=>drive('lanes','--resume','--lanes','3','--pause-after','16'),/frozen configuration drift/);
+  drive('lanes','--resume','--lanes','3','--amend','--pause-after','14');
+  const paused=readBatch(join(root,'lanes'));
+  assert(paused.amended.after===12 && paused.pending.length>0 && paused.pending.every(a=>a.records.length));
+  assert.throws(()=>drive('lanes','--resume','--lanes','2','--amend'),/too late to amend/);
+  drive('lanes','--resume','--lanes','3','--pause-after','16');
+  assert.deepEqual(scores('lanes'),scores('serial'));
 });
 
 test('sealed checkpoint resumes, raw evidence and public replays reject missing or swapped calls',t=>{
