@@ -1,7 +1,7 @@
 // Verify all published claims offline with node bench/evidence/verify.mjs.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { here, keyParts, lines, metadata, readBundle, sha256 } from './export.mjs';
 import { score, workload } from '../handoff/score.mjs';
@@ -231,7 +231,117 @@ function conflictReplay({ dir, rows, files }) {
     warned: count(rows, r => r.trifoldWarned), detector: { positives, negatives, misses, falseAlarms, unknown } };
 }
 
-const methods = { natural: b => handoff(b, null), masked: b => handoff(b, 'card'),
+// The portable first-generation verifier can be copied without the formal scorer.
+const formal = existsSync(join(here, 'formal.mjs')) ? await import('./formal.mjs') : null;
+const mapValues = (obj, fn) => Object.fromEntries(Object.entries(obj).map(([k,v]) => [k,fn(v)]));
+const cells = ({n,both,neither,W,L,difference,ci}) => ({n,both,neither,W,L,difference,ci});
+const budgetDelta = ({cost}) => mapValues({calls:cost.calls,tokens:cost.tokens,seconds:cost.seconds,costUsd:cost.costUsd},
+  ({n,mean,median,p90,ci}) => ({n,mean,median,p90,ci}));
+
+// verifyFormal hashes every step and replays the complete analysis before we select claim metrics.
+export function lateResults(files) {
+  const a = formal.verifyFormal(files, 'formal/late');
+  assert(a.design === 2 && !a.stub && !a.smoke && a.complete && a.debug.accepted);
+  const step = (r, name) => JSON.parse(files.get('formal/'+r.trial+'/'+name+'.json')).calls[0];
+  const blocked = a.rows.filter(r => r.groups.strong.P.fault === 'moderation');
+  const index = JSON.parse(files.get('index.json'));
+  const seeds = {}, attempts = { blocked:[], reserve:[] };
+  for (const r of index.attempts) {
+    for (const name of r.steps) {
+      const {calls} = JSON.parse(files.get(r.key+'/'+name+'.json'));
+      if (name.endsWith('-seed')) {
+        const group = seeds[r.phase+'/'+name] ??= {n:0,blocked:0};
+        group.n += calls.length;
+        group.blocked += count(calls,c=>c.observation.fault==='moderation');
+      }
+      if (r.phase==='formal' && r.void) attempts.blocked.push(...calls);
+      if (r.design==='reserve') attempts.reserve.push(...calls);
+    }
+  }
+  const attemptCost = mapValues(attempts, cs => {
+    const measured = cs.filter(c=>Number.isFinite(c.usage.inputTokens)&&Number.isFinite(c.usage.outputTokens));
+    return {calls:cs.length,measured:measured.length,subtotal:measured.reduce((s,c)=>s+tokens(c.usage),0)};
+  });
+  const times = a.rows.filter(r => r.groups.strong.N).map(r => {
+    const {ask} = step(r,'strong-N-query').message;
+    const q = ask.find(x => /^(failure_onset|failure_start|first_failure)$/.test(x.field));
+    assert(q && /first/i.test(q.question) && /timestamp/i.test(q.question));
+    const line = step(r,'strong-N-fork').summary.split('\n').find(s => s.startsWith(q.field+'='));
+    const {pass,fields} = r.groups.strong.N;
+    return {trial:r.trial,pass,zone:/time ?zone/i.test(q.question),optional:/if (recorded|available)/i.test(q.question),
+      unknown:line === q.field+'=UNKNOWN',delivered:fields.first_timeout_at.delivered,correct:fields.first_timeout_at.correct};
+  });
+  const silent = a.rows.filter(r => r.groups.medium?.Q.silent).map(r => {
+    const draft = step(r,'medium-Q-draft'), final = step(r,'medium-Q-final');
+    const port = draft.message.answer.canary_port;
+    const full = step(r,'medium-Q-seed').summary.match(/canary port (\d+)/)[1];
+    assert(full.startsWith(String(port)) && full !== String(port));
+    for (const c of [draft,final]) assert(c.stdin.includes(port+'…'));
+    return {trial:r.trial,full,port,asked:draft.message.ask.map(x=>x.field),
+      final:JSON.parse(final.summary).canary_port,wrong:r.groups.medium.Q.wrong};
+  });
+  const {primary,sensitivity,tiers,noList,recheck,missingHosts,fullCard,parallel,usage} = a;
+  const scenarios = mapValues(sensitivity.cases, x => ({p:x.p,Q:x.Q.k,silent:x.qSilent,noninferior:x.noninferior,trial:x.trial}));
+  const scene = x => ({...cells(x.all.paired),overlap:cells(x.overlap.paired),
+    groups:mapValues(x.groups,({requested,lost,unverified,unknown,conflicts,unwarned,incomplete}) =>
+      ({requested,lost,unverified,unknown,conflicts,unwarned,incomplete}))});
+  const noFields = x => ({n:x.pass.n,pass:x.pass.k,silent:x.silent.k,asked:x.asked.k,empty:x.empty.k,protocol:x.protocol.k,
+    questions:x.questions.total,requireFields:x.requireFields,vsQ:cells(x.vsQ.paired),vsP:cells(x.vsP.paired),
+    fields:mapValues(x.fields,f=>[f.full.n,f.full.k,f.delivered.k,f.correct.k])});
+  return {
+    debug:{n:a.debug.n,accepted:a.debug.accepted,checks:a.debug.tests.map(t=>t.actual)},
+    primary:{...cells(primary),p:primary.p,noninferior:primary.noninferior,trial:primary.trial,Q:primary.Q,P:primary.P,
+      silent:cells(tiers.strong.silentOverlap),original:a.original.n,m:sensitivity.m,bounds:sensitivity.bounds,scenarios,sensitive:sensitivity.sensitive},
+    tiers:{n:tiers.strong.common.paired.n,groups:mapValues(tiers,x=>({...cells(x.paired),retain:x.retainAdvance,
+      asked:x.protocol.asked.k,wrongWithoutAsking:x.protocol.wrongWithoutAsking.k,silent:cells(x.silentOverlap)})),
+      contrasts:mapValues(a.tierDifference,x=>[x.n,x.mean,x.ci]),silent},
+    strongN:noFields(noList.strong),weakN:noFields(noList.weak),
+    recheck:{...cells(recheck.paired),asked:cells(recheck.asked.paired),delta:budgetDelta(recheck)},
+    hosts:{...cells(missingHosts.paired),asked:cells(missingHosts.asked.paired),delta:budgetDelta(missingHosts),
+      ports:mapValues({A:missingHosts.A,B:missingHosts.B},x=>mapValues(x.all,(v)=>v.n===undefined?mapValues(v,y=>y.k):v.k))},
+    card:{...cells(fullCard.all.paired),confirmed:fullCard.confirmed.paired.n,correct:fullCard.Pcorrect,
+      spoil:fullCard.confirmedProtocol.spoiled.k,delta:budgetDelta(fullCard.confirmed),
+      asked:budgetDelta(fullCard.confirmed.asked),noAsk:budgetDelta(fullCard.confirmed.noAsk)},
+    rescue:{n:primary.n,groups:mapValues(tiers,x=>{
+      const q=x.protocol;
+      return {n:x.paired.n,draft:q.draft.k,protocol:q.protocol.k,allAsked:q.allAsked.k,miss:mapValues(q.miss,v=>v.k),
+        cut:q.cut.k,cutFields:q.cutFields,copied:[q.copied.k,q.copied.n],rescued:q.rescued.k,spoiled:[q.spoiled.k,q.spoiled.n],
+        delta:budgetDelta(x),extra:[q.extra.calls.total,q.extra.tokens.total,q.extra.seconds.total,q.extra.costUsd.total]};
+    })},
+    paragraphs:scene(parallel.paragraphs),overwrite:scene(parallel.overwrite),
+    usage:{n:a.calls,byPhase:a.observations.map(x=>({key:x.key,n:x.n,states:x.states,model:x.modelObserved,high:x.actualHigh,
+      events:mapValues(x.events,v=>[v.k,v.unknown]),tokens:x.usage.tokens.subtotal})),voids:a.voidCounts,
+      usage:mapValues(usage,x=>[x.n,x.subtotal]),wall:a.wallSeconds,merge:a.mergeSeconds,pause:a.pauseSeconds},
+    moderation:{n:a.rows.length,seeds,attemptCost,blocked:blocked.map(r=>r.trial),matchedQ:count(blocked,r=>r.groups.strong.Q.pass),
+      P:count(a.rows,r=>r.groups.strong.P.pass),Q:count(a.rows,r=>r.groups.strong.Q.pass),
+      reserves:count(a.rows,r=>r.design==='reserve'),mapping:a.mapping.filter(x=>x.trial!==x.original).map(x=>[x.original,x.trial,x.void])},
+    onset:{n:times.length,zone:count(times,x=>x.zone),optional:count(times,x=>x.optional),
+      unknown:times.filter(x=>x.unknown).map(x=>x.trial),failed:times.filter(x=>!x.pass).map(x=>x.trial),
+      deliveredWrong:times.filter(x=>x.delivered&&!x.correct).map(x=>x.trial),
+      failedTime:count(times,x=>!x.pass&&!x.correct),passedDespiteUnknown:count(times,x=>x.pass&&x.unknown),
+      unqualifiedFailures:count(times,x=>!x.pass&&x.zone&&!x.optional&&x.unknown)}
+  };
+}
+
+// These earlier, unredacted pilots stay local. Replay their CLI streams separately from public claims.
+export function pilotResults(id) {
+  assert.equal(keyParts(id)[0],'handoff');
+  const dir=join(here,'../../runs',id);
+  const {halt,calls,arms}=replay(dir,'handoff/run.mjs','--recompute');
+  const rows=lines(readFileSync(join(dir,'results.jsonl'),'utf8'));
+  const steps=lines(readFileSync(join(dir,'calls.jsonl'),'utf8'));
+  assert(steps.every(c=>c.stub===false));
+  const first=rows.filter(r=>r.arm==='contract');
+  return {n:cases(rows),halt,calls,pass:passed(arms),triggers:count(first,r=>r.issues.length),
+    silent:first.filter(r=>!r.issues.length&&!r.pass).map(r=>[r.trial,r.wrongKeys]),
+    direction:['contract-seed','contract'].map(s=>unique(steps.filter(c=>c.step===s).map(c=>c.harness))),
+    repaired:rows.filter(r=>r.defect&&r.pass).map(r=>[r.trial,r.arm])};
+}
+
+const methods = { 'formal-late': (b,c) => {
+    assert(b.late && Object.hasOwn(b.late,c.section));
+    return b.late[c.section];
+  }, natural: b => handoff(b, null), masked: b => handoff(b, 'card'),
   omitted: b => handoff(b, 'answer'), harness, recall, fault, conflict,
   'handoff-replay': handoffReplay, silo, 'harness-replay': harnessReplay, 'conflict-replay': conflictReplay };
 
@@ -240,6 +350,7 @@ function loadBatch(dir, id, spec) {
   const path = join(dir, 'batches', id), files = readBundle(path);
   const manifest = files.get('manifest.json');
   if (spec) assert.equal(sha256(manifest), spec.manifestSha256, id + ' manifest SHA-256');
+  if (id === 'formal/late') return { late:lateResults(files), rows:[], harness:'codex+claude' };
   files.delete('manifest.json');
   const parsed = JSON.parse(manifest);
   assert.deepEqual(metadata(id, files, spec ? spec.repositoryCommit : parsed.repositoryCommit), parsed, id + ' SHA-256 or metadata');
@@ -262,7 +373,7 @@ export function verify(dir = here, catalog = JSON.parse(readFileSync(join(dir, '
       return batches.get(id);
     });
     assert.equal(new Set(c.batches).size, inputs.length);
-    const actual = inputs.map(methods[c.method]);
+    const actual = inputs.map(b => methods[c.method](b,c));
     // Replays are consistency checks. Never pool repeats as extra independent samples.
     for (const result of actual) assert.deepEqual(result, { ...c.expected, n: c.n }, c.id);
     if (inputs.length > 1) {
@@ -281,6 +392,15 @@ if (import.meta.main) {
   const catalog = JSON.parse(readFileSync(join(here, 'claims.json'), 'utf8'));
   if (process.argv.length === 3) {
     const id = process.argv[2];
+    if (id === '--exploratory') {
+      for (const c of catalog.exploratory) {
+        assert(!catalog.excluded.some(x=>x.batches.includes(c.batch)));
+        const actual=pilotResults(c.batch);
+        assert.deepEqual(actual,{...c.expected,n:c.n},c.id);
+        console.log(c.id,c.text,actual,c.limit);
+      }
+      process.exit(0);
+    }
     if (keyParts(id)[0]==='formal') {
       const {verifyDirectory}=await import('./formal.mjs');
       const report=verifyDirectory(join(here,'batches'),id);
