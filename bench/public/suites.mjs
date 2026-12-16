@@ -77,8 +77,10 @@ export function workspace(dir, archive, src, setup = () => {}) {
 }
 
 // Read once: a job later replaces HOME, and uv finds its settings and cache there.
+// Same for the binary: a question may install its own uv, which reads another cache.
+const uvBin = execFileSync('which',['uv'],{encoding:'utf8'}).trim();
 const user = homedir(), python = join(user,'.trifold-bench/python'), cache = join(user,'.cache/uv');
-const uv = (args,extra) => execFileSync('uv',['--quiet','pip','install',...args],{...options,timeout:900_000,stdio:['ignore','pipe','pipe'],
+const uv = (args,extra) => execFileSync(uvBin,['--quiet','pip','install',...args],{...options,timeout:900_000,stdio:['ignore','pipe','pipe'],
   env:{PATH:process.env.PATH,HOME:user,UV_CACHE_DIR:cache,UV_PYTHON_INSTALL_DIR:python,...extra}});
 
 // The image's own package versions, so agents test in what the grader uses. Linux GPU wheels have no Mac build.
@@ -104,7 +106,7 @@ P`;
 export function install(home, cwd, spec, offline = true) {
   const env = join(home,'env'), tmp = join(home,'tmp');
   mkdirSync(tmp);
-  execFileSync('uv',['--quiet','venv','--managed-python','-p',spec.python,env],
+  execFileSync(uvBin,['--quiet','venv','--managed-python','-p',spec.python,env],
     {...options,env:{PATH:process.env.PATH,HOME:user,UV_CACHE_DIR:cache,UV_PYTHON_INSTALL_DIR:python}});
   const list = join(home,'lock.txt');
   save(list,spec.lock.join('\n')+'\n');
