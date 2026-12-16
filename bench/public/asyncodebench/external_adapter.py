@@ -12,11 +12,13 @@ import shlex
 import signal
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 
 from agents import AgentAdapter, AgentRunResponse
 
 GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+CONFIG_LOCK = threading.Lock()
 IDENTITY = ["-c", "user.name=external-worker", "-c", "user.email=worker@example.com"]
 
 
@@ -109,8 +111,12 @@ class ExternalCommandAdapter(AgentAdapter):
             if patch:
                 (tmp / "patch").write_bytes(patch)
                 transfer(request.workspace.file_upload, tmp / "patch", f"{base}.patch")
-                remote(f"git apply --index {base}.patch && "
-                       f"git {shlex.join(IDENTITY)} commit -qm 'External worker result'")
+                # Upstream's merge commit needs an identity and relies on the agent having
+                # set one. Worktrees share the config file, so writes must not overlap.
+                with CONFIG_LOCK:
+                    remote("git config user.name 'AsynCodeBench Bootstrap' && "
+                           "git config user.email asyncodebench@example.com")
+                remote(f"git apply --index {base}.patch && git commit -qm 'External worker result'")
         return AgentRunResponse(
             **usage,
             # Upstream rejects a whole artifact over these; here they are dropped

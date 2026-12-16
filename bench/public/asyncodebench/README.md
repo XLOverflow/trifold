@@ -1,13 +1,46 @@
-# AsynCodeBench 单题试接
+# AsynCodeBench 单题接入
 
-**未接通 Trifold worker。** 选用本地 v0.4.2 的 `asyncodebench:cachetools` 和原生 `async_private` 协议。两个独立工作树、分工、合并和探针都归上游管理。
+在 Apple 芯片的 Mac 上，用 Docker 跑 `asyncodebench:cachetools` 的原生 `async_private` 协议（两个 worker）。分工、工作树、合并、探针和判分都归上游。写代码的命令在容器外运行，由 `external_adapter.py` 接入。**还没有跑过真实模型。**
 
-从仓库根目录运行以下命令。
+## 安装
 
-- `node bench/public/asyncodebench/run.mjs --check` 校验发布清单中指标文件的 SHA-256，用合成探针检查全过、全错、部分失败、无最终检查点和缺探针。合成数据只验证读数逻辑。
-- `node bench/public/asyncodebench/run.mjs --stub` 预检上游环境。缺条件时列出原因并退出 2。条件齐全时使用上游 DiagnosticAgentAdapter 跑两轮，写入新的 `runs/asyncodebench-stub-*/`。这个适配器只检查工作目录，不解题。
-- `node bench/public/asyncodebench/run.mjs --score <单轮原版输出目录>` 核对任务、协议、场景和指标快照，读取最后一个 final_integrated 检查点。每条依赖的集成探针全部通过才算接上，分母为全部 5 条依赖，共 38 个不同集成探针。缺数据报错。此读数不能替代原版 validate-run 的完整有效性检查。
+在 `reference/public/AsynCodeBench` 下运行，需要 uv、Python 3.12 和 Docker。这是上游 `scripts/setup_evaluation.sh` 的前半部分，省掉了它的测试和 `.env` 文件。
 
-**本机阻塞**　当前是 macOS arm64。上游要求 Linux x86_64，Docker 守护进程不可用，原版 CLI 虚拟环境和锁定的 OpenHands SDK 均未就绪。未安装依赖或启动容器。未产生原版成绩，也未验证真实标准解、空解和用量。
+```bash
+PY=$(uv python find 3.12)
+$PY scripts/materialize_openhands_sdk.py --require-clean
+uv sync --frozen --extra dev --python $PY --project reproductions/async-swe-agents
+reproductions/async-swe-agents/.venv/bin/python scripts/check_openhands_runtime_consistency.py --require-clean
+```
 
-**替换 worker 的阻塞**　见 `reference/public/AsynCodeBench/docs/AGENT_ADAPTER.md` 和 `reproductions/async-swe-agents/agents/loader.py`。加载器只接受 Python AgentAdapter 实例。它的 execute(request) 需要通过活的 request.workspace 在分配的容器目录里工作，返回 AgentRunResponse。仅用 Node 标准库无法直接注册这个类。继续接入需要上游提供外部进程接口，或允许一层 Python 适配代码并准备原生环境。未另写调度器，也没有把诊断适配器算成 Trifold。
+第一次运行会拉取任务镜像并构建约 4.7 GB 的 x86 运行镜像。
+
+## 命令
+
+从仓库根目录运行。
+
+- `node bench/public/asyncodebench/run.mjs --check` 用合成探针检查读数逻辑，不需要 Docker。
+- `--stub` 用上游的诊断适配器跑两轮，不解题。
+- `--command '<argv 的 JSON 数组>'` 用外部命令跑一轮，然后做上游的 `validate-run` 并读分。任一 worker 报错就失败。结果写入新的 `runs/asyncodebench-external-*/1/`。
+- `--score <单轮输出目录>` 重新读分。5 条依赖、38 个不同的集成探针，一条依赖的探针全部通过才算接上。
+
+## 外部命令的约定
+
+- 两个 worker 同时各启动一次同一条命令。提示词从标准输入传入，其中的容器路径已换成本地路径。
+- 当前目录是工作树的临时副本，是一个只有一次提交的 git 仓库。命令结束后删除。
+- 标准输出是 JSON 行，至少有一行 `type` 为 `turn.completed` 或 `result`，且带 `usage.input_tokens` 和 `usage.output_tokens`。`codex exec --json` 和 `claude -p --output-format stream-json --verbose` 的输出就是这种格式。没有用量算失败，不记成 0。
+- 退出码非 0 或超过 1800 秒算失败，改动不带回。
+- 原始输出存为 `external_<worker>_r1.stdout` 和 `.stderr`。
+
+## 和官方设置的差别
+
+- 主机是 macOS arm64，容器是 x86 模拟。官方要求 Linux x86_64。
+- 设了 `DOCKER_DEFAULT_PLATFORM=linux/amd64`。锁定的 SDK 在本地构建时不传平台参数（`build.py` 第 839 行），否则镜像会标成 arm64，无法启动。
+- `LLM_API_KEY` 和 `LLM_BASE_URL` 是占位值，地址指向不可用的端口。运行记录里的模型名是 `test/no-model-call`，真实模型要看命令配置。
+- 写范围外的改动不带回，只记在 `dropped_out_of_scope`。官方会因此拒收整份产物，所以这里更宽松。
+- 官方的 100 次模型响应上限和禁网规则管不到外部命令。`iterations` 是命令自报的轮数或条目数，口径不同。
+- 适配器在容器仓库里写入 git 身份。上游靠 agent 自己设置，没有身份时第二个合并会失败。
+- 上游的 `official_aggregate: true` 不检查以上差别，不能据此当官方成绩引用。
+- `runtime.txt` 含模拟环境里的探针时间。worker 用时看 `agent_adapter_executions.jsonl`。
+
+**答案泄漏**　上游虚拟环境 `.venv` 里装了完整的 cachetools。不要把它放进外部命令的 PATH，外部命令也应只能读当前目录。
