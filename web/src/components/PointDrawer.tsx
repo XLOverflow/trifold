@@ -30,7 +30,7 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import { HARNESSES } from '../../../shared/types.ts';
+import { HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
@@ -98,6 +98,7 @@ interface PointDrawerProps {
       lockedByHuman?: boolean;
       harness?: HarnessKind;
       model?: string | null;
+      effort?: ReasoningEffort | null;
       conclusion?: PointConclusion | null;
     },
   ) => Promise<void>;
@@ -364,6 +365,7 @@ export function PointDrawer({
   const harnessInfo = harnesses.find((h) => h.kind === point.harness);
   const modelOptions = harnessInfo?.models ?? [];
   const defaultModel = defaultModelLabel(point.harness, harnessInfo, defaultEffort);
+  const hasEffort = point.harness !== 'dsh' && point.harness !== 'cursor';
   const modelLabel = (id: string) => harnessInfo?.modelLabels?.[id] ?? id;
 
   const handleToggleLock = async () => {
@@ -605,7 +607,7 @@ export function PointDrawer({
             }
             aria-label={tr('选择模型')}
           >
-            <option value="">{defaultModel}</option>
+            <option value="">{point.effort && hasEffort ? tr('默认模型') : defaultModel}</option>
             {modelOptions.map((m) => (
               <option key={m} value={m}>
                 {modelLabel(m)}
@@ -1187,6 +1189,18 @@ export function PointDrawer({
                     {tr('下次运行策略：')}{tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])}
                   </span>
                 )}
+                <select
+                  className="tf-select tf-mono"
+                  style={{ width: 'auto', height: 24, padding: '0 4px', fontSize: 'var(--text-caption)' }}
+                  value={hasEffort ? point.effort ?? '' : ''}
+                  disabled={live || !hasEffort}
+                  onChange={(e) => void onUpdatePoint(point.id, { effort: (e.target.value || null) as ReasoningEffort | null })}
+                  aria-label={tr('选择思考强度')}
+                  title={tr('思考强度。模型不支持时使用最接近的较低强度')}
+                >
+                  <option value="">{hasEffort ? tr('默认强度') : point.harness === 'dsh' ? tr('随配置') : '—'}</option>
+                  {REASONING_EFFORTS.map((level) => <option key={level} value={level}>{level}</option>)}
+                </select>
               </div>
 
               {showHistory && !pendingRerun && contextPlan && (contextPlan.upstreams.length > 0 || contextPlan.hasSelfSyncDelta) && (
