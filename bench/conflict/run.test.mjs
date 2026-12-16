@@ -131,7 +131,8 @@ test('invalid live options fail before binary discovery', () => {
   }
 });
 
-test('fake executable exercises live arguments, isolation, token stop and missing usage', t => {
+const gateD = spawnSync(process.execPath, [join(import.meta.dirname, '../plan/check.mjs'), 'D']).status === 0;
+test('fake executable exercises live arguments, isolation, token stop and missing usage', { skip: !gateD && 'this older entry stays closed until gate D' }, t => {
   const dir = workspace(t);
   const bin = join(dir, 'cli', 'bin');
   mkdirSync(bin, { recursive: true });

@@ -1,3 +1,4 @@
+import { requireRun } from '../plan/check.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -113,6 +114,7 @@ const plan = { stub: Boolean(stub), first, trials, repeats, single, effort, minC
   notApplicable: cross ? { fork: '不适用：跨厂商无法复制原生会话' } : {} };
 accessSync(agent, constants.X_OK);
 if (opt.real && (process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID)) throw Error('Real runs forbidden inside a Point');
+if (opt.real) requireRun();
 for (const key of Object.keys(process.env)) if (key.startsWith('TRIFOLD_') || key.startsWith('BENCH_')) delete process.env[key];
 const { startServer } = await import('../../subjects/main/server/src/index.ts');
 const base = join(root, 'runs/handoff');

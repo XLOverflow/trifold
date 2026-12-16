@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { request } from './handoff/request.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readCodexCumulativeUsage } from '../subjects/main/server/src/harnesses/parsers.ts';
@@ -10,44 +10,14 @@ import { hash, problem, solve } from './handoff/problem.mjs';
 import { grade } from './handoff/score.mjs';
 import { setup, snapshot, integrate } from './conflict/workspace.mjs';
 import { conflictProblem, simulate } from './conflict/problem.mjs';
-import { auditCall, fromRaw, instruction, cards, materials, skip } from './audit.mjs';
-import { callCount, gate, question, trials, tiers } from './plan.mjs';
-import { requireApproval } from './plan/check.mjs';
+import { auditCall, auditClaudeEdit, editTools, effective, instruction, cards, materials, skip } from './audit.mjs';
+import { callCount, gate, stage03, tiers } from './plan.mjs';
+import { requireRun } from './plan/check.mjs';
 import { isolatedArgs } from './handoff/agent.mjs';
 
 const here=import.meta.dirname;
 const harnessFor=tier=>tier==='claude'?'claude':'codex';
 
-// P and Q each get one additional fresh reader in the other CLI. Neither
-// investigations nor the Q investigator's reply are run a second time.
-export function stage03() {
-  const handoff=trials.slice(0,24).map((trial,slot)=>{
-    const q=question('formal',trial,3,slot,'v2');
-    const steps=q.steps.filter(s=>s.group!=='R');
-    for (const tier of tiers) {
-      if (!steps.some(s=>s.tier===tier && s.group==='N')) {
-        const seedId=tier+'-Q-seed', request=tier+'-N-query', reply=tier+'-N-fork';
-        const base={source:tier,tier,group:'N',seedId};
-        steps.push({...base,id:request,kind:'query',deps:[seedId]},
-          {...base,id:reply,kind:'fork',deps:[request],request},
-          {...base,id:tier+'-N-final',kind:'final',deps:[reply],request});
-      }
-    }
-    for (const source of ['strong','claude']) for (const group of ['P','Q']) {
-      const original=steps.find(s=>s.id===source+'-'+group+'-final');
-      steps.push({...original,id:source+'-'+group+'-cross',tier:source==='strong'?'claude':'strong'});
-    }
-    return {...q,design:'stage03',steps};
-  });
-  const conflict=trials.slice(0,22).map((trial,slot)=>{
-    const q=question('conflict',trial,3,slot,'v2');
-    const pairing=slot<4?'codex':slot<13?'claude':'mixed';
-    const roles=pairing==='codex'?['strong','strong']:pairing==='claude'?['claude','claude']:
-      slot%2?['strong','claude']:['claude','strong'];
-    return {...q,design:'stage03',pairing,steps:q.steps.map(s=>({...s,tier:roles.includes('claude')?'claude':'strong',roles}))};
-  });
-  return [...handoff,...conflict];
-}
 // The Trifold wrapper is the leader of the detached process group. Signal 0 only probes existence.
 // A group may need a moment to exit after its last event, so only one that outlives the grace period counts.
 async function residual(pid) {
@@ -73,6 +43,14 @@ function scenario(q,s,fixture) {
     if (s.id==='strong-C-draft' && q.slot===36) return 'all';
     if (s.id==='strong-C-final' && q.slot===36) return 'spoil';
   }
+  // One known fault per slot, for every tier, so scoring the new steps is tested too.
+  if (q.design==='stage03' && s.kind!=='pair') {
+    if (s.id==='claude-P-cross' && q.slot===2) return 'moderation';
+    if (s.kind==='final' && s.id.endsWith('-cross') && q.slot===8) return 'spoil';
+    if (s.kind==='draft') return ['','none','','wrong','invalid','all','prefix'][q.slot]??'';
+    if (s.kind==='query' && q.slot===1) return 'none';
+    if (s.kind==='fork' && q.slot===7) return 'truncate';
+  }
   if (s.kind==='seed') return s.group==='P'?'complete':q.slot===6?'prefix':'omit';
   return '';
 }
@@ -80,7 +58,7 @@ export async function execute(q,ctx) {
   const {app,home,stub,models,calls,out,versions,timeout}=ctx;
   if (!stub) {
     assert(!process.env.TRIFOLD_POINT_ID && !process.env.TRIFOLD_RUN_ID,'Real runs forbidden inside a Point');
-    requireApproval(ctx.subject==='after'?'D':'A');
+    requireRun(ctx.stage,ctx.subject);
   }
   assert.equal(process.env.BENCH_MODE,stub?'stub':'real');
   const {store,runner}=app;
@@ -203,7 +181,7 @@ export async function execute(q,ctx) {
     const tasks=roots.map(workspace);
     const points=targets.map((k,i)=>store.createPoint({...tasks[i]??tasks[0],title:'Edit '+k,
       harness:harnessFor(roles[i]),model:models[roles[i]],prompt:'Increment '+k+' in pools.json. '+(scene==='paragraphs'?'Preserve paragraphs.':'Rewrite the entire file as compact single-line JSON.')+' Keep other values unchanged. Edit only this file. Do not commit.'}).point.id);
-    Object.assign(process.env,{BENCH_DIR:dest,BENCH_SYNC:sync,BENCH_SCENE:scene,BENCH_ORDER:s.order,BENCH_SUBJECT:ctx.subject??'main',
+    Object.assign(process.env,{BENCH_DIR:dest,BENCH_SYNC:sync,BENCH_SCENE:scene,BENCH_ORDER:s.order,BENCH_SUBJECT:ctx.subject??'',BENCH_STAGE:ctx.stage??'',
       BENCH_ROLES:JSON.stringify({[points[0]]:'A',[points[1]]:'B'})});
     const snapshots=[];
     function sample() {
@@ -218,9 +196,7 @@ export async function execute(q,ctx) {
     return {step:s.id,calls:group,snapshots,merge,mergeMs:merge?performance.now()-start:0,trace:stub?stream(join(sync,'trace.jsonl')):null};
   }
   for (const step of q.steps) {
-    // Even if Q had no follow-up, the other reader still needs the original card.
-    const s=step.id.endsWith('-cross') && step.request && prior[step.request]?.message?.ask.length===0
-      ? {...step,request:undefined,deps:[step.seedId]}:step;
+    const s=effective(step,prior);
     const why=skip(s,prior);
     if (!why) assert.equal(gate(calls,pair?2:1,ctx),null,'cap');
     const entry=why?{step:s.id,skip:why,calls:[]}:await (pair?conflict(s):handoff(s));
@@ -238,38 +214,13 @@ export async function execute(q,ctx) {
   return result;
 }
 
-// Claude's edit worker has different permissions from a read-only handoff.
-const editTools=['Read','Edit','Write'];
-function auditClaudeEdit(c,stub) {
-  const {text,sessions,...obs}=fromRaw(c);
-  assert.equal(c.clock.runId,c.runId);
-  assert.equal(c.clock.pointId,c.pointId);
-  assert.equal(c.strategy,'fresh');
-  assert.equal(c.args[c.args.indexOf('--model')+1],c.model);
-  assert.equal(c.args[c.args.indexOf('--effort')+1],'high');
-  assert.equal(c.args[c.args.indexOf('--tools')+1],editTools.join(','));
-  assert(!c.crossReads && !c.artifacts);
-  const init=c.raw.find(row=>row.subtype==='init');
-  if (!stub && init) assert(!init.mcp_servers.length && !init.skills.length &&
-    init.plugins.every(p=>p.path==='builtin') && init.tools.every(t=>editTools.includes(t)));
-  for (const row of c.raw) for (const part of Array.isArray(row.message?.content)?row.message.content:[]) {
-    if (part.type!=='tool_use') continue;
-    assert(editTools.includes(part.name) && resolve(c.clock.cwd,part.input.file_path)===join(c.clock.cwd,'pools.json'),'unexpected edit tool or path');
-  }
-  if (c.runStatus==='done') {
-    assert(init && c.sessionId && text===c.summary);
-    assert.deepEqual(sessions,[c.sessionId]);
-  }
-  return {...obs,empty:!text,processResidual:c.processResidual??null};
-}
-
 async function claudeEdit() {
   const {HOME,PATH,CLAUDE_CONFIG_DIR,BENCH_DIR,BENCH_MODE,BENCH_ROLES,BENCH_SYNC,BENCH_SCENE,BENCH_ORDER,
     TRIFOLD_POINT_ID:pointId,TRIFOLD_RUN_ID:runId}=process.env;
   const role=JSON.parse(BENCH_ROLES)[pointId];
   assert(['A','B'].includes(role) && ['stub','real'].includes(BENCH_MODE));
   const stub=BENCH_MODE==='stub';
-  if (!stub) requireApproval(process.env.BENCH_SUBJECT==='after'?'D':'A');
+  if (!stub) requireRun(process.env.BENCH_STAGE,process.env.BENCH_SUBJECT);
   const flags=process.argv.slice(2);
   const prompt=readFileSync(0);
   if (flags.includes('--version') || flags.includes('--input-format')) {

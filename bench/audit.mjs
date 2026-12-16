@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { join, resolve } from 'node:path';
 import { parseClaudeStreamLine, parseCodexStreamLine } from '../subjects/main/server/src/harnesses/parsers.ts';
 import { request } from './handoff/request.mjs';
 import { legacyDiagnostics, diagnostics, reason } from './plan.mjs';
@@ -23,6 +24,9 @@ export function instruction(s, prior) {
   if (s.kind==='ask') return repair(s.group,prior[prefix(s)+'first'].issues);
   return answer;
 }
+// Even if Q had no follow-up, the other reader still needs the original card.
+export const effective=(s,prior)=>s.id.endsWith('-cross') && s.request && prior[s.request]?.message?.ask.length===0
+  ? {...s,request:undefined,deps:[s.seedId]}:s;
 export function skip(s,prior) {
   if (s.seedId) {
     const usable=id=>done(prior[id]) && !prior[id].observation.fault;
@@ -201,8 +205,33 @@ export function auditCall(c,s,prior,stub,problemHash) {
   }
   return {...obs,empty:!text,processResidual:c.processResidual??null};
 }
+// Claude's edit worker has different permissions from a read-only handoff.
+export const editTools=['Read','Edit','Write'];
+export function auditClaudeEdit(c,stub) {
+  const {text,sessions,...obs}=fromRaw(c);
+  assert.equal(c.clock.runId,c.runId);
+  assert.equal(c.clock.pointId,c.pointId);
+  assert.equal(c.strategy,'fresh');
+  assert.equal(c.args[c.args.indexOf('--model')+1],c.model);
+  assert.equal(c.args[c.args.indexOf('--effort')+1],'high');
+  assert.equal(c.args[c.args.indexOf('--tools')+1],editTools.join(','));
+  assert(!c.crossReads && !c.artifacts);
+  const init=c.raw.find(row=>row.subtype==='init');
+  if (!stub && init) assert(!init.mcp_servers.length && !init.skills.length &&
+    init.plugins.every(p=>p.path==='builtin') && init.tools.every(t=>editTools.includes(t)));
+  for (const row of c.raw) for (const part of Array.isArray(row.message?.content)?row.message.content:[]) {
+    if (part.type!=='tool_use') continue;
+    assert(editTools.includes(part.name) && resolve(c.clock.cwd,part.input.file_path)===join(c.clock.cwd,'pools.json'),'unexpected edit tool or path');
+  }
+  if (c.runStatus==='done') {
+    assert(init && c.sessionId && text===c.summary);
+    assert.deepEqual(sessions,[c.sessionId]);
+  }
+  return {...obs,empty:!text,processResidual:c.processResidual??null};
+}
+
 export function validateStep(c,s,prior,stub,reused=false,problemHash) {
-  const expected=auditCall(c,s,prior,stub,problemHash);
+  const expected=s.kind==='pair' && c.harness==='claude'?auditClaudeEdit(c,stub):auditCall(c,s.kind==='pair'?{...s,tier:c.tier}:s,prior,stub,problemHash);
   if (reused) expected.fault='wrong session';
   assert.deepEqual(c.observation,expected);
   if (s.kind==='first'||s.kind==='masked') {

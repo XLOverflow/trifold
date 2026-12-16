@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, lstatSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { calibration, choose, confirm, freeze, gate, nextQuestion, standard, enough, providers, budget, question } from './plan.mjs';
-import { validateStep, skip, done, resume, prefix, materials, receivedCards } from './audit.mjs';
+import { validateStep, skip, done, resume, prefix, materials, receivedCards, effective } from './audit.mjs';
 import { hash, problem, solve } from './handoff/problem.mjs';
 import { keys } from './handoff/check.mjs';
 import { grade } from './handoff/score.mjs';
@@ -128,7 +128,7 @@ export function debugResult(attempts) {
 export function next(batch) {
   const {attempts}=batch;
   if (batch.config.design===2) {
-    if (batch.config.smoke) return batch.plan.planned[attempts.length];
+    if (batch.config.smoke||batch.config.stage) return batch.plan.planned[attempts.length];
     if (attempts.length<12) return batch.plan.debug[attempts.length];
     if (!batch.debug?.accepted) return;
     return nextQuestion(batch.plan,attempts.slice(12));
@@ -150,7 +150,7 @@ export function validate(batch) {
   const modern=config.design===2,legacySmoke=!modern && batch.attempts[0]?.key==='formal/466';
   if (modern) {
     assert.equal(typeof config.smoke,'boolean');
-    assert.deepEqual(batch.plan,freeze(undefined,config.smoke),'frozen plan mismatch');
+    assert.deepEqual(batch.plan,freeze(undefined,config.smoke,config.stage),'frozen plan mismatch');
     if (config.subject!==undefined) {
       assert(['main','after'].includes(config.subject),'invalid subject');
       assert.match(config.planSha256,/^[a-f0-9]{64}$/);
@@ -184,7 +184,7 @@ export function validate(batch) {
       assert.equal(a.draw,q.draw);
     }
     const files=modern&&q.phase!=='conflict'?problem(q.phase,q.level,q.trial,true).files:null;
-    assert.equal(a.timeout,(modern?q.phase==='debug'||config.smoke:past.length<6)?600:q.phase==='conflict'?batch.meter.parallel:batch.meter.timeout);
+    assert.equal(a.timeout,(modern?q.phase==='debug'||config.smoke||config.stage:past.length<6)?600:q.phase==='conflict'?batch.meter.parallel:batch.meter.timeout);
     for (const h of providers(q)) {
       assert.equal(!!a.before[h]?.simulated,config.stub);
       assert(enough(a.before[h]));
@@ -193,7 +193,7 @@ export function validate(batch) {
     const prior={};
     let fault=null;
     for (const [i,r] of a.records.entries()) {
-      const s=q.steps[i],pair=s.kind==='pair';
+      const s=modern?effective(q.steps[i],prior):q.steps[i],pair=s.kind==='pair';
       assert.equal(s.id,r.step);
       if (!modern) assert.equal(fault,null);
       const why=skip(s,prior);
@@ -240,7 +240,7 @@ export function validate(batch) {
     assert(!modern&&fault||a.records.length===q.steps.length,'incomplete attempt');
     past.push(a);
   }
-  if (modern && !config.smoke && past.length>=12) {
+  if (modern && !config.smoke && !config.stage && past.length>=12) {
     assert.deepEqual(batch.debug,debugResult(past));
     if (batch.complete) assert.equal(batch.stop??null,batch.debug.accepted?null:'debug failed');
     assert.deepEqual(batch.meter,meter(allCalls(past.slice(0,12)),config));
@@ -263,14 +263,14 @@ export function scorePaths(a) {
   const {facts}=solve(problem(a.phase,a.level,a.trial).files);
   const steps=Object.fromEntries(a.records.map(r=>[r.step,r.calls[0]]));
   const groups={};
-  for (const name of Object.keys(steps).filter(k=>k.endsWith('-final'))) {
-    const [tier,g]=name.split('-');
+  for (const name of Object.keys(steps).filter(k=>/-(final|cross)$/.test(k))) {
+    const [tier,g,role]=name.split('-'),cross=role==='cross';
     const get=(group,role)=>steps[tier+'-'+group+'-'+role];
     const seed=get(({C:'P',N:'Q',R:'Q',B:'A'})[g]??g,'seed');
     const draft=get(({R:'Q',B:'A'})[g]??g,g==='N'?'query':'draft');
     const reply=get(g,g==='R'?'recheck':'fork'), final=steps[name];
     const msg=draft?.message, ask=msg?.ask, asked=!!ask?.length, names=ask?.map(x=>x.field)??[];
-    const direct=g==='P', query=g==='N', useDraft=!query && ask?.length===0;
+    const direct=g==='P', query=g==='N', useDraft=!cross && !query && ask?.length===0;
     const path=[seed,draft,reply,final].filter(Boolean);
     const fault=path.find(c=>c.observation.fault)?.observation.fault??null;
     const complete=!fault && done(seed) && (direct || done(draft)&&!!msg&&(!asked||done(reply))) && (useDraft||done(final));
@@ -301,7 +301,7 @@ export function scorePaths(a) {
         response:port==='UNKNOWN'?'unknown':/^\d+$/.test(port)?port===facts.canary_port?'correct':'incorrect':'other',
         delivered:fields.canary_port.delivered,correct:fields.canary_port.correct,
         seven:complete&&seven(last,facts),damaged:parsed&&seven(first,facts)&&!(complete&&seven(last,facts))}};
-    (groups[tier]??={})[g]=branch;
+    (groups[tier]??={})[cross?g+'-cross':g]=branch;
   }
   return {trial:a.trial,slot:a.slot,design:a.design,groups};
 }

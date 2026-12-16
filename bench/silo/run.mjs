@@ -1,3 +1,4 @@
+import { requireRun } from '../plan/check.mjs';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { accessSync, appendFileSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync,
@@ -29,6 +30,7 @@ if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) throw Error('In
 if (!positive(maxCalls) || (maxTokens !== null && !positive(maxTokens))) throw Error('Need positive --max-tokens and valid call limit');
 if (!stub && (!opt.model || /^-|\s|^default$/i.test(opt.model) || !opt['config-dir'])) throw Error('--real requires explicit --model and --config-dir');
 if (stub && (opt.model || opt['config-dir'])) throw Error('No login or model in stub mode');
+if (opt.real) requireRun();
 const config = stub ? null : realpathSync(opt['config-dir']);
 if (config && (!statSync(config).isDirectory() ||
   [homedir(), join(homedir(), '.codex'), process.env.CODEX_HOME].some(p => p && existsSync(p) && realpathSync(p) === config) ||

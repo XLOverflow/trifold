@@ -1,3 +1,4 @@
+import { requireRun } from '../plan/check.mjs';
 import assert from 'node:assert/strict';
 import { setup, snapshot, integrate } from './workspace.mjs';
 import { execFileSync } from 'node:child_process';
@@ -40,6 +41,7 @@ if (config && (!statSync(config).isDirectory() ||
     (existsSync(join(config, 'skills')) && readdirSync(join(config, 'skills')).some(f => f !== '.system'))))
   throw Error('Supply a dedicated Codex login directory without personal configuration');
 if (opt.real && (process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID)) throw Error('Real runs forbidden inside a Point');
+if (opt.real) requireRun();
 for (const key of Object.keys(process.env)) if (/^(TRIFOLD_|BENCH_)/.test(key)) delete process.env[key];
 const root = resolve(import.meta.dirname, '../..');
 const read = path => readFileSync(path, 'utf8');

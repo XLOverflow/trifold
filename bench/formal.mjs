@@ -5,19 +5,19 @@ import { homedir,tmpdir } from 'node:os';
 import { dirname,join,resolve,sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { batchBudget,callCount,freeze,providers,enough,account,gate } from './plan.mjs';
-import { requireApproval } from './plan/check.mjs';
+import { requireRun } from './plan/check.mjs';
 import { hash } from './handoff/problem.mjs';
 import { allCalls,encode,hashes,load,meter,next,readBatch,debugResult,validate } from './replay.mjs';
 import { execute } from './execute.mjs';
 import { open,close } from './lane.mjs';
 
 const flag={type:'boolean'},str={type:'string'};
-const {values:opt}=parseArgs({options:{formal:flag,stub:flag,real:flag,out:str,resume:flag,preflight:str,smoke:flag,'fail-debug':flag,'pause-after':str,lanes:str,amend:flag,subject:str,cap:str}});
+const {values:opt}=parseArgs({options:{formal:flag,stub:flag,real:flag,out:str,resume:flag,preflight:str,smoke:flag,'fail-debug':flag,'pause-after':str,lanes:str,amend:flag,subject:str,cap:str,stage:str}});
 assert(opt.formal && !!opt.stub!==!!opt.real && opt.out,'--formal (--stub | --real) --out runs/formal/NAME');
 if (opt.real && (process.env.TRIFOLD_POINT_ID||process.env.TRIFOLD_RUN_ID)) throw Error('Real runs forbidden inside a Point');
 const subject=(opt.subject??'main').replace(/^subjects\//,'');
 assert(['main','after'].includes(subject),'--subject main or after');
-if (opt.real) requireApproval(subject==='main'?'A':'D');
+if (opt.real) requireRun(opt.stage,subject);
 const lanes=Number(opt.lanes??1);
 assert(Number.isInteger(lanes)&&lanes>=1&&lanes<=24,'--lanes 1 to 24');
 const stub=!!opt.stub,here=import.meta.dirname,root=dirname(here),out=resolve(opt.out);
@@ -29,7 +29,7 @@ if (existsSync(out)) {
   assert.equal(load(join(out,'index.json')).config.design,2,'legacy batch is read-only');
 }
 for (let d=dirname(out);d!==dirname(d);d=dirname(d)) assert(!existsSync(join(d,'index.json')),'nested batch forbidden');
-const plan=freeze(undefined,!!opt.smoke);
+const plan=freeze(undefined,!!opt.smoke,opt.stage);
 const budget=batchBudget(plan,opt.cap===undefined?undefined:Number(opt.cap));
 const snapshotRoot=join(root,'subjects',subject);
 const home=realpathSync(mkdtempSync(join(tmpdir(),'measurement-')));
@@ -91,7 +91,7 @@ function configure() {
       ...(!stub?{control:p.control,toolsOff:p.toolsOff,isolated:p.isolated,traceSha256:p.traceSha256}:{})};
   }
   const scripts=readdirSync(here,{recursive:true}).filter(x=>x.endsWith('.mjs')&&!x.includes('batches/')).sort();
-  return {stub,subject,commit:readFileSync(snapshotRoot+'.commit','utf8').trim(),node:process.version,
+  return {stub,subject,...(opt.stage?{stage:opt.stage}:{}),commit:readFileSync(snapshotRoot+'.commit','utf8').trim(),node:process.version,
     models,versions,proof,configHash:hash(JSON.stringify({configs,bins})),design:2,lanes,smoke:!!opt.smoke,fixture:opt['fail-debug']?'fail-debug':null,
     ...budget,claudeUsdLimit:null,designHash:hash(readFileSync(join(here,'DESIGN.md'))),planSha256:hash(readFileSync(join(here,'PLAN.md'))),
     pairSeconds:input.pairSeconds??21,claudeSeconds:input.claudeSeconds??13,claudeCost:input.claudeCost??.04,
@@ -186,7 +186,7 @@ try {
     child.on('message',x=>{item=x;});
     child.on('error',fail);
     child.on('exit',code=>code===0&&item?done(item):fail(Error('lane failed '+q.key)));
-    child.send({q,ctx:{out,stub,subject,timeout,models:config.models,versions:config.versions,fixture:config.fixture}});
+    child.send({q,ctx:{out,stub,subject,stage:opt.stage,timeout,models:config.models,versions:config.versions,fixture:config.fixture}});
   });
   // Starts in frozen order and commits in frozen order. Finished questions wait in `pending`.
   function fill(q) {
@@ -255,14 +255,15 @@ try {
     const item=await execute(q,{app,home,out,stub,calls,timeout,...config});
     const a=seal(q,item,before,timeout);
     commit(a);
-    if (!config.smoke && batch.attempts.length===12) {
+    const debugged=!config.smoke && !config.stage && batch.attempts.length===12;
+    if (debugged) {
       batch.debug=debugResult(batch.attempts);
       batch.meter=meter(calls,config);
       console.log(JSON.stringify({debug:batch.debug,meter:batch.meter}));
       if (!batch.debug.accepted) batch.stop='debug failed';
     }
     save();
-    if (!config.smoke && batch.attempts.length===12) validate(readBatch(out));
+    if (debugged) validate(readBatch(out));
     const halt=halted(a);
     if (halt && !batch.stop) {pause(limit(halt));break;}
   }

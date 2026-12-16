@@ -13,6 +13,11 @@ export function requireApproval(gate) {
   assert.equal(record.planSha256, hash('sha256', read('../PLAN.md')), `关卡 ${gate} 的计划哈希不符，需重新批准`);
 }
 
+// 真实运行必须说明属于哪一步。没说明或不认识的一律按关卡 D 处理。
+export function requireRun(stage, subject) {
+  requireApproval(subject === 'main' ? { '0.2': 'A', '0.3': 'A', '0.4-pilot': 'A', '0.4': 'B', '1.1': 'C' }[stage] ?? 'D' : 'D');
+}
+
 // 只核对覆盖范围和字段，不执行表中的命令，也不判定实验是否通过。
 // stage '0' 只要求阶段 0 的行有证据；不传则要求全部。
 export function checkTrace(stage = '') {

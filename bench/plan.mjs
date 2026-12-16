@@ -120,11 +120,46 @@ export function question(phase,trial,level,slot,design='legacy') {
   return q;
 }
 
+// Scene alternates with the slot, so the mixed pairs swap roles every second slot.
+// P and Q each get one additional fresh reader in the other CLI. Neither
+// investigations nor the Q investigator's reply are run a second time.
+export function stage03() {
+  const handoff=trials.slice(0,24).map((trial,slot)=>{
+    const q=question('formal',trial,3,slot,'v2');
+    const steps=q.steps.filter(s=>s.group!=='R');
+    for (const tier of tiers) {
+      if (!steps.some(s=>s.tier===tier && s.group==='N')) {
+        const seedId=tier+'-Q-seed', request=tier+'-N-query', reply=tier+'-N-fork';
+        const base={source:tier,tier,group:'N',seedId};
+        steps.push({...base,id:request,kind:'query',deps:[seedId]},
+          {...base,id:reply,kind:'fork',deps:[request],request},
+          {...base,id:tier+'-N-final',kind:'final',deps:[reply],request});
+      }
+    }
+    for (const source of ['strong','claude']) for (const group of ['P','Q']) {
+      const original=steps.find(s=>s.id===source+'-'+group+'-final');
+      steps.push({...original,id:source+'-'+group+'-cross',tier:source==='strong'?'claude':'strong'});
+    }
+    return {...q,design:'stage03',steps};
+  });
+  const conflict=trials.slice(0,22).map((trial,slot)=>{
+    const q=question('conflict',trial,3,slot,'v2');
+    const pairing=slot<4?'codex':slot<13?'claude':'mixed';
+    const roles=pairing==='codex'?['strong','strong']:pairing==='claude'?['claude','claude']:
+      Math.floor((slot-13)/2)%2?['strong','claude']:['claude','strong'];
+    return {...q,design:'stage03',pairing,steps:q.steps.map(s=>({...s,tier:roles.includes('claude')?'claude':'strong',roles}))};
+  });
+  return [...handoff,...conflict];
+}
 export function choose(groups) {
   return groups.filter(g=>g.solo>=5 && g.B+g.K>=3 && g.B+g.K<=10)
     .sort((a,b)=>Math.abs(a.B+a.K-7)-Math.abs(b.B+b.K-7)||a.level-b.level)[0]?.level ?? null;
 }
-export function freeze(level,smoke=false) {
+export function freeze(level,smoke=false,stage) {
+  if (stage) {
+    assert.equal(stage,'0.3','unknown stage');
+    return {debug:[],planned:stage03(),reserves:[]};
+  }
   if (level===undefined) {
     const make=(phase,t,i)=>question(phase,t,3,i,smoke?'smoke':'v2');
     if (smoke) return {debug:[],planned:[...[462,463,464].map((t,i)=>make('formal',t,[0,24,36][i])),

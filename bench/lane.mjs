@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { requireApproval } from './plan/check.mjs';
+import { requireRun } from './plan/check.mjs';
 import { callCount } from './plan.mjs';
 
 export async function open(subject='main') {
@@ -34,7 +34,7 @@ if (import.meta.main) {
   process.once('disconnect',()=>{if (!item) app?.runner.shutdown().finally(()=>process.exit(1));});
   try {
     assert.equal(process.env.BENCH_MODE,ctx.stub?'stub':'real');
-    if (!ctx.stub) requireApproval(ctx.subject==='main'?'A':'D');
+    if (!ctx.stub) requireRun(ctx.stage,ctx.subject);
     const {execute}=await import('./execute.mjs');
     app=await open(ctx.subject);
     item=await execute(q,{...ctx,app,home,calls:[],previous:0,cap:callCount(q)});
