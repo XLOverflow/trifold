@@ -14,10 +14,11 @@ function validate(row) {
     check(row[key] === null || nonempty(row[key]), key);
   }
   const { trial, repeat, pass, status, commit, startedAt, endedAt } = row;
-  check(positive(trial) && (trial <= 299 || (trial >= 301 && trial <= 303) || (trial >= 311 && trial <= 324) || (trial >= 401 && trial <= 466)), 'trial');
+  check(positive(trial) && (trial <= 299 || (trial >= 301 && trial <= 303) || (trial >= 311 && trial <= 324) || (trial >= 401 && trial <= 466) || (trial>=501 && trial<=548 && ['formal','conflict'].includes(row.phase))), 'trial');
   check(positive(repeat), 'repeat');
   if (row.phase) {
-    check(['screen','confirm','formal','conflict'].includes(row.phase),'phase');
+    if (row.phase==='debug') check(trial>=251 && trial<=262 && row.level===3,'debug');
+    check(['debug','screen','confirm','formal','conflict'].includes(row.phase),'phase');
     check([1,2,3].includes(row.level),'level');
     check(nonempty(row.tier) && nonempty(row.source) && nonempty(row.group),'configuration');
     check(Array.isArray(row.runIds) && row.runIds.length && row.runIds.every(nonempty) && new Set(row.runIds).size===row.runIds.length,'runIds');
@@ -119,6 +120,10 @@ if (import.meta.main) {
   test('formal reserve range and shared run identity', () => {
     const base={...row,trial:466,phase:'formal',source:'weak',tier:'strong',level:1,group:'K',runIds:['seed','answer']};
     assert.equal(summarize([base,{...base,tier:'weak'}]).length,2);
+    assert.equal(summarize([{...base,trial:548}]).length,1);
+    assert.equal(summarize([{...base,phase:'debug',trial:251,level:3}]).length,1);
+    assert.throws(()=>summarize([{...base,phase:'debug',trial:263,level:3}]));
+    assert.throws(()=>summarize([{...base,trial:549}]));
     assert.throws(()=>summarize([{...base,trial:467}]));
     assert.throws(()=>summarize([{...base,runIds:['seed','seed']}]));
   });

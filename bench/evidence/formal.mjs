@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { analyze } from '../analyze.mjs';
 import { readBatch,allCalls } from '../replay.mjs';
-import { redact,scan,sha256,readBundle,format,modelNames } from './export.mjs';
+import { redactLocalUser,redact,scan,sha256,readBundle,format,modelNames } from './export.mjs';
 
 const pretty=x=>JSON.stringify(x,null,2)+'\n';
 const digests=files=>Object.fromEntries(Array.from(files,([k,v])=>[k,sha256(v)]));
@@ -19,11 +19,13 @@ export function prepareFormal(source,id) {
   }
   const sessionPattern=sessions.size?new RegExp([...sessions.keys()].map(RegExp.escape).join('|'),'g'):null;
   function clean(value,key) {
+    // Claude splits paths across arbitrary deltas. Audit the assembled Read tool call.
+    if (key==='partial_json') return '<FRAGMENT>';
     if (sessionPattern) value=value.replace(sessionPattern,x=>sessions.get(x));
     if (value.includes('/') && !value.startsWith('Workspace cwd:')) {
       for (const [cwd,alias] of paths) if (value.includes(cwd)) value=value.replaceAll(cwd,alias);
     }
-    return redact(value,models,key);
+    return redactLocalUser(redact(value,models,key));
   }
   const files=new Map();
   const add=(name,obj)=>{

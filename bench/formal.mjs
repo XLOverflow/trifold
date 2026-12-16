@@ -1,29 +1,33 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir,tmpdir } from 'node:os';
 import { dirname,join,resolve,sep } from 'node:path';
 import { parseArgs } from 'node:util';
-import { calibration,freeze,standard,providers,enough,numbers,question } from './plan.mjs';
+import { budget,freeze,providers,enough,account } from './plan.mjs';
 import { hash } from './handoff/problem.mjs';
-import { allCalls,encode,hashes,load,meter,next,readBatch,selection,validate } from './replay.mjs';
+import { allCalls,encode,hashes,load,meter,next,readBatch,debugResult,validate } from './replay.mjs';
 import { execute } from './execute.mjs';
 
 const flag={type:'boolean'},str={type:'string'};
-const {values:opt}=parseArgs({options:{formal:flag,stub:flag,real:flag,out:str,resume:flag,preflight:str,smoke:flag,'pause-after':str}});
+const {values:opt}=parseArgs({options:{formal:flag,stub:flag,real:flag,out:str,resume:flag,preflight:str,smoke:flag,'fail-debug':flag,'pause-after':str}});
 assert(opt.formal && !!opt.stub!==!!opt.real && opt.out,'--formal (--stub | --real) --out runs/formal/NAME');
 if (opt.real && (process.env.TRIFOLD_POINT_ID||process.env.TRIFOLD_RUN_ID)) throw Error('Real runs forbidden inside a Point');
 const stub=!!opt.stub,here=import.meta.dirname,root=dirname(here),out=resolve(opt.out);
 assert.equal(process.versions.node.split('.')[0],'24');
 if (opt['pause-after']) assert(stub && /^[1-9]\d*$/.test(opt['pause-after']),'stub checkpoints only');
+if (opt['fail-debug']) assert(stub && !opt.smoke,'debug fixtures require stub');
+if (existsSync(out)) {
+  assert(opt.resume && lstatSync(out).isDirectory(),'use a new batch directory');
+  assert.equal(load(join(out,'index.json')).config.design,2,'legacy batch is read-only');
+}
+for (let d=dirname(out);d!==dirname(d);d=dirname(d)) assert(!existsSync(join(d,'index.json')),'nested batch forbidden');
 const home=realpathSync(mkdtempSync(join(tmpdir(),'measurement-')));
 const index=join(out,'index.json');
 const env=process.env;
 let app,batch,lock;
-// Rehearsal material: reserved numbers that the standard scale never draws.
-const rehearsal=opt.smoke?[question('formal',numbers[60],3,0),question('conflict',numbers[61],3,0),question('conflict',numbers[62],3,1)]:null;
-assert(!(opt.smoke&&opt.resume));
+const plan=freeze(undefined,!!opt.smoke);
 function configure() {
   const models={},versions={},proof={},bins={},configs={};
   const input=stub?{}:load(opt.preflight);
@@ -78,9 +82,15 @@ function configure() {
     proof[tier]={model:p.model,version:p.version,high:p.high,sentinel:p.sentinel,
       ...(!stub?{control:p.control,toolsOff:p.toolsOff,isolated:p.isolated,traceSha256:p.traceSha256}:{})};
   }
+  if (!stub && !opt.smoke) {
+    const old=['standard','smoke-1'].map(dir=>load(join(root,'runs/formal',dir,'index.json')));
+    const counts=old.map(b=>b.attempts.reduce((n,a)=>n+Object.keys(a.hashes).filter(f=>f.endsWith('.txt')).length,0));
+    assert.deepEqual(counts,[107,35],'prior ledger drift');
+  }
   const scripts=readdirSync(here,{recursive:true}).filter(x=>x.endsWith('.mjs')&&!x.includes('batches/')).sort();
   return {stub,commit:readFileSync(join(root,'subjects/main.commit'),'utf8').trim(),node:process.version,
-    models,versions,proof,configHash:hash(JSON.stringify({configs,bins})),cap:1640,claudeUsdLimit:null,standard,screen:calibration,
+    models,versions,proof,configHash:hash(JSON.stringify({configs,bins})),design:2,smoke:!!opt.smoke,fixture:opt['fail-debug']?'fail-debug':null,
+    cap:budget().cap,previous:opt.smoke?0:budget().previous,claudeUsdLimit:null,designHash:hash(readFileSync(join(here,'DESIGN.md'))),
     pairSeconds:input.pairSeconds??21,claudeSeconds:input.claudeSeconds??13,claudeCost:input.claudeCost??.04,
     scripts:Object.fromEntries(scripts.map(f=>[f,hash(readFileSync(join(here,f)))])),
     snapshot:hash(JSON.stringify(['server','shared','bin'].map(d=>hashes(join(root,'subjects/main',d)))))};
@@ -103,7 +113,7 @@ function balance(h,calls) {
       const row=readFileSync(f,'utf8').split('\n').findLast(x=>x.includes('"rate_limits":{'));
       if (!row) continue;
       const r=JSON.parse(row).payload.rate_limits;
-      windows=[r.primary,r.secondary].filter(Boolean).map(w=>({used:w.used_percent,resetsAt:w.resets_at*1000}));
+      windows=[r.primary,r.secondary].filter(Boolean).map(w=>({used:w.used_percent,resetsAt:w.resets_at*1000,weekly:w.window_minutes>=10080}));
       credits=r.credits?.has_credits?Number(r.credits.balance):0;
       break;
     }
@@ -111,12 +121,7 @@ function balance(h,calls) {
     const event=calls.flatMap(c=>c.raw).findLast(x=>x.type==='rate_limit_event')??load(opt.preflight).claudeRate;
     windows=Object.values(event.rate_limit_info.unifiedWindows).map(w=>({used:w.utilization*100,resetsAt:w.resetsAt*1000}));
   }
-  assert(windows.length,'no account reading for '+h);
-  const full=windows.filter(w=>w.resetsAt>at&&w.used>=95);
-  const remaining=Math.max(0,Math.min(...windows.map(w=>w.resetsAt>at?100-w.used:100)));
-  // Existing Codex credits take over when the weekly window is spent. Nothing is ever bought.
-  const pause=full.length>0&&!(credits>0);
-  return {at,remaining:pause?remaining:Math.max(remaining,1),precision:1,pause,credits,until:pause?Math.max(...full.map(w=>w.resetsAt)):null};
+  return account(at,windows,credits);
 }
 try {
   const config=configure();
@@ -125,9 +130,14 @@ try {
     mkdirSync(dirname(out),{recursive:true});
     mkdirSync(out,{mode:0o700});
   }
+  if (!stub && !opt.smoke) {
+    const ledger=join(root,'runs/formal/.design-v2');
+    if (!opt.resume) writeFileSync(ledger,hash(realpathSync(out)),{mode:0o600,flag:'wx'});
+    assert.equal(readFileSync(ledger,'utf8'),hash(realpathSync(out)),'resume the original real batch');
+  }
   mkdirSync(join(out,'.running'));
   lock=true;
-  batch=opt.resume?readBatch(out):{config,started:Date.now(),attempts:[],pauses:[],complete:false};
+  batch=opt.resume?readBatch(out):{config,plan,started:Date.now(),attempts:[],pauses:[],complete:false};
   assert.deepEqual(batch.config,config,'frozen configuration drift');
   const calls=validate(batch);
   if (batch.complete) throw Error('already complete');
@@ -139,8 +149,14 @@ try {
   await once(app.server,'listening');
   assert.notEqual(app.server.address().port,4319);
   for (;;) {
-    const q=rehearsal?rehearsal[batch.attempts.length]:next(batch);
-    if (!q) {batch.complete=true;batch.ended=Date.now();save();break;}
+    const q=next(batch);
+    if (!q) {
+      batch.complete=true;
+      batch.ended=Date.now();
+      validate({...readBatch(out),complete:true,ended:batch.ended});
+      save();
+      break;
+    }
     if (batch.attempts.length===Number(opt['pause-after'])) {
       batch.pauses.push({start:Date.now(),end:null,reason:'stub checkpoint'});save();break;
     }
@@ -148,8 +164,9 @@ try {
     const before={};
     for (const h of providers(q)) before[h]=balance(h,calls);
     if (!Object.values(before).every(enough)) {
-      batch.pauses.push({start:Date.now(),end:null,reason:'balance',before});save();
-      console.log('resume after',Math.max(...Object.values(before).map(b=>b.until??0)));break;
+      const until=Math.max(...Object.values(before).map(b=>b.until??0));
+      batch.pauses.push({start:Date.now(),end:null,reason:'balance',before,until});save();
+      console.log('resume after',until);break;
     }
     if (!stub) {
       for (const h of ['codex','claude']) {
@@ -163,26 +180,24 @@ try {
     const {steps,...meta}=q;
     const a={...meta,...item,before,timeout,steps:item.records.map(r=>r.step),hashes:hashes(join(out,q.key))};
     batch.attempts.push(a);
-    save();
     console.log(q.key,calls.length,item.void??'sealed');
-    if (item.void) {batch.pauses.push({start:Date.now(),end:null,reason:item.void});save();break;}
-    if (calls.length===36 && !rehearsal) {
-      batch.afterMeter=balance('codex',calls);
+    if (!config.smoke && batch.attempts.length===12) {
+      batch.debug=debugResult(batch.attempts);
       batch.meter=meter(calls,config);
-      console.log(batch.meter);
-      if (batch.afterMeter.pause) batch.pauses.push({start:Date.now(),end:null,reason:'meter'});
-      save();
-      if (batch.afterMeter.pause) break;
+      console.log(JSON.stringify({debug:batch.debug,meter:batch.meter}));
+      if (!batch.debug.accepted) batch.stop='debug failed';
     }
-    if (batch.attempts.length===24) {
-      validate(batch);
-      const pick=selection(batch.attempts);
-      assert(pick.accepted,'confirmation failed');
-      batch.plan=freeze(pick.level);
-      save();
+    save();
+    if (!config.smoke && batch.attempts.length===12) validate(readBatch(out));
+    const halt=item.records.flatMap(r=>r.calls).find(c=>['quota','rate','auth'].includes(c.observation.fault));
+    if (halt && !batch.stop) {
+      const reading=balance(halt.harness,calls);
+      const until=reading.until??Date.now()+300000;
+      batch.pauses.push({start:Date.now(),end:null,reason:halt.observation.fault,reading,until});save();
+      console.log('resume after',until);break;
     }
   }
-  console.log(out,allCalls(batch.attempts).length,batch.complete?'complete':'paused');
+  console.log(out,allCalls(batch.attempts).length,batch.stop??(batch.complete?'complete':'paused'));
 } finally {
   if (app) {
     await app.runner.shutdown();

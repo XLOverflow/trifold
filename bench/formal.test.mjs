@@ -1,21 +1,22 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { budget, choose, diagnostics, enough, providers, freeze, gate, nextQuestion, numbers, question, reason } from './plan.mjs';
+import { request } from './handoff/request.mjs';
+import { account, budget, standard, trials, choose, diagnostics, enough, providers, freeze, gate, nextQuestion, numbers, question, reason } from './plan.mjs';
 import { allCalls, meter, readBatch, validate } from './replay.mjs';
 import { analyze } from './analyze.mjs';
-import { skip, inert } from './audit.mjs';
+import { skip, inert, fromRaw, instruction, materials } from './audit.mjs';
 import { problem, solve } from './handoff/problem.mjs';
 import { grade } from './handoff/score.mjs';
-import { exact, paired, pValue, sensitivity, describe } from './stats.mjs';
+import { decision, noninferiority, missingSensitivity, exact, paired, pValue, sensitivity, describe } from './stats.mjs';
 import { prepareFormal,verifyFormal } from './evidence/formal.mjs';
 import { publish,readBundle } from './evidence/export.mjs';
 
 test('all planning envelopes, standard counts, disjoint seeds and ordering constraints',()=>{
-  assert.deepEqual(budget(),{min:996,max:1476,cap:1640});
+  assert.deepEqual(budget(standard),{min:996,max:1476,cap:1640});
   assert.deepEqual(budget([12,0,6,6,0,0,0,2]),{min:300,max:348,cap:390});
   assert.deepEqual(budget([60,60,20,12,48,36,12,6]),{min:1512,max:2472,cap:2766});
   const plan=freeze(2);
@@ -61,8 +62,8 @@ test('terminal evidence only, replacement of whole slots, no parallel replacemen
 
 test('only call count caps the batch, each participating account must cover its question',()=>{
   assert.equal(gate([{tier:'claude',usage:{costUsd:30}},{tier:'claude'}]),null);
-  assert.equal(gate(Array(1639),2),'cap');
-  assert.equal(gate(Array(1639),1),null);
+  assert.equal(gate(Array(1657),2),'cap');
+  assert.equal(gate(Array(1657),1),null);
   assert.deepEqual(providers(question('formal',401,1,23)),['codex','claude']);
   assert.deepEqual(providers(question('formal',401,1,24)),['codex']);
   assert(enough({remaining:80,precision:1,pause:false}));
@@ -110,16 +111,16 @@ test('sealed checkpoint resumes, raw evidence and public replays reject missing 
   const first=allCalls(readBatch(out).attempts)[0];
   drive(2,'--resume');
   const batch=readBatch(out);
-  assert.equal(validate(batch).length,12);
+  assert.equal(validate(batch).length,60);
   assert.equal(batch.attempts[0].records[0].calls[0].runId,first.runId);
-  assert.equal(analyze(batch).P1.final.decision,'descriptive');
+  assert.equal(analyze(batch).primary,null);
   const id='formal/stub';
   const bad=spawnSync(process.execPath,[join(import.meta.dirname,'evidence/export.mjs'),'formal/../invalid'],{encoding:'utf8'});
   assert.equal(bad.status,1);
   assert.match(bad.stderr,/AssertionError/);
   const files=prepareFormal(out,id);
   publish(root,id,files);
-  assert.equal(verifyFormal(readBundle(join(root,id)),id).calls,12);
+  assert.equal(verifyFormal(readBundle(join(root,id)),id).calls,60);
   assert(![...files.values()].some(s=>s.includes(root)||s.includes(first.sessionId)||s.includes(first.model)));
   files.delete('analysis.json');assert.throws(()=>verifyFormal(files,id));
   const r=batch.attempts[0].records;
@@ -131,40 +132,33 @@ test('sealed checkpoint resumes, raw evidence and public replays reject missing 
 });
 
 // Optional full-batch assertions consume a completed run; never dispatch a real agent.
-if (process.env.FORMAL_STUB_BATCH) test('full rehearsal covers shared reads, repairs, masking, failures and all analysis tables',()=>{
-  const batch=readBatch(process.env.FORMAL_STUB_BATCH);
-  assert(batch.config.stub && batch.complete);
+if (process.env.FORMAL_STUB_BATCH) test('full frozen batch, fault scope, exact tables and sanitized replay',()=>{
+  const root=process.env.FORMAL_STUB_BATCH,batch=readBatch(root);
+  assert(batch.config.stub && batch.complete && batch.debug.accepted);
   const report=analyze(batch);
-  assert.equal(report.P1.final.n,48);
-  assert.equal(report.P3.transfer['SS-SW'].paired.n,48);
-  assert.equal(report.P3.common.medium.paired.n,24);
-  assert.equal(report.P2.claude.arms.A.pass.n,24);
-  assert.equal(report.controlled.all.final.n,12);
-  assert(report.controlled.all.masked.k<12);
-  assert.equal(report.ordinary.forkVsPlain.paired.n,12);
-  for (const g of ['B','K']) assert(report.P2.strong.rescue[g].rescued.k>0);
-  assert(report.agreement.sameWrong>0);
+  assert.equal(report.primary.n,96);
+  assert.equal(report.sensitivity.m,1);
+  assert.equal(report.moderation.length,2);
+  assert.equal(report.mapping.length,97);
+  assert.equal(report.mapping[1].original,report.mapping[0].trial);
+  assert.equal(report.mapping[1].trial,trials[96]);
+  assert.equal(report.budget.cumulative,142+report.calls);
+  assert.equal(report.recheck.paired.n,11);
+  assert.equal(report.noList.strong.vsQ.paired.n,22);
+  assert.equal(report.noList.strong.empty.k,1);
+  assert.equal(report.noList.weak.vsP.paired.n,24);
+  assert.equal(report.tiers.claude.paired.n,24);
+  assert.equal(report.tierDifference['strong-medium'].n,23);
+  assert.equal(report.missingHosts.A.all.response.unknown.k,12);
+  assert.equal(report.missingHosts.B.all.correct.k,12);
+  assert.equal(report.fullCard.confirmed.paired.n,12);
+  assert.equal(report.fullCard.protocol.spoiled.k,1);
+  const x=report.tiers.strong.protocol;
+  for (const k of ['none','offTarget','partial','all']) assert(x.miss[k].k>0);
+  for (const k of ['copied','cut','protocol','wrongWithoutAsking','allAsked']) assert(x[k].k>0);
   for (const scene of ['paragraphs','overwrite']) assert.equal(report.parallel[scene].all.paired.n,9);
-  for (const r of report.rows) {
-    const {K,A,B,C}=r.groups.strong;
-    for (const [first,last] of [[K,A],[B,C]]) {
-      assert.deepEqual(first.runs,last.runs.slice(0,2));
-      assert.equal(last.runs.length,first.trigger?4:2);
-    }
-    assert.equal(K.runs[0],r.cross.strong.runs[0]);
-    assert.notEqual(K.runs[1],r.cross.strong.runs[1]);
-  }
-  const a=batch.attempts[24], calls=allCalls([a]);
-  const seed=calls.find(c=>c.step==='strong-K-seed');
-  const first=calls.find(c=>c.step==='strong-K-first');
-  const cross=calls.find(c=>c.step==='strong-K-cross');
-  const original=first.stdin;
-  first.stdin=first.stdin.replace('upstream | ','decision/inline | ');
-  assert.throws(()=>validate(batch),/L0/);
-  first.stdin=original;
-  seed.summary+=' changed';assert.throws(()=>validate(batch));seed.summary=seed.summary.slice(0,-8);
-  cross.raw[0].thread_id=seed.sessionId;
-  assert.throws(()=>validate(batch));
+  const id='formal/stub';
+  assert.deepEqual(JSON.parse(prepareFormal(root,id).get('analysis.json')),report);
 });
 
 test('a single enclosing fence is tolerated, text around it is not',()=>{
@@ -181,3 +175,152 @@ test('only an empty built-in resource listing is harmless',()=>{
   assert(!inert({...item('{"resources":[]}'),tool:'read_mcp_resource'}));
   assert(!inert({type:'command_execution',command:'ls'}));
 });
+
+test('debug and original schedules, bounded strong-only replacements and excluded numbers',()=>{
+  const plan=freeze(),all=[...plan.debug,...plan.planned];
+  assert.deepEqual(budget(),{min:992,max:1512,reserves:72,previous:142,cap:1800});
+  assert.equal(new Set(trials).size,108);
+  assert(trials.every(n=>n>=401&&n<=460||n>=501&&n<=548));
+  assert.equal(plan.debug.length,12);
+  assert.equal(plan.planned.length,114);
+  assert.equal(plan.reserves.length,12);
+  assert.throws(()=>question('formal',466,3,0,'v2'));
+  assert.throws(()=>problem('debug',3,263));
+  const steps=all.flatMap(q=>q.steps);
+  const min=steps.filter(s=>!s.request || s.kind==='final'&&s.group==='N');
+  const count=ss=>ss.reduce((n,s)=>n+(s.kind==='pair'?2:1),0);
+  assert.equal(count(steps),1512);
+  assert.equal(count(min),980);
+  assert.equal(steps.filter(s=>s.kind==='query').length,52);
+  assert.equal(steps.filter(s=>s.kind==='recheck').length,12);
+  assert.equal(steps.filter(s=>s.group==='B'&&s.kind==='fork').length,12);
+  const past=[{...plan.planned[0],void:'moderation'}];
+  for (const reserve of plan.reserves) {
+    const next=nextQuestion(plan,past);
+    assert.equal(next.trial,reserve.trial);
+    assert.equal(next.steps.length,6);
+    assert(next.steps.every(s=>s.tier==='strong'&&['P','Q'].includes(s.group)));
+    past.push({...next,void:'service'});
+  }
+  assert.equal(nextQuestion(plan,past).slot,1);
+  const smoke=freeze(undefined,true);
+  assert.deepEqual([...new Set(smoke.planned.map(q=>q.trial))],[462,463,464]);
+  assert.deepEqual(new Set(smoke.planned.flatMap(q=>q.steps.map(s=>s.kind))),new Set(steps.map(s=>s.kind)));
+});
+
+test('router knows only shape, preserves literal questions, rejects hidden duplicates and overflow',()=>{
+  const ask=[{field:' arbitrary ',question:' a string with " and } '},{field:'two',question:'?'}];
+  const msg={answer:{invented:null},ask},raw=JSON.stringify(msg);
+  assert.deepEqual(request('```json\n'+raw+'\n```'),msg);
+  assert.deepEqual(request(JSON.stringify({ask}),true),{ask});
+  assert.equal(request(raw,true),null);
+  assert.equal(request('{"answer":{},"ask":[]}').ask.length,0);
+  for (const bad of ['text '+raw,raw+'!',raw.replace('"answer":','"answer":{},"answer":'),
+      '{"answer":{"x":0,"\\u0078":1},"ask":[]}',raw.replace('"question":','"question":"x","question":'),
+      ...[{...msg,extra:1},{answer:[],ask},{ask},{answer:{},ask:[ask[0],ask[0]]},
+        {answer:{},ask:[{...ask[0],field:'  '}]},{answer:{},ask:[{...ask[0],extra:false}]},
+        {answer:{},ask:[{field:'a',question:'😀'.repeat(990)}]},
+        {answer:{},ask:Array.from({length:9},(_,i)=>({field:String(i),question:'x'}))}].map(JSON.stringify)])
+    assert.equal(request(bad),null);
+  const s=freeze().debug[0].steps.find(s=>s.id==='strong-Q-fork');
+  const forwarded=instruction(s,{[s.request]:{message:msg}});
+  assert.equal(forwarded.split('\n').at(-1),JSON.stringify(ask));
+  assert(!forwarded.includes('invented'));
+});
+
+test('terminal provider diagnostics distinguish policy, status, refusal, timeout and recovered warning',()=>{
+  const failed={type:'turn.failed',error:{message:'Invalid prompt: your prompt was flagged as potentially violating our usage policy.'}};
+  const c={raw:[failed],clock:{code:1},runStatus:'failed',stderr:'',usage:{}};
+  assert.equal(fromRaw(c).fault,'moderation');
+  assert.deepEqual(fromRaw(c).terminal,{stream:'raw',index:0});
+  assert.equal(fromRaw({...c,timeout:true}).fault,null);
+  assert.equal(fromRaw({...c,runStatus:'done',clock:{code:0},raw:[failed,{type:'turn.completed'}]}).fault,null);
+  assert.equal(fromRaw({...c,raw:[{type:'item.completed',item:{type:'agent_message',text:failed.error.message}}]}).fault,null);
+  assert.deepEqual(diagnostics('we saw 503 entries at 429 and 401'),[]);
+  assert.deepEqual(diagnostics('HTTP/1.1 503 Bad Gateway'),['service']);
+  assert.deepEqual(diagnostics('{"status_code":502}'),['service']);
+  assert.deepEqual(diagnostics('{"code":"content_filter"}'),['moderation']);
+});
+
+test('paired noninferiority, trial gates, missing original bounds and zero denominators',()=>{
+  for (const [n,w,l,p] of [[96,0,4,.03132],[96,0,5,.07323],[48,0,1,.04033]])
+    assert(Math.abs(noninferiority(n,w,l)-p)<.00001);
+  assert.equal(noninferiority(0,0,0),null);
+  assert.equal(decision([],0).trial,null);
+  assert.equal(decision(Array(96).fill([false,false]),0).decision,'pause automation');
+  const good=Array(96).fill([true,true]),primary=decision(good,0);
+  assert(primary.trial && primary.noninferior);
+  assert(!decision(good,1).trial);
+  const alt=missingSensitivity(good.slice(1),0,primary);
+  assert.deepEqual(alt.bounds,[-1/96,1/96]);
+  assert(alt.sensitive && !alt.cases.onlyPSilent.trial);
+});
+
+test('smoke uses separate forks, exact L0 cards, scoped material, both merge scenarios and all tiers',t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'formal-smoke-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const out=join(root,'raw');
+  execFileSync(process.execPath,[run,'--formal','--stub','--smoke','--out',out],{timeout:60000});
+  const batch=readBatch(out),calls=validate(batch);
+  assert.equal(calls.length,61);
+  assert.equal(analyze(batch).primary,null);
+  const find=k=>calls.find(c=>c.step==='strong-'+k);
+  for (const k of ['Q','N','A','B','C']) assert.equal(find(k+'-fork').strategy,'fork_upstream');
+  assert.equal(find('R-recheck').strategy,'fresh');
+  assert.equal(find('Q-final').parents.length,2);
+  const draft=find('Q-draft'),fork=find('Q-fork');
+  assert.equal(fork.stdin.trimEnd().split('\n').at(-1),JSON.stringify(draft.message.ask));
+  assert(!fork.stdin.includes('"answer"'));
+  assert.equal(find('C-draft').parents[0],calls.find(c=>c.step==='strong-P-seed'&&c.goalId===find('C-draft').goalId).pointId);
+  assert.equal(find('N-query').parents[0],find('Q-seed').pointId);
+  assert.equal(find('N-query').parents.length,1);
+  assert(!find('N-query').stdin.split('Upstream L0')[0].includes('bad_deploy_id'));
+  assert.deepEqual(find('B-fork').observation.reads,['hosts.jsonl']);
+  assert.deepEqual(find('A-seed').observation.reads,['deploys.jsonl','events.jsonl']);
+  assert.deepEqual(find('A-fork').parents,find('B-fork').parents);
+  assert.notEqual(find('A-fork').sessionId,find('B-fork').sessionId);
+  assert.deepEqual(materials({kind:'fork',group:'N'}),[]);
+  const final=find('Q-final'),stdin=final.stdin;
+  final.stdin=stdin.replace('upstream | ','decision/inline | ');
+  assert.throws(()=>validate(batch),/L0/);
+  final.stdin=stdin;
+  find('B-fork').materials['events.jsonl']='leak';
+  assert.throws(()=>validate(batch));
+});
+
+test('debug failure finishes normally with every measured gate and no formal dispatch',t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'formal-debug-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const out=join(root,'raw');
+  const log=execFileSync(process.execPath,[run,'--formal','--stub','--fail-debug','--out',out],{timeout:60000,encoding:'utf8'});
+  const batch=readBatch(out);
+  assert.match(log,/debug failed/);
+  assert.deepEqual(batch.debug.tests.map(t=>t.actual),[12,12,0,12,0]);
+  assert(batch.complete && !batch.debug.accepted && batch.attempts.length===12);
+  assert.equal(analyze(batch).primary,null);
+});
+
+test('balance resets use the latest constrained window and only weekly Codex can consume credits',()=>{
+  const windows=[{used:96,resetsAt:200},{used:100,resetsAt:300,weekly:true}];
+  assert.equal(account(100,windows).until,300);
+  assert.equal(account(100,windows,10).until,200);
+  assert(enough(account(201,windows,10)));
+  assert(!enough(account(201,windows)));
+  assert(enough(account(301,windows)));
+  assert.throws(()=>account(100,[]));
+});
+
+for (const [name,n] of [['standard',107],['smoke-1',35]]) {
+  const dir=join(import.meta.dirname,'../runs/formal',name);
+  if (existsSync(join(dir,'index.json'))) test('legacy replay is read only: '+name,()=>{
+    const old=readBatch(dir);
+    assert.equal(validate(old).length,n);
+    if (name==='standard') {
+      const blocked=allCalls(old.attempts.filter(a=>a.trial===287)).find(c=>c.runStatus==='failed');
+      assert.equal(fromRaw(blocked).fault,'moderation');
+    }
+    const r=spawnSync(process.execPath,[run,'--formal','--stub','--resume','--out',dir],{encoding:'utf8'});
+    assert.match(r.stderr,/legacy batch is read-only/);
+    assert.equal(JSON.parse(prepareFormal(dir,'formal/'+name).get('analysis.json')).calls,n);
+  });
+}

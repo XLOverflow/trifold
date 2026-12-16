@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
-import { readBatch,validate,selection } from './replay.mjs';
+import { scorePaths,allCalls,readBatch,validate,selection } from './replay.mjs';
 import { done } from './audit.mjs';
 import { grade,cardValues,compare,origin } from './handoff/score.mjs';
 import { inspect,keys } from './handoff/check.mjs';
 import { problem,solve,l0,mask } from './handoff/problem.mjs';
 import { conflictProblem } from './conflict/problem.mjs';
 import { acceptance } from './conflict/score.mjs';
-import { sum,count,proportion,paired,sensitivity,describe,rate } from './stats.mjs';
+import { decision,missingSensitivity,sum,count,proportion,paired,sensitivity,describe,rate } from './stats.mjs';
 
 const table=(names,fn)=>Object.fromEntries(names.map(n=>[n,fn(n)]));
 const prop=(rows,test)=>proportion(count(rows,test),rows.length);
@@ -51,7 +51,7 @@ export function handoff(a) {
       if (Object.hasOwn(steps,k+'ask')) {
         group[last]=trigger?path([...initial,steps[k+'ask'],steps[k+'redo']],facts,first==='B'):group[first];
         group[first].trigger=trigger;
-        assert(!(trigger && group[first].pass));
+        if (trigger && group[first].pass) assert(initial[1].issues.includes('unparsed') && initial[1].summary.trim().startsWith('```'));
       }
       if (Object.hasOwn(steps,k+'cross')) result.cross[t]=path([initial[0],steps[k+'cross']],facts);
     }
@@ -169,14 +169,126 @@ function observations(attempts) {
       })};
   });
 }
+function protocol(rows) {
+  const requests=rows.filter(r=>r.asked), bad=requests.filter(r=>r.parsed&&!r.draftPass);
+  const good=requests.filter(r=>r.draftPass), observed=rows.filter(r=>r.replyObserved);
+  const rescued=prop(bad,r=>r.pass),spoiled=prop(good,r=>!r.pass);
+  const extra=costs(requests.map(r=>r.extraCost));
+  if (!requests.length) for (const value of Object.values(extra)) value.total=0;
+  const errors=rows.filter(r=>r.parsed&&!r.draftPass);
+  return {protocol:prop(rows,r=>r.protocol),asked:prop(rows,r=>r.asked),empty:prop(rows,r=>r.emptyAsk),
+    allAsked:prop(rows,r=>r.allAsked),wrongWithoutAsking:prop(rows,r=>r.emptyAsk&&!r.pass),
+    draft:prop(rows,r=>r.draftPass),miss:table(['none','offTarget','partial','all','structure'],v=>prop(errors,r=>r.miss===v)),
+    cut:prop(observed,r=>r.cut.length),cutFields:sum(observed.map(r=>r.cut.length)),
+    copied:prop(rows.filter(r=>r.prefix),r=>r.copied),rescued,spoiled,net:rate(rescued.k-spoiled.k,rows.length),
+    extra,perRescue:rescued.k?table(metrics,k=>extra[k].total===null?null:extra[k].total/rescued.k):null};
+}
+function outcomes(rows) {
+  const silent=prop(rows,r=>r.silent);
+  return {pass:prop(rows,r=>r.pass),silent,zeroSilentUpper:silent.n&&!silent.k?1-.05**(1/silent.n):null,
+    wrongDone:prop(rows.filter(r=>r.done),r=>!r.pass),
+    problems:table(['unparsed','null','missing','format','extra','duplicate'],k=>sum(rows.map(r=>r.problems[k]??0))),
+    cost:costs(rows.map(r=>r.cost))};
+}
+const pairsOf=(rows,a,b)=>rows.filter(r=>r[a]&&r[b]&&!r[a].fault&&!r[b].fault).map(r=>[r[a],r[b]]);
+function comparison(pairs) {
+  const left=pairs.map(p=>p[0]),right=pairs.map(p=>p[1]);
+  return {...contrast(pairs),left:outcomes(left),right:outcomes(right),
+    silentOverlap:paired(pairs.map(([x,y])=>[x.silent,y.silent])),
+    asked:contrast(pairs.filter(([x])=>x.asked)),noAsk:contrast(pairs.filter(([x])=>x.emptyAsk))};
+}
+function ports(rows) {
+  const asked=rows.filter(r=>r.port.asked);
+  return {asked:prop(rows,r=>r.port.asked),unaskedValue:prop(rows,r=>r.port.unaskedValue),
+    response:table(['unknown','correct','incorrect','other'],k=>prop(asked,r=>r.port.response===k)),
+    numeric:prop(asked,r=>['correct','incorrect'].includes(r.port.response)),
+    delivered:prop(asked,r=>r.port.delivered),correct:prop(rows,r=>r.port.correct),
+    seven:prop(rows,r=>r.port.seven),damaged:prop(rows,r=>r.port.damaged),pass:prop(rows,r=>r.pass)};
+}
+function lateAnalysis(batch,calls) {
+  const {attempts,config,plan}=batch;
+  const lookup=new Map(calls.map(c=>[c.runId,c]));
+  const rows=attempts.filter(a=>a.phase==='formal').map(scorePaths);
+  for (const row of rows) for (const group of Object.values(row.groups)) for (const branch of Object.values(group)) {
+    branch.cost=cost(branch.runs.map(id=>lookup.get(id)));
+    branch.extraCost=cost(branch.extra.map(id=>lookup.get(id)));
+  }
+  const original=rows.filter(r=>r.design!=='reserve');
+  const common=original.filter(r=>r.slot<24);
+  const byTier=(rs,t)=>rs.flatMap(r=>r.groups[t]?[r.groups[t]]:[]);
+  const main=byTier(rows,'strong'), base=byTier(original,'strong');
+  const effective=pairsOf(main,'Q','P'), first=pairsOf(base,'Q','P');
+  const binary=ps=>ps.map(([x,y])=>[x.pass,y.pass]);
+  const silent=ps=>count(ps,([q])=>q.silent);
+  const finished=batch.complete && !config.smoke && batch.debug?.accepted;
+  const primary=finished?decision(binary(effective),silent(effective)):null;
+  const voids=attempts.flatMap(a=>a.records.flatMap(r=>r.calls.filter(c=>c.observation.fault).map(c=>({
+    phase:a.phase,trial:a.trial,slot:a.slot,harness:c.harness,tier:c.tier,group:c.group,step:c.role,
+    reason:c.observation.fault,location:c.observation.terminal,runId:c.runId,cost:cost([c])}))));
+  const mapping=attempts.filter(a=>a.phase==='formal').map(a=>({slot:a.slot,trial:a.trial,
+    original:config.smoke?a.trial:plan.planned[a.slot].trial,void:a.void,cost:cost(allCalls([a]))}));
+  const parallelRows=attempts.filter(a=>a.phase==='conflict'&&!allCalls([a]).some(c=>c.observation.fault)).map(conflict);
+  const valid=(r,t)=>r.groups[t]&&!r.groups[t].Q.fault&&!r.groups[t].P.fault;
+  const effect=(r,t)=>Number(r.groups[t].Q.pass)-Number(r.groups[t].P.pass);
+  const missing=pairsOf(base,'B','A'),complete=pairsOf(base,'C','P');
+  const full=complete.filter(([,p])=>p.fullCard);
+  const breakDown=Map.groupBy(voids,v=>[v.phase,v.harness,v.tier,v.group,v.step,v.reason].join('/'));
+  return {design:2,stub:config.stub,smoke:config.smoke,complete:batch.complete,debug:batch.debug??null,
+    stop:batch.stop??null,meter:batch.meter??null,calls:calls.length,
+    budget:{previous:config.previous,cap:config.cap,cumulative:calls.length+config.previous,
+      providers:table(['codex','claude'],h=>count(calls,c=>c.harness===h))},
+    usage:costs(calls.map(c=>cost([c]))),
+    executionSeconds:describe(attempts.flatMap(a=>a.records.filter(r=>r.calls.length).map(r=>cost(r.calls,a.phase==='conflict').seconds))),
+    mergeSeconds:sum(attempts.flatMap(a=>a.records.map(r=>(r.mergeMs??0)/1000))),
+    wallSeconds:batch.ended?(batch.ended-batch.started)/1000:null,
+    pauses:batch.pauses,pauseSeconds:sum(batch.pauses.filter(p=>p.end).map(p=>(p.end-p.start)/1000)),
+    observations:observations(attempts),voids,voidCounts:Object.fromEntries([...breakDown].map(([k,v])=>[k,v.length])),
+    moderation:voids.filter(v=>v.reason==='moderation'),mapping,
+    notStarted:attempts.flatMap(a=>a.records.filter(r=>r.skip).map(r=>[a.key,r.step,r.skip])),
+    unrunQuestions:[...plan.debug,...plan.planned].filter(q=>!attempts.some(a=>a.key===q.key)).map(q=>q.key),
+    primary,original:paired(binary(first)),sensitivity:finished?missingSensitivity(binary(first),silent(first),primary):null,
+    tiers:table(tiers,t=>{
+      const set=byTier(t==='strong'?rows:common,t),pairs=pairsOf(set,'Q','P');
+      const summary=comparison(pairs),details=protocol(pairs.map(([x])=>x));
+      const {n,L,W}=summary.paired;
+      return {...summary,protocol:details,common:contrast(pairsOf(byTier(common,t),'Q','P')),
+        retainAdvance:!finished?null:t==='strong'?!primary.trial:n<24||L-W>=3||details.wrongWithoutAsking.k>=3||silent(pairs)>0||!primary.trial};
+    }),
+    tierDifference:table(tiers.flatMap((x,i)=>tiers.slice(i+1).map(y=>x+'-'+y)),key=>{
+      const [x,y]=key.split('-');
+      return describe(common.filter(r=>valid(r,x)&&valid(r,y)).map(r=>effect(r,x)-effect(r,y)));
+    }),
+    noList:table(['strong','weak'],t=>{
+      const set=byTier(common,t),vsQ=pairsOf(set,'N','Q'),vsP=pairsOf(set,'N','P');
+      const n=set.map(x=>x.N).filter(x=>x&&!x.fault);
+      const diff=contrast(vsQ);
+      return {vsQ:diff,vsP:contrast(vsP),...outcomes(n),asked:prop(n,x=>x.asked),empty:prop(n,x=>x.emptyAsk),
+        protocol:prop(n,x=>x.protocol),questions:describe(n.map(x=>x.questions)),
+        requireFields:diff.paired.L-diff.paired.W>=3||n.some(x=>x.silent)?true:vsQ.length===24?false:null,
+        fields:table(keys,k=>{
+          const absent=n.filter(x=>!x.fields[k].original);
+          return table(['full','delivered','correct'],key=>prop(absent,x=>x.fields[k][key]));
+        })};
+    }),
+    recheck:comparison(pairsOf(base,'R','Q')),
+    missingHosts:{...comparison(missing),...table(['A','B'],g=>{
+      const set=missing.map(p=>p[g==='A'?1:0]);
+      return {all:ports(set),requested:ports(set.filter(x=>x.asked))};
+    })},
+    fullCard:{all:comparison(complete),confirmed:comparison(full),Pcorrect:count(full,([,p])=>p.pass),
+      protocol:protocol(complete.map(([c])=>c)),confirmedProtocol:protocol(full.map(([c])=>c))},
+    parallel:table(['paragraphs','overwrite'],scene=>parallel(parallelRows.filter(r=>r.scene===scene))),rows,parallelRows};
+}
+
 export function analyze(batch) {
   const calls=validate(batch);
+  if (batch.config.design===2) return lateAnalysis(batch,calls);
   const {attempts}=batch;
   const valid=attempts.filter(a=>!a.void);
   const rows=valid.filter(a=>a.phase==='formal').map(handoff);
   const parallelRows=valid.filter(a=>a.phase==='conflict').map(conflict);
   const primary=rs=>rs.map(r=>[r.groups.strong.A.pass,r.groups.strong.B.pass]);
-  const originals=primary(rows.filter(r=>r.trial===batch.plan.planned[r.slot].trial));
+  const originals=primary(rows.filter(r=>r.trial===batch.plan?.planned[r.slot]?.trial));
   const common=rows.filter(r=>r.slot<24),sub=rows.filter(r=>r.ordinary),masked=sub.map(r=>r.controlled);
   const effect=(r,t)=>Number(r.groups[t].A.pass)-Number(r.groups[t].B.pass);
   const cross=rows.map(r=>({SS:r.groups.strong.K,WW:r.groups.weak.K,SW:r.cross.strong,WS:r.cross.weak}));

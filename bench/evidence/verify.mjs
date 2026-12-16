@@ -284,7 +284,7 @@ if (import.meta.main) {
     if (keyParts(id)[0]==='formal') {
       const {verifyDirectory}=await import('./formal.mjs');
       const report=verifyDirectory(join(here,'batches'),id);
-      console.log(id,report.stub?'stub':'real',report.calls,'calls verified',report.P1.final);
+      console.log(id,report.stub?'stub':'real',report.calls,'calls verified',report.design===2?report.primary:report.P1.final);
       process.exit(0);
     }
     const { files } = loadBatch(here, id, catalog.batches[id]);

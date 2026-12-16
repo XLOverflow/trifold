@@ -85,3 +85,63 @@ export function describe(values) {
   means.sort((x,y)=>x-y);
   return {...summary,ci:[quantile(means,.025),quantile(means,.975)]};
 }
+
+// One-sided paired noninferiority against a 10-point loss. The least favourable
+// boundary is (u, u+.10, .90-2u). Include ties and bound grid interpolation error.
+function statistic(n,w,l) {
+  const b=n-w-l;
+  let lo=0,hi=1/.9;
+  for (let i=0;i<55;i++) {
+    const x=(lo+hi)/2;
+    if (1.1*w/(1+1.1*x)-.9*l/(1-.9*x)+.1*b/(1+.1*x)>0) lo=x;
+    else hi=x;
+  }
+  return w*Math.log1p(1.1*lo)+(l?l*Math.log1p(-.9*lo):0)+b*Math.log1p(.1*lo);
+}
+const tails=new Map();
+export function noninferiority(n,W,L) {
+  assert([n,W,L].every(x=>Number.isSafeInteger(x)&&x>=0)&&W+L<=n && n<=96);
+  if (!n) return null;
+  const key=[n,W,L].join('/');
+  if (tails.has(key)) return tails.get(key);
+  const cutoff=statistic(n,W,L)-1e-10;
+  if (cutoff<=0) return 1;
+  const terms=[],factorial=[1],grid=4096;
+  for (let i=1;i<=n;i++) factorial.push(factorial[i-1]*i);
+  for (let w=0;w<=n;w++) for (let l=0;l<=n-w;l++) {
+    if (statistic(n,w,l)<cutoff) continue;
+    const b=n-w-l;
+    terms.push([w,l,b,factorial[n]/factorial[w]/factorial[l]/factorial[b]]);
+  }
+  let worst=0;
+  const powers=p=>{
+    const a=[1];
+    for (let i=1;i<=n;i++) a.push(a[i-1]*p);
+    return a;
+  };
+  for (let j=0;j<=grid;j++) {
+    const u=.45*j/grid,x=powers(u),y=powers(u+.1),z=powers(.9-2*u);
+    let tail=0;
+    for (const [w,l,b,c] of terms) tail+=c*x[w]*y[l]*z[b];
+    worst=Math.max(worst,tail);
+  }
+  const p=Math.min(1,worst+n*(n-1)/(4*grid**2)+1e-10);
+  tails.set(key,p);
+  return p;
+}
+export function decision(pairs,qSilent) {
+  const cells=paired(pairs);
+  const {n,W,L,both}=cells,p=noninferiority(n,W,L);
+  const Q=proportion(both+W,n),P=proportion(both+L,n);
+  return {...cells,Q,P,p,qSilent,noninferior:n?p<=.05:null,
+    trial:n?p<=.05 && Q.k>=Math.ceil(.9*n) && !qSilent:null,
+    decision:!n?'unknown':Q.rate<.9&&P.rate<.9?'pause automation':
+      p<=.05?'noninferior':L-W>=Math.ceil(.1*n)?'loss at margin':'insufficient evidence'};
+}
+export function missingSensitivity(original,observed,primary) {
+  const {W,L}=paired(original),m=96-original.length;
+  const scenario=(pair,silent)=>decision([...original,...Array(m).fill(pair)],silent);
+  const cases={onlyP:scenario([false,true],observed),onlyPSilent:scenario([false,true],observed+m),onlyQ:scenario([true,false],observed)};
+  return {m,bounds:[(W-L-m)/96,(W-L+m)/96],cases,
+    sensitive:primary.n?Object.values(cases).some(x=>x.noninferior!==primary.noninferior||x.trial!==primary.trial):null};
+}

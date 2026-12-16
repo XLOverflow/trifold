@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { request } from './handoff/request.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readCodexCumulativeUsage } from '../subjects/main/server/src/harnesses/parsers.ts';
-import { hash, problem, mask, l0 } from './handoff/problem.mjs';
+import { hash, problem } from './handoff/problem.mjs';
 import { setup, snapshot, integrate } from './conflict/workspace.mjs';
 import { conflictProblem, simulate } from './conflict/problem.mjs';
-import { auditCall, instruction, prefix, resume, skip } from './audit.mjs';
+import { auditCall, instruction, cards, materials, skip } from './audit.mjs';
 import { gate } from './plan.mjs';
 
 const here=import.meta.dirname;
@@ -26,25 +25,25 @@ const json=file=>JSON.parse(read(file));
 const stream=file=>read(file).split('\n').filter(Boolean).map(line=>{
   try {return JSON.parse(line);} catch {return {type:'unparsed',line};}
 });
-const checker=join(here,'handoff/check.mjs');
-function inspect(text,cwd) {
-  const script='import {inspect} from '+JSON.stringify(pathToFileURL(checker).href)+';let t="";for await(const s of process.stdin.setEncoding("utf8"))t+=s;console.log(JSON.stringify(inspect(t).issues))';
-  return JSON.parse(execFileSync(process.execPath,['--permission','--allow-fs-read='+checker,'--input-type=module','-e',script],
-    {env:{},cwd,input:text,encoding:'utf8'}));
-}
-function scenario(q,s) {
-  if (s.kind!=='seed') return '';
-  if (s.group==='plain') return 'omit';
-  if (s.group==='solo') return '';
-  if (q.phase!=='formal') return q.slot%6<(s.group==='B'?3:2)?'omit':'';
-  if (s.group==='review') return q.slot%7===0?'absent':q.slot%5===0?'wrong':'';
-  return q.slot%5===0?'wrong':q.slot%(s.group==='B'?2:3)===0?'omit':'';
+function scenario(q,s,fixture) {
+  if (fixture==='fail-debug' && q.phase==='debug' && s.kind==='seed') return 'complete';
+  if (q.design==='smoke' && s.kind==='draft') return 'all';
+  if (q.design==='v2' && q.phase==='formal' && s.tier==='strong') {
+    if (q.slot===0 && s.id==='strong-Q-seed' || q.slot===2 && s.id==='strong-N-fork') return 'moderation';
+    if (s.id==='strong-N-query' && q.slot===1) return 'none';
+    if (s.id==='strong-Q-draft') return ['','none','','wrong','invalid','all','prefix'][q.slot]??'';
+    if (s.id==='strong-Q-fork' && q.slot===7) return 'truncate';
+    if (s.id==='strong-C-draft' && q.slot===36) return 'all';
+    if (s.id==='strong-C-final' && q.slot===36) return 'spoil';
+  }
+  if (s.kind==='seed') return s.group==='P'?'complete':q.slot===6?'prefix':'omit';
+  return '';
 }
 export async function execute(q,ctx) {
   const {app,home,stub,models,calls,out,versions,timeout}=ctx;
   const {store,runner}=app;
   const pair=q.phase==='conflict';
-  const material=pair?conflictProblem(q.trial,q.slot):problem(q.phase,q.level,q.trial);
+  const material=pair?conflictProblem(q.trial,q.slot):problem(q.phase,q.level,q.trial,true);
   assert.equal(hash(JSON.stringify(material)),q.digest);
   const dir=join(out,q.key);
   mkdirSync(dir,{recursive:true});
@@ -59,11 +58,10 @@ export async function execute(q,ctx) {
     const agent=join(here,pair?'conflict':'handoff','agent.mjs');
     const base=join(dir,s.id);
     Object.assign(process.env,{TRIFOLD_CODEX_BIN:agent,TRIFOLD_CLAUDE_BIN:agent,BENCH_HARNESS:harness,
-      BENCH_TRACE:base,BENCH_PROMPT:base+'.txt',BENCH_SCENARIO:stub?scenario(q,s):''});
+      BENCH_TRACE:base,BENCH_PROMPT:base+'.txt',BENCH_SCENARIO:stub?scenario(q,s,ctx.fixture):''});
     if (process.platform!=='darwin' && stub) store.updateSettings({permissionMode:claude?'full-access':'workspace-write'});
-    const options=resume(s)?{mode:'resume',extraInstruction:instruction(s,prior)}:
-      s.kind==='fork'?{mode:'auto',inheritStrategy:'fork'}:{mode:'fresh'};
-    const parent=branches[prefix(s)]?.seed;
+    const options=s.kind==='fork'?{mode:'auto',inheritStrategy:'fork'}:{mode:'fresh'};
+    const parent=branches[s.seedId]?.seed;
     const native=parent && store.getPoint(parent).nativeSessionPath;
     const baseline=!claude && native && options.mode!=='fresh'?readCodexCumulativeUsage(native):null;
     const order=s.order==='BA'?[...points].reverse():points;
@@ -91,7 +89,7 @@ export async function execute(q,ctx) {
       const clock=existsSync(path+'.json')?json(path+'.json'):{startMs:null,endMs:null,runId:id,pointId:point.id,cwd:store.getGoal(point.goalId).cwd,code:null};
       const stdin=read(path+'.txt');
       assert.equal(stdin.trimEnd(),run.compiledPrompt.trimEnd());
-      const c={step:s.id,tier:s.tier,source:s.source??s.tier,group:s.group??s.id,repeat:1,
+      const c={design:q.design,step:s.id,tier:s.tier,source:s.source??s.tier,group:s.group??s.id,repeat:1,
         processResidual:stub?null:await residual(clock.pid),role:pair?s.order[index]:s.kind,runId:id,pointId:point.id,goalId:point.goalId,
         harness,version:versions[harness],model:models[s.tier],requestedEffort:'high',strategy:run.sessionStrategy,
         sessionId:run.nativeSessionId,startedAt:run.startedAt,endedAt:run.endedAt,clock,
@@ -100,11 +98,18 @@ export async function execute(q,ctx) {
         crossReads:store.listCrossReadsForGoal(point.goalId).length,artifacts:point.conclusion?.artifacts?.length??0,
         stdin,args:pair?clock.args:json(path+'.args.json'),raw:stream(path+'.jsonl'),stderr:read(path+'.stderr'),
         events:stream(run.eventsPath)};
-      if (s.kind==='first'||s.kind==='masked') c.issues=inspect(c.summary,home);
+      if (!pair) {
+        c.parents=store.listEdges(point.goalId).filter(e=>e.toPointId===point.id).map(e=>e.fromPointId);
+        c.materials=Object.fromEntries(materials(s).map(f=>[f,hash(material.files[f])]));
+        if (['draft','query'].includes(s.kind)) c.message=request(c.summary,s.kind==='query');
+      }
       c.observation=auditCall(c,s,prior,stub);
       if (c.sessionId) {
         const owner=calls.find(old=>old.sessionId===c.sessionId);
-        if (owner) assert(owner.goalId===c.goalId && (resume(s)||c.observation.fault==='wrong session'),'reused session');
+        if (owner) {
+          assert.equal(owner.goalId,c.goalId,'reused session across investigations');
+          c.observation.fault='wrong session';
+        }
       }
       group.push(c);
       calls.push(c);
@@ -112,28 +117,27 @@ export async function execute(q,ctx) {
     return group;
   }
   async function handoff(s) {
-    const key=prefix(s);
+    const key=s.seedId;
     const harness=s.tier==='claude'?'claude':'codex';
     if (s.kind==='seed') {
       const cwd=mkdtempSync(join(home,'work-'));
-      mkdirSync(join(cwd,'evidence'));
-      for (const [name,bytes] of Object.entries(material.files)) writeFileSync(join(cwd,'evidence',name),bytes);
       branches[key]={cwd,...workspace(cwd)};
     }
     const {cwd,goalId,taskId,seed}=branches[key];
-    if (s.kind==='masked') {
-      const {conclusion}=store.getPoint(seed);
-      store.updatePoint(seed,{conclusion:{...conclusion,summary:mask(l0(conclusion.summary))}});
+    const files=Object.fromEntries(materials(s).map(f=>[f,material.files[f]]));
+    assert.deepEqual({...snapshot(cwd)},{});
+    if (materials(s).length) {
+      mkdirSync(join(cwd,'evidence'));
+      for (const [name,bytes] of Object.entries(files)) writeFileSync(join(cwd,'evidence',name),bytes,{mode:0o400});
     }
-    const id=resume(s)?seed:store.createPoint({goalId,taskId,harness,model:models[s.tier],
-      title:seed?'Remediate':'Investigate',prompt:instruction(s,prior),dependsOn:seed?[seed]:[]}).point.id;
+    const dependsOn=s.kind==='fork'?[seed]:cards(s,prior).map(x=>x.pointId);
+    const id=store.createPoint({goalId,taskId,harness,model:models[s.tier],
+      title:seed?'Remediate':'Investigate',prompt:instruction(s,prior),dependsOn}).point.id;
     const [call]=await launch(s,[id]);
-    if (s.kind==='seed') {
-      branches[key].seed=id;
-      assert.deepEqual({...snapshot(join(cwd,'evidence'))},material.files);
-      rmSync(cwd,{recursive:true});
-      mkdirSync(cwd);
-    }
+    if (!seed) branches[key].seed=id;
+    else assert.equal(store.getPoint(seed).conclusion.summary,prior[key].summary,'seed mutated');
+    assert.deepEqual({...snapshot(cwd)},Object.fromEntries(Object.entries(files).map(([f,v])=>['evidence/'+f,v])));
+    if (materials(s).length) rmSync(join(cwd,'evidence'),{recursive:true});
     prior[s.id]=call;
     return {step:s.id,calls:[call]};
   }
@@ -165,15 +169,14 @@ export async function execute(q,ctx) {
     return {step:s.id,calls:group,snapshots,merge,mergeMs:merge?performance.now()-start:0,trace:stub?stream(join(sync,'trace.jsonl')):null};
   }
   for (const s of q.steps) {
-    const stop=gate(calls,pair?2:1);
-    if (stop) throw Error(stop);
     const why=skip(s,prior);
+    if (!why) assert.equal(gate(calls,pair?2:1,ctx),null,'cap');
     const entry=why?{step:s.id,skip:why,calls:[]}:await (pair?conflict(s):handoff(s));
     records.push(entry);
     writeFileSync(join(dir,s.id+'.step.json'),JSON.stringify(entry),{flag:'wx'});
-    result.void=entry.calls.find(c=>c.observation.fault)?.observation.fault??null;
+    if (q.phase==='debug' || q.phase==='formal' && s.tier==='strong' && ['P','Q'].includes(s.group))
+      result.void??=entry.calls.find(c=>c.observation.fault)?.observation.fault??null;
     if (entry.calls.some(c=>c.processResidual)) throw Error('executor process group still active');
-    if (result.void) break;
   }
   return result;
 }

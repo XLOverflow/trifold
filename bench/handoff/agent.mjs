@@ -64,7 +64,7 @@ if (import.meta.main) {
     const { stub } = await import('./stub.mjs');
     stamp('startMs');
     await stub(harness, args, prompt, output);
-    stamp('endMs',0);
+    stamp('endMs',process.exitCode??0);
   } else if (mode === 'real') {
     const env = { HOME, PATH, ...(harness === 'codex' ? { CODEX_HOME } : { CLAUDE_CONFIG_DIR }) };
     const child = spawn(binary, args, { env });

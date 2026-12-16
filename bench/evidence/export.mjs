@@ -22,6 +22,8 @@ const secret = /\0|-----BEGIN [\w ]*PRIVATE KEY|\b(?:bearer|basic)\s+[\w+./=-]{6
 const username = userInfo().username;
 const localUser = new RegExp('(?<![\\w-])' + RegExp.escape(username) + '(?![\\w-])', 'g');
 
+export const redactLocalUser=text=>['root','user','admin','runner','node'].includes(username)?text:text.replace(localUser,'<USER>');
+
 function checkSecrets(text) {
   if (secret.test(text)) throw Error('Sensitive credential or binary data, export stopped');
 }
@@ -69,7 +71,10 @@ export function format(file, text, transform) {
 
 export function scan(file, text, models = []) {
   checkSecrets(text);
-  if (redact(text, models) !== text || /\brollout-[^\s"]+\.jsonl|(?:^|["'\s])\/(?:[^\s/"']+\/)+[^\s"']+/i.test(text.replaceAll('/repo/.git', ''))) // Sample path in DSH's public help.
+  // JSON-escaped newlines after a loop variable (e.g. "for x in e:") resemble a drive path.
+  // The decoded pass below still checks real Windows paths.
+  const raw=/\.jsonl?$/.test(file)?text.replaceAll(':\\n',':\n'):text;
+  if (redact(raw, models) !== raw || /\brollout-[^\s"]+\.jsonl|(?:^|["'\s])\/(?:[^\s/"']+\/)+[^\s"']+/i.test(text.replaceAll('/repo/.git', ''))) // Sample path in DSH's public help.
     throw Error('Sensitive text in ' + file);
   const normalized = format(file, text, (value, key) => redact(value, models, key));
   if (normalized !== text) throw Error('Noncanonical or sensitive data in ' + file);
@@ -288,7 +293,7 @@ export function prepare(root, id, repositoryCommit = null) {
   for (const [name, text] of raw) {
     const clean = format(name, text, (s, key) => {
       const clean = redact(s, models, key);
-      return ['root','user','admin','runner','node'].includes(username) ? clean : clean.replace(localUser, '<USER>');
+      return redactLocalUser(clean);
     });
     scan(name, clean, models);
     files.set(name, clean);
