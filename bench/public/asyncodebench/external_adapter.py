@@ -130,7 +130,7 @@ class ExternalCommandAdapter(AgentAdapter):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             stdout, stderr = process.communicate(
-                prompt, timeout=self.config.get("timeout_seconds", 1800))
+                prompt, timeout=self.config.get("timeout_seconds", 3600))
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             return *process.communicate(), "timeout"

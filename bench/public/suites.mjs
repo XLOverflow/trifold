@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { hash, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -83,7 +83,7 @@ const user = homedir(), python = join(user,'.trifold-bench/python'), cache = joi
 const uv = (args,extra) => execFileSync(uvBin,['--quiet','pip','install',...args],{...options,timeout:900_000,stdio:['ignore','pipe','pipe'],
   env:{PATH:process.env.PATH,HOME:user,UV_CACHE_DIR:cache,UV_PYTHON_INSTALL_DIR:python,...extra}});
 
-// The image's own package versions, so agents test in what the grader uses. Linux GPU wheels have no Mac build.
+// The image's own package versions, so agents test in what the grader uses. Linux GPU wheels and brotlicffi (optional in Requests) have no Mac build.
 export function packages(q) {
   const script = (q.suite === 'Commit0' ? 'source .venv/bin/activate; ' : '')+`python - <<'P'
 import importlib.metadata as m, json, sys
@@ -99,7 +99,7 @@ P`;
   assert(found.own.length && found.own.every(([,,url]) => url === base || url.startsWith(base+'/')),'Unexpected editable install');
   const names = found.own.map(([name]) => name.toLowerCase().replaceAll('_','-'));
   return {python:found.python,own:found.own.map(([name,version,url]) => ({name,version,path:url.slice(base.length+1)})),
-    lock:found.lock.filter(l => !names.includes(l.split('==')[0]) && !/^(nvidia-|triton=|cuda)/.test(l))};
+    lock:found.lock.filter(l => !names.includes(l.split('==')[0]) && !/^(nvidia-|triton=|cuda|brotlicffi=)/.test(l))};
 }
 
 // One environment per job, outside the work tree. The tested package is only an editable link to that tree.
@@ -112,7 +112,13 @@ export function install(home, cwd, spec, offline = true) {
   save(list,spec.lock.join('\n')+'\n');
   const flags = ['-p',env,'--no-deps',...(offline ? ['--offline'] : [])];
   uv([...flags,'-r',list]);
-  for (const {version,path} of spec.own) uv([...flags,'-e',join(cwd,path)],{SETUPTOOLS_SCM_PRETEND_VERSION:version});
+  for (const {name,version,path} of spec.own) {
+    const source = join(cwd,path);
+    try { uv([...flags,'-e',source],{SETUPTOOLS_SCM_PRETEND_VERSION:version}); } catch {
+      // Some unfinished packages cannot even report their version. Link the source folder, which is all an editable install does for imports.
+      save(join(env,'lib/python'+spec.python,'site-packages',name+'.pth'),(existsSync(join(source,'src')) ? join(source,'src') : source)+'\n');
+    }
+  }
   // Claude Code's sandbox points every shell at one shared temporary folder.
   save(join(env,'lib/python'+spec.python,'site-packages/sitecustomize.py'),`import os\nos.environ["TMPDIR"] = ${JSON.stringify(tmp)}\n`);
   return {env,tmp,python};

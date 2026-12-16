@@ -9,16 +9,19 @@ import { parseArgs } from 'node:util';
 const { values: opt } = parseArgs({ options: {
   check: { type: 'boolean' }, stub: { type: 'boolean' }, score: { type: 'string' },
   command: { type: 'string' }, // argv as JSON, see external_adapter.py
+  task: { type: 'string', default: 'cachetools' },
 } });
-assert.equal(Object.keys(opt).length, 1, 'Choose --check, --stub, --command <argv JSON> or --score <native run directory>');
+assert.equal(Object.keys(opt).length, 2, 'Choose --check, --stub, --command <argv JSON> or --score <native run directory>');
+const { BENCH_CODEX_DIR, BENCH_CLAUDE_DIR } = process.env;
 for (const k of Object.keys(process.env)) if (/^(TRIFOLD_|BENCH_)/.test(k)) delete process.env[k];
 const root = resolve(import.meta.dirname, '../../..');
 const ref = join(root, 'reference/public/AsynCodeBench');
 const read = file => readFileSync(file, 'utf8');
 const index = JSON.parse(read(join(ref, 'manifests/release/v0.4/task_index.json')));
-const task = index.tasks.find(t => t.task_id === 'asyncodebench:cachetools');
+const task = index.tasks.find(t => t.task_id === 'asyncodebench:' + opt.task);
 const protocol = 'async_private';
-assert(task.official_result_eligible && task.protocols[protocol].agent_count === 2);
+assert(task?.official_result_eligible, 'Unknown task');
+const workers = task.protocols[protocol].agent_count;
 const contract = task.artifacts.metrics;
 const metrics = read(join(ref, contract.path));
 assert.equal(hash('sha256', metrics), contract.sha256);
@@ -60,7 +63,7 @@ if (opt.check) {
   assert.throws(() => adpr([{ ...full, checkpoint_id: 'partial' }]), /Missing final/);
   const test = points[0].integrated_probe_tests[0];
   full.probe_test_results[test] = failed.probe_test_results[test];
-  assert.equal(adpr([full]).resolved, 4);
+  assert.equal(adpr([full]).resolved, points.filter(p => !p.integrated_probe_tests.includes(test)).length);
   delete full.probe_test_results[test];
   assert.throws(() => adpr([full]), /Missing or invalid/);
   console.log({ task: task.task_id, protocol, dependencies: points.length, selectors: selectors.size, syntheticChecks: 'passed' });
@@ -79,7 +82,7 @@ if (opt.check) {
     process.exitCode = 2;
   } else {
     // Upstream builds an LLM client even for custom adapters. Port 9 makes any accidental call fail.
-    const env = { PATH: process.env.PATH, HOME: process.env.HOME, ASYNCODEBENCH_ROOT: ref,
+    const env = { PATH: process.env.PATH, HOME: process.env.HOME, BENCH_TASK: opt.task, BENCH_CODEX_DIR, BENCH_CLAUDE_DIR, TMPDIR: '/private/tmp', ASYNCODEBENCH_ROOT: ref,
       PYTHONPATH: import.meta.dirname, PYTHONDONTWRITEBYTECODE: '1', LITELLM_LOCAL_MODEL_COST_MAP: 'True',
       LLM_API_KEY: 'unused', LLM_BASE_URL: 'http://127.0.0.1:9/v1',
       // The SDK omits --platform on local builds, so an arm64 host would tag the x86 image arm64.
@@ -88,7 +91,7 @@ if (opt.check) {
     const agent = command
       ? ['external_adapter:ExternalCommandAdapter', '--agent-config-json', JSON.stringify({ command })]
       : ['examples.agents.diagnostic_adapter:DiagnosticAgentAdapter'];
-    const batch = mkdtempSync(join(root, command ? 'runs/asyncodebench-external-' : 'runs/asyncodebench-stub-'));
+    const batch = mkdtempSync(join(root, `runs/asyncodebench-${command ? 'external' : 'stub'}-${opt.task}-`));
     console.log(batch);
     for (const repeat of command ? [1] : [1, 2]) {
       const dir = join(batch, String(repeat));
@@ -103,7 +106,7 @@ if (opt.check) {
       native(['validate-run', dir]);
       // A run with one failed worker still validates upstream, so check both here.
       const calls = read(join(dir, 'agent_adapter_executions.jsonl')).trim().split('\n').map(JSON.parse);
-      assert.equal(calls.length, 2);
+      assert.equal(new Set(calls.map(c => c.request.agent_id)).size, workers);
       for (const call of calls) assert.equal(call.response.error, null, call.request.agent_id + ': ' + call.response.error);
       console.log({ seconds: (Date.now() - started) / 1000 });
       score(dir);
