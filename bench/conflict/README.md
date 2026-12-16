@@ -1,5 +1,7 @@
 # 并行写入与文件重叠检查
 
+标准档见[执行清单](../DESIGN.md#执行)。从仓库根目录用同一个 `--formal` 批次跑校准、交接与并行，离线用 `node bench/analyze.mjs runs/formal/批次名` 复算。含替补最多 1,640 次，两家均不设费用或 token 停线，余额不够整题时在题间暂停。下文为旧批次和单套回归。 正式的假执行器分支只用两个临时目录和逐行模拟合并，不调用 Git。真实分支仍用系统 Git。
+
 在仓库根目录用 Node 24 和支持 `git worktree add --orphan` 的 Git 运行。仅使用 `subjects/main`。每批清掉继承的 `TRIFOLD_*` 和 `BENCH_*`，新建临时 HOME、数据库和回环随机端口，启动独立 Trifold。每对 Point 新建临时 Git 仓库，无提交。退出时关闭服务、清理临时仓库与数据库，保留批次证据。
 
 ```sh

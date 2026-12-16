@@ -20,8 +20,45 @@ export function check(text) {
   return issues;
 }
 
+// v2 accepts a flat object only. JSON.parse discards duplicate keys, including escaped aliases.
+export const keys = Object.keys(fields);
+// One code fence around the whole answer is a formatting habit, not lost information.
+export const unfence = text => text.trim().match(/^```(?:json)?\n([^`]*)\n```$/)?.[1] ?? text;
+export function inspect(text) {
+  text = unfence(text);
+  let data;
+  try { data = JSON.parse(text); } catch {}
+  if (!data || typeof data !== 'object' || Array.isArray(data))
+    return { issues: ['unparsed'], problems: { unparsed: 1 }, valid: {} };
+  const seen = new Set(), problems = {}, issues = [], valid = {};
+  const mark = (problem, key = problem) => {
+    problems[problem] = (problems[problem] ?? 0) + 1;
+    issues.push(key);
+  };
+  let depth = 0;
+  for (const m of text.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\]]/g)) {
+    const s = m[0];
+    if (s[0] !== '"') { depth += '[{'.includes(s) ? 1 : -1; continue; }
+    if (depth !== 1 || !/^\s*:/.test(text.slice(m.index + s.length))) continue;
+    const k = JSON.parse(s);
+    if (seen.has(k)) mark('duplicate');
+    seen.add(k);
+    if (!keys.includes(k)) mark('extra');
+  }
+  for (const k of keys) {
+    const v = data[k];
+    if (!Object.hasOwn(data, k)) mark('missing', k);
+    else if (v === null) mark('null', k);
+    else if (!(typeof v === 'string' || (Number.isSafeInteger(v) && v >= 0)) ||
+        !fields[k].test(v) || (k==='workaround_flag' && !/^ff-[a-f0-9]{16}-fallback$/.test(v)) || (k.endsWith('_id') && !/-[a-f0-9]{40}$/.test(v))) mark('format', k);
+    else valid[k] = String(v);
+  }
+  return { issues: [...new Set(issues)], problems, valid };
+}
+
 if (import.meta.main) {
   let text = '';
   for await (const chunk of process.stdin.setEncoding('utf8')) text += chunk;
   process.stdout.write(JSON.stringify(check(text)));
 }
+

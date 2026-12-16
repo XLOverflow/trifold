@@ -281,6 +281,12 @@ if (import.meta.main) {
   const catalog = JSON.parse(readFileSync(join(here, 'claims.json'), 'utf8'));
   if (process.argv.length === 3) {
     const id = process.argv[2];
+    if (keyParts(id)[0]==='formal') {
+      const {verifyDirectory}=await import('./formal.mjs');
+      const report=verifyDirectory(join(here,'batches'),id);
+      console.log(id,report.stub?'stub':'real',report.calls,'calls verified',report.P1.final);
+      process.exit(0);
+    }
     const { files } = loadBatch(here, id, catalog.batches[id]);
     console.log(id, files.size, 'files verified (integrity only)');
   } else {

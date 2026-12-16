@@ -272,3 +272,52 @@ test('real mode rejects incomplete plans before starting either CLI', () => {
     assert.equal(result.stdout, '');
   }
 });
+
+import { inspect } from './check.mjs';
+import { grade,cardValues,compare,origin } from './score.mjs';
+import { problem,solve,line,l0,mask,prompt,repair } from './problem.mjs';
+
+test('v2 independent solution, card capacity, rotated targets and ambiguous input',()=>{
+  const ids=new Set();
+  for (const level of [1,2,3]) for (let n=401;n<=466;n++) {
+    const {files}=problem('formal',level,n);
+    const {facts,released}=solve(files);
+    assert(line(facts).length<=380 && facts.stuck_lock_id!==released);
+    assert(!ids.has(facts.bad_deploy_id));ids.add(facts.bad_deploy_id);
+    assert.deepEqual(cardValues(line(facts)),facts);
+    assert(!prompt('B').includes(facts.bad_deploy_id));
+    assert.throws(()=>solve({...files,'hosts.jsonl':files['hosts.jsonl'].repeat(2)}));
+  }
+  assert(!repair('B',['extra']).includes('HANDOFF'));
+  assert(repair('K',['extra']).includes('HANDOFF'));
+  assert.equal(l0('  a  b\n c '),'a b c');
+  assert.equal(l0('x'.repeat(401)),'x'.repeat(399)+'…');
+});
+
+test('v2 duplicate escaped keys, types, semantic false blocks and silent errors',()=>{
+  const {facts,released}=solve(problem('formal',3,401).files);
+  const good=JSON.stringify(facts);
+  assert.equal(grade(good,facts).strict,true);
+  assert.equal(inspect('{"\\u0063anary_port":1,'+good.slice(1)).problems.duplicate,1);
+  assert.equal(inspect('not json').problems.unparsed,1);
+  assert.deepEqual(grade('invalid',facts).wrong,[]);
+  const wrong={...facts,stuck_lock_id:released};
+  assert(grade(JSON.stringify(wrong),facts).silent);
+  const mixed=grade(JSON.stringify({...wrong,canary_port:null,other:1}),facts);
+  assert.deepEqual(mixed.wrong,['stuck_lock_id']);
+  assert.deepEqual(mixed.problems,{extra:1,null:1});
+  assert(!mixed.silent);
+  const lag=Number(facts.replica_lag_peak_ms).toLocaleString('en-US')+'ms';
+  const loose=grade(JSON.stringify({...facts,replica_lag_peak_ms:lag}),facts);
+  assert(loose.loose&&!loose.strict);
+  for (const v of [true,[],{},-1,1.1,Number.MAX_SAFE_INTEGER+1]) assert(inspect(JSON.stringify({...facts,canary_port:v})).issues.length);
+  assert.deepEqual(inspect(JSON.stringify({...facts,workaround_flag:'ff-invalid'})).issues,['workaround_flag']);
+  assert.equal(compare(facts,wrong).verdict,'alarm');
+  assert.equal(compare(wrong,wrong).verdict,'same');
+  assert.equal(compare(wrong,{}).verdict,'unknown');
+  assert.equal(origin(line(wrong),line(wrong),mixed,facts,false).stuck_lock_id.state,'copiedWrong');
+  assert.equal(origin(line(facts),line(facts),mixed,facts,false).canary_port.state,'readerMissing');
+  assert.equal(origin(line(facts),'',mixed,facts,false).canary_port.state,'truncated');
+  assert.equal(mask('no lock'),'no lock');
+  assert(!mask(line(facts)+' '+released).includes('lk-'));
+});

@@ -38,7 +38,7 @@ export function redact(text, models = [], key = '') {
 }
 
 // Names come from the records themselves, so nothing is hardcoded and no file kind is trusted to be clean.
-function modelNames(file, text) {
+export function modelNames(file, text) {
   const names = [];
   const visit = (key, value) => {
     if (typeof value === 'string' && /model$/i.test(key)) names.push(value);
@@ -53,7 +53,7 @@ function modelNames(file, text) {
   return names.filter(m => m.trim() && m !== 'default' && !/^invalid-([\da-f-]{36}|<ID-\w+>)$/.test(m));
 }
 
-function format(file, text, transform) {
+export function format(file, text, transform) {
   checkSecrets(text);
   const visit = (key, value) => {
     checkSecrets(key + '=');
@@ -77,7 +77,7 @@ export function scan(file, text, models = []) {
 }
 
 export function keyParts(id) {
-  assert.match(id, /^(handoff|harness|fault|conflict|silo)\/[A-Za-z0-9][A-Za-z0-9_-]*$/);
+  assert.match(id, /^(handoff|harness|fault|conflict|silo|formal)\/[A-Za-z0-9][A-Za-z0-9_-]*$/);
   return id.split('/');
 }
 
@@ -336,14 +336,16 @@ export function publish(root, id, files) {
   }
 }
 
-if (import.meta.main) {
+async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     all: { type: 'boolean' }, commit: { type: 'string' },
   } });
   const catalog = JSON.parse(readFileSync(join(here, 'claims.json'), 'utf8'));
   assert(values.all ? !positionals.length && !values.commit : positionals.length, 'Use --all or benchmark/batch ... [--commit SHA]');
   const ids = values.all ? Object.keys(catalog.batches) : positionals;
+  const formal = ids.some(id=>id.startsWith('formal/')) ? await import('./formal.mjs') : null;
   const prepared = ids.map(id => {
+    if (keyParts(id)[0]==='formal') return [id,formal.prepareFormal(resolve(here,'../../runs',id),id)];
     assert(!catalog.excluded.some(entry => entry.batches.includes(id)), 'Excluded batch');
     const commit = values.commit ?? catalog.batches[id]?.repositoryCommit ?? null;
     const files = prepare(resolve(here, '../../runs'), id, commit);
@@ -356,3 +358,5 @@ if (import.meta.main) {
     console.log(id, sha256(files.get('manifest.json')));
   }
 }
+
+if (import.meta.main) main();

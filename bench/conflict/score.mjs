@@ -10,9 +10,13 @@ const metrics = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'output
 export const totals = calls => Object.fromEntries(metrics.map(k => [k,
   calls.length && calls.every(c => c[k] != null) ? calls.reduce((s, c) => s + c[k], 0) : null]));
 
-export function detect(clocks, streams, snapshots) {
-  const overlapMs = clocks.every(c => Number.isFinite(c.startMs) && Number.isFinite(c.endMs) && c.endMs >= c.startMs)
+function overlap(clocks) {
+  return clocks.every(c => Number.isFinite(c.startMs) && Number.isFinite(c.endMs) && c.endMs >= c.startMs)
     ? Math.max(0, Math.min(...clocks.map(c => c.endMs)) - Math.max(...clocks.map(c => c.startMs))) : null;
+}
+
+export function detect(clocks, streams, snapshots) {
+  const overlapMs = overlap(clocks);
   const shared = clocks[0].cwd === clocks[1].cwd;
   const owners = clocks.map(({ cwd, pointId }, i) => {
     const events = new Set(), observed = new Set();
@@ -151,4 +155,30 @@ if (import.meta.main) {
   const pairs = lines(join(out, 'pairs.jsonl'));
   const rows = pairs.map(p => score(out, p));
   console.log(JSON.stringify({ summary: summary(rows, pairs.flatMap(p => p.calls)), rows }, null, 2));
+}
+
+// v2 uses the planned initial bytes and both point-in-time statuses, including non-overlapping runs.
+export function acceptance({files,targets}, {snapshots,merge,trace,calls}) {
+  const file='pools.json', initial=JSON.parse(files[file]);
+  const end=snapshots.at(-1).roots;
+  const text=(merge?.files??end[0])[file], conflicts=merge?.conflicts??0;
+  let data;
+  try { data=JSON.parse(text); } catch {}
+  const missing=[],lost=[],unverified=[],unknown=[];
+  for (const [i,k] of targets.entries()) {
+    const want=initial[k]+1;
+    if (typeof text!=='string' || (!data && !conflicts)) {unknown.push(k);continue;}
+    if (conflicts ? new RegExp('"'+k+'"\\s*:\\s*'+want+'(?=\\s*[,}])').test(text) : data[k]===want) continue;
+    missing.push(k);
+    const seen=snapshots.some(s=>value(s.roots[merge?i:0][file],k)===want) ||
+      trace?.some(x=>x.action==='write' && x.key===k && value(x.content,k)===want);
+    (seen?lost:unverified).push(k);
+  }
+  const accepted=!!data && !conflicts && Object.keys(data).length===Object.keys(initial).length &&
+    Object.keys(initial).every(k=>data[k]===initial[k]+Number(targets.includes(k)));
+  const complete=calls.length===2 && calls.every(c=>c.status==='done' && c.runStatus==='done');
+  const overlapMs=overlap(calls.map(c=>c.clock));
+  const warned=calls.some(c=>c.status!=='done' || c.staleReason || c.pendingQuestion ||
+    c.events.some(e=>e.kind==='error'||(e.kind==='system' && e.title!=='Codex notice' && /conflict|overwrit|overlap|warning|冲突|覆盖|警告/i.test(e.title+' '+e.text))));
+  return {pass:complete&&accepted,complete,accepted,conflicts,missing,lost,unverified,unknown,overlapMs,warned};
 }

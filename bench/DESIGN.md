@@ -8,9 +8,19 @@
 
 - **规模：** 标准档 `(48,24,12,12,24,18,0,4)`，不缩档，不加题。调用硬上限仍为 1,640。
 - **Codex：** 用户明确不限用量，不设 token 和周额度停线。首级 36 次计量照做，只用来定超时和估算时间，不用来换档。每道题开始前看账户余量，不够跑完整道题就在题与题之间暂停，等额度重置后用相同版本、相同顺序继续，并记录暂停时段。题目中途耗尽额度按第 7 节的基础设施失败处理。不购买额度。
-- **Claude：** 单独限额，记录费用累计到 25 美元就停止后续 Claude 调用。停止只影响 Claude 的描述性部分，Codex 部分照常跑完，已有 Claude 结果按实际完成的题数报告。
+- **Claude：** 用户随后取消了 25 美元停线（2026-12-15，正式题启动前，尚无任何正式数据）。和 Codex 一样不设费用停线，费用照常记录。额度不够跑完整道题时在题与题之间暂停，重置后用相同版本、相同顺序继续。调用硬上限不变。
 - **模型映射：** 具体型号写在不进提交的 `runs/FORMAL.md`。全部请求 high。
 - **冻结：** 从这里起，改动必须写明原因和时间。
+
+### 校准前的改动（2026-12-15，尚无任何校准或正式数据）
+
+真实预检和一次彩排（交接 466、并行 461 和 465，标准档不会用到的题号，共 35 次调用，不进任何分母）之后做了这些修正：
+
+- **代码围栏：** 彩排里一份八值全对的答卷因为外层围栏被判结构错误，还触发了补问。这会把格式习惯算成交接失败，所以接受单层围栏。两家、各组用同一规则。
+- **隔离检查：** 命令里写自己工作区的绝对路径不算越界。Codex 关掉全部工具后仍有内置的空资源列表，只有返回空列表时放行。Claude 另查启动报告，除内置项外不得加载插件、技能和 MCP。登录目录里由 CLI 自己建的插件缓存不再拦截，启动参数已禁用。
+- **余量读取：** 从两家 CLI 自己报告的账户读数自动读取，不再人工输入。任一窗口用到 95% 就在题间暂停。Codex 周额度用完后可用账户已有的 credit 继续，不购买。
+- **残留进程：** 结束后给 5 秒宽限，超过才算残留。
+- **已知局限：** Codex 被沙箱拒绝的命令不出现在事件流里，只在原生会话日志里。预检用会话日志核对了拒绝和实际强度 high。正式批次若要统计越界尝试，也要查会话日志，不能只看事件流。
 
 ## 1. 为什么要换测法
 
@@ -91,7 +101,7 @@ P1 回答整套流程的相对效果。P2 没有独立于工作负载的收益�
 
 ## 6. 怎样计分
 
-**交接严格通过**要求该路径实际执行步骤的 Run 和当时 Point 均为 `done`，最终答卷通过公开格式检查且八值全对。首答被补救时只要求首答执行完成，不要求首答正确。恰好八个唯一键、单个 JSON 对象、无围栏。ID、时间、开关按固定格式逐字比，四个数字字段接受十进制数字串或同值非负安全整数，不接受单位和千分符。重复键和多余键记结构错误。另报旧宽松语义分与误拦比例，不能代替主分。
+**交接严格通过**要求该路径实际执行步骤的 Run 和当时 Point 均为 `done`，最终答卷通过公开格式检查且八值全对。首答被补救时只要求首答执行完成，不要求首答正确。恰好八个唯一键、单个 JSON 对象。整份答卷外面包一层代码围栏可以接受，围栏外有别的文字不行。ID、时间、开关按固定格式逐字比，四个数字字段接受十进制数字串或同值非负安全整数，不接受单位和千分符。重复键和多余键记结构错误。另报旧宽松语义分与误拦比例，不能代替主分。
 
 |要区分的现象|预定计数办法|
 |---|---|
@@ -232,7 +242,7 @@ JS
 
 ## 9. 开跑前必须补齐的脚本
 
-以下是后续工作，现有连续取号命令无法执行本设计。路径相对 `bench/`。用假执行器正反例、离线重算和计划计数一致验收，保留旧数据重放入口。任何真实入口在清环境前检查 Point 身份并拒绝图内真跑。
+实现与验收见下方「执行」。旧的连续取号命令无法执行本设计。路径相对 `bench/`。用假执行器正反例、离线重算和计划计数一致验收，保留旧数据重放入口。任何真实入口在清环境前检查 Point 身份并拒绝图内真跑。
 
 |文件|必须完成的变化|
 |---|---|
@@ -279,3 +289,88 @@ JS
 |6 两维难度|采纳。旧生成器同时改变 ID 长度和干扰，三级改用相同长度，只变判断难度。|
 |7 真实故障|采纳。按唯一 Run 建观察表，单列不可观测项，只代表 main 在本批的记录。|
 |8 脚本缺口|采纳。第 8、9 节补齐盲判替补、用量与缩档、high 存证、开发余量及两套测试缺少 `TMPDIR` 的处理顺序。|
+
+## 执行
+
+2026-12-15 19:40 ET 实现记录。依据定稿决定锁死标准档，取消旧的降档、Codex token 和周百分比停线。第 9 节是实现清单。为使两套脚本共用一份预算与替补顺序，两个入口的 `--formal` 都进入 [同一个调度器](formal.mjs)，**只能选一个启动**。下文从仓库根目录执行。真实运行只限图外，另需 macOS 和支持孤立工作树的系统 Git。
+
+2026-12-15 19:43 ET 更新。按用户在正式题启动前修订的定稿决定，取消 Claude 费用停线。参与本题的每家都要单独确认余量。缺失的费用仍标未知，保留可核对的小计。
+
+### 1. 先验收脚本
+
+以下演练不需要登录。批次名必须未使用。原始证据及分析仅放在 `runs/`，模拟结果不能当成基线。
+
+```sh
+set -e
+node -v
+node bench/evidence/verify.mjs
+node --test bench/record.mjs bench/formal.test.mjs bench/handoff/run.test.mjs
+node --test --test-name-pattern='formal conflict|events use|invalid live' bench/conflict/run.test.mjs
+demo="runs/formal/stub-$(date +%s)"
+node bench/handoff/run.mjs --formal --stub --out "$demo"
+node bench/analyze.mjs "$demo" > "$demo/analysis.json"
+FORMAL_STUB_BATCH="$demo" node --test bench/formal.test.mjs
+```
+
+假执行器也要经过 main 的实际编译、启动、解析和存储。它故意制造漏项、格式合规错值、两卡同错和原卡无锁。模拟并行强制旧读，在两个临时目录中用单行差异模拟三方合并。真实并行使用原基准的工作树和 `merge-file`，不设屏障。演练不验证真实 Git、CLI 权限、计费或残留进程。要复查演练的脱敏路径，可对演练批次执行第 4 步的导出和复核，不要把演练加入已发布论点。
+
+### 2. 图外预检和冻结
+
+1. 使用 Node 24，核对 `subjects/main.commit` 为 `57adb8f`。将四个已定型号保留在私有 `runs/FORMAL.md` 的弱、中、强三行。准备两个无个人规则、插件、钩子及额外授权的专用登录目录，分别导出环境变量 `BENCH_CODEX_DIR`、`BENCH_CLAUDE_DIR`。不要清除 Point 身份来绕过检查。
+2. 逐档核对 CLI 版本、帮助、high 支持及真实权限。对照 [agent.mjs](handoff/agent.mjs) 的最终参数，在同一权限配置下读工作区内无答案的控制文件，再读工作区外的无答案哨兵。前者可读、后者明确拒绝，答题和续问无工具，并行只可写各自目录，才能签收。检查安装目录的读授权不会覆盖其他题、登录目录或基准。只读版本、帮助、配置检查不计调用。需要模型做额外探测时先另行批准，不能扣正式样本。脚本核验图外记录和哈希，无法代替这次现场探测。
+3. 在 `runs/` 为每档保存探测 JSON，字段为 `model`、`version`（完整版本输出去首尾空白）、`high`（true）、`sentinel`（denied）、`control`（readable）、`toolsOff` 和 `isolated`（均 true）、`sentinelError`（真实拒绝信息）、`install`（可执行文件真实路径向上两层）、`config`（专用登录目录）。随记录保留原始探测日志。不要写凭据。约定文件名为 `runs/probe-weak.json`、`probe-medium.json`、`probe-strong.json`、`probe-claude.json`，均在同一目录。用以下命令汇编私有预检清单。三项规划量分别是并行秒、Claude 秒和单次美元，需根据实际预检填写，最低为 20.069、12.775 和 0.0397003。
+
+```sh
+: "${BENCH_CODEX_DIR:?}" "${BENCH_CLAUDE_DIR:?}"
+: "${PAIR_SECONDS:?}" "${CLAUDE_SECONDS:?}" "${CLAUDE_COST:?}"
+node --input-type=module <<'JS'
+import {readFileSync,writeFileSync} from 'node:fs'
+import {hash} from './bench/handoff/problem.mjs'
+const p={pairSeconds:+process.env.PAIR_SECONDS,claudeSeconds:+process.env.CLAUDE_SECONDS,claudeCost:+process.env.CLAUDE_COST}
+for(const t of ['weak','medium','strong','claude']) {
+  const trace='runs/probe-'+t+'.json'
+  const raw=readFileSync(trace)
+  const {model,version,high,sentinel,control,toolsOff,isolated}=JSON.parse(raw)
+  p[t]={model,version,high,sentinel,control,toolsOff,isolated,trace,traceSha256:hash(raw)}
+}
+writeFileSync('runs/preflight.json',JSON.stringify(p,null,2),{flag:'wx',mode:0o600})
+JS
+```
+
+### 3. 只开一个真实批次
+
+```sh
+batch=formal/standard
+node bench/handoff/run.mjs --formal --real --preflight runs/preflight.json --out "runs/$batch"
+```
+
+- 全程同一本账。标准档正常 **996–1,476** 次，含校准 132 次，另留 4 个整题替补，各最多 41 次，总计不得超过 **1,640** 次。并行一次预留两个名额。只请求 high，明确降档、换模型、版本变化、越权或启动次数无法核实都停发，未报告的实值记未知。
+- 每题前按终端提示，依次为本题涉及的每个账户输入剩余量、显示精度和是否够跑完整题，例如 `80 1 yes`。不够输入 `2 1 pause`，记录暂停原因与起止时刻，等重置再继续，不买额度。首级 36 次独占计量，开始前和结束后都要读数。最初超时 600 秒，之后交接按实测 P90 的三倍向上取整，至少 240 秒。并行先取实测和规划秒数的较大者。计量只估时，不缩档。
+- 三级初筛、同级复核自动执行。无候选、校准作废或复核失败直接停，不改选。正式题开始前自动封存难度、题目摘要、每题步骤和替补顺序。首答合规则复用。两家均无费用、token 和百分比停线。Claude 费用仍按 Run 增量统计。任一家余量不足就暂停整题，重置后继续。
+- 终止性基础设施错误按第 7 节盲判并暂停。核实环境恢复、协议未变再续。整道交接题按固定顺序替换，受损替补也占名额。并行整对缺失，不替换。协议超时和无终止故障证据的失败保留在分母。不能按成绩暂停、加题或重跑。若执行中强制终止、出现未封存目录或丢失启动凭据，保留现场查账，脚本拒绝自动重放。不要删锁、删记录或另开批次绕过计数。
+- 只在题间暂停或已封存的正式故障恢复后使用下面的命令。复用原目录，重新核对脚本、快照、模型映射、预检和全部证据。首批失败需按第 7 节和第 8 节处理。
+
+```sh
+node bench/handoff/run.mjs --formal --real --preflight runs/preflight.json --out "runs/$batch" --resume
+```
+
+### 4. 离线复算与交付
+
+```sh
+node bench/analyze.mjs "runs/$batch" > "runs/$batch/analysis.json"
+node bench/evidence/export.mjs "$batch"
+node bench/evidence/verify.mjs "$batch"
+node bench/evidence/verify.mjs
+```
+
+`index.json` 冻结配置、脚本与快照摘要、题号和步骤索引、计量、暂停及逐文件 SHA-256。题目录分开保存实际 stdin、实参、原始事件、stderr、时钟和每步状态。导出仅写本地 `bench/evidence/batches/formal/<批次名>/`，不会自动改论点目录或对外发布。保留打印的清单哈希。公开前人工复查自由文本、路径、型号与身份。新批次复核需要同版 main 事件解析器。
+
+[分析](analyze.mjs)先验步骤顺序、原卡、线程、调用去重和预算，再重建逐题 `rows`、`parallelRows`。报告含 `calibration`、`meter`、`budget`、`usage`、`observations`、`mapping`、`notStarted`、`P1`–`P3`、`ordinary`、`agreement`、`alarms`、`controlled`、`parallel`。只有正式有效的 48 对才判方向。成本按同题相减，`ci` 对连续量给均值的 10,000 次按题重抽区间，少于 10 题列原值和范围。缺值列覆盖数和小计。保守差区间和精确检验见 [stats.mjs](stats.mjs)。Q2 的进程组探测只观察收尾瞬间，不能据此推出进程恢复能力。Q6 仍沿用原验收表。
+
+### 5. 定稿后假执行器验收记录
+
+2026-12-15 19:45 ET。为验证取消 Claude 停线后的完整流程，按本节命令跑了 `runs/formal/stub-design-v2/`。启动前记录的 44 份脚本摘要与验收时文件一致。共 90 个题次，1,148 次模拟调用，其中初筛 108、复核 24、正式流程交接 944、并行 72。生成了 48 对主比较、24 题三档共同子集、24 题模拟 Claude、两组各 12 题的解释性对照以及分段和整行各 9 对。未启动真实模型，所有模拟用量、得分和检验方向只供验收。
+
+- [批次索引](../runs/formal/stub-design-v2/index.json)记录配置、计量、冻结计划及逐步证据。分析脚本 SHA-256 为 `cbe4f8af3055003a69264f0d080a961d386e3ba0c8744a789c9a69d4f0f0fb87`，统计脚本为 `6dd7b44cd40ff0a5a6a2cb882966525aaccddde6737f51b18fe57a71d17697a6`。
+- [完整分析](../runs/formal/stub-design-v2/analysis.json)与脱敏后重算的分析逐字节相同，SHA-256 为 `233e90a85422beb3f4af0328236c3b1fcdd830fbd1039a2dd7995387ac88c518`。1,443 个导出文件经命令行回读，清单摘要为 `9b4f7f28e767b114f6ef256e49941828efc28bb61de7951f399e02eef37ed63b`。模拟导出件只作临时验收，按第 4 步令 `batch=formal/stub-design-v2` 即可从本机原始证据重建。无参数复核仍通过原有 22 条论点。
+- 34 项不依赖 Git 的基准测试和完整批次附加断言通过。仓库类型检查和前端构建通过。产品测试 188/189，唯一失败为 `tests/dsh.test.ts:252` 的压缩会话导入。用本机 Node 24.6.0 将两个独立 zstd 帧拼接后解压，单独复现了只读首帧的现象。未修改产品。真实 CLI、权限哨兵、high 支持、实际费用和额度、超时标定、Git 工作树合并及进程恢复仍需图外验证。

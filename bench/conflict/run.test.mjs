@@ -19,7 +19,7 @@ function workspace(t) {
 function batch(t, args, path = process.env.PATH) {
   const out = join(workspace(t), 'out');
   const result = spawnSync(process.execPath, [run, ...args, '--out', out], {
-    env: { PATH: path, HOME: tmpdir(), TRIFOLD_API_URL: 'invalid', TRIFOLD_POINT_ID: 'outer', BENCH_BIN: 'invalid' },
+    env: { PATH: path, HOME: tmpdir(), TMPDIR: tmpdir(), TRIFOLD_API_URL: 'invalid', ...(args.includes('--stub') ? { TRIFOLD_POINT_ID: 'outer' } : {}), BENCH_BIN: 'invalid' },
     encoding: 'utf8', timeout: 60000,
   });
   assert.equal(result.status, 0, result.stderr);
@@ -174,5 +174,36 @@ setTimeout(() => console.log(JSON.stringify({type:'turn.completed',usage:${measu
       assert.equal(full.rows[5].mergeConflicts, 1);
       assert.ok(full.rows[6].semanticFailure && full.rows[7].semanticFailure);
     }
+  }
+});
+
+import { acceptance } from './score.mjs';
+import { conflictProblem,simulate } from './problem.mjs';
+test('formal conflict retains both sides, distinguishes missed writes, unknown final state and no overlap',()=>{
+  for (const slot of [0,1]) {
+    const m=conflictProblem(401,slot),[a,b]=m.targets,base=m.files['pools.json'],initial=JSON.parse(base);
+    const edit=k=>base.replace('"'+k+'":'+initial[k],'"'+k+'":'+(initial[k]+1));
+    const calls=[0,1].map(i=>({clock:{startMs:i,endMs:i+1,cwd:'work'+i},status:'done',runStatus:'done',events:[]}));
+    const snapshots=[{roots:[m.files,m.files]},{roots:[{'pools.json':edit(a)},{'pools.json':edit(b)}]}];
+    const merge=simulate(base,edit(a),edit(b));
+    const result=acceptance(m,{snapshots,merge,calls});
+    assert.equal(result.pass,!slot);
+    assert.equal(result.overlapMs,0);
+    assert.equal(result.warned,false);
+    assert.equal(result.conflicts,slot);
+    assert.deepEqual(result.missing,[]);
+    const shared=[{roots:[m.files]},{roots:[{'pools.json':edit(b)}]}];
+    assert.deepEqual(acceptance(m,{calls,snapshots:shared}).unverified,[a]);
+    shared.splice(1,0,{roots:[{'pools.json':edit(a)}]});
+    assert.deepEqual(acceptance(m,{calls,snapshots:shared}).lost,[a]);
+    shared.push({roots:[{}]});
+    assert.deepEqual(acceptance(m,{calls,snapshots:shared}).unknown,[a,b]);
+    const other=Object.keys(initial).find(k=>!m.targets.includes(k));
+    const data={...initial,[a]:initial[a]+1,[b]:initial[b]+1,[other]:-1};
+    shared.push({roots:[{'pools.json':JSON.stringify(data)}]});
+    assert.equal(acceptance(m,{calls,snapshots:shared}).pass,false);
+    calls[0].runStatus='failed';calls[1].clock.endMs=null;
+    assert.equal(acceptance(m,{calls,snapshots,merge}).pass,false);
+    assert.equal(acceptance(m,{calls,snapshots,merge}).overlapMs,null);
   }
 });

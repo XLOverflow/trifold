@@ -21,9 +21,10 @@ if (BENCH_BIN) {
   args[index] = args[index].replace(read, '":workspace_roots"="write"');
 } else {
   Object.assign(env, { BENCH_SYNC, BENCH_ORDER, BENCH_SCENE });
+  if (process.env.BENCH_ROLES) env.BENCH_ROLE = JSON.parse(process.env.BENCH_ROLES)[TRIFOLD_POINT_ID];
   args.unshift(join(import.meta.dirname, 'stub.mjs'));
 }
-const info = { args, cwd: process.cwd(), pointId: TRIFOLD_POINT_ID, runId: TRIFOLD_RUN_ID, startMs: null, endMs: null };
+const info = { pid:process.pid, args, cwd: process.cwd(), pointId: TRIFOLD_POINT_ID, runId: TRIFOLD_RUN_ID, startMs: null, endMs: null };
 const save = () => writeFileSync(base + '.json', JSON.stringify(info));
 const now = () => Number(process.hrtime.bigint()) / 1e6;
 save();

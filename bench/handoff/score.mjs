@@ -61,3 +61,37 @@ export function score(trial, text) {
   });
   return { pass: wrongKeys.length === 0, wrongKeys };
 }
+
+import { inspect, keys, unfence } from './check.mjs';
+export function grade(text, facts) {
+  const {issues,problems,valid}=inspect(text);
+  let answer;
+  try { answer=JSON.parse(unfence(text)); } catch {}
+  const wrong = Object.keys(valid).filter(k=>valid[k]!==facts[k]);
+  const loose=keys.every(k=>['string','number'].includes(typeof answer?.[k]) && normal(answer[k])===facts[k]);
+  return { issues,problems,valid,wrong,loose,strict:!issues.length&&!wrong.length,silent:!issues.length&&!!wrong.length };
+}
+export function cardValues(card) {
+  const values={};
+  for (const k of keys) {
+    const found=[...card.matchAll(new RegExp('(?:^|\\s)'+k+'=([^\\s]+)','g'))];
+    if (found.length===1) values[k]=found[0][1];
+  }
+  return inspect(JSON.stringify(values)).valid;
+}
+export function compare(a,b) {
+  const fields=Object.fromEntries(keys.map(k=>[k,!a[k]||!b[k]?'unknown':a[k]===b[k]?'same':'different']));
+  const states=Object.values(fields);
+  return {fields, verdict:states.includes('different')?'alarm':states.includes('unknown')?'unknown':'same'};
+}
+export function origin(full,card,grade,facts,free) {
+  const values=cardValues(card);
+  return Object.fromEntries(keys.map(k=>{
+    const v=facts[k], received=grade.valid[k];
+    const has=s=>s.includes(v);
+    const state=received===v?'correct':!has(full)&&free?'absent':has(full)&&!has(card)?'truncated':
+      free ? 'unknown' : values[k]===v ? (received?'readerWrong':'readerMissing') :
+      received && values[k]===received?'copiedWrong':!has(full)?'absent':'unknown';
+    return [k,{full:has(full),card:has(card),state}];
+  }));
+}

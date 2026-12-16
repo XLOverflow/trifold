@@ -1,5 +1,7 @@
 # 基线证据与离线复核
 
+标准档见[执行清单](../DESIGN.md#执行)。从仓库根目录用同一个 `--formal` 批次跑校准、交接与并行，离线用 `node bench/analyze.mjs runs/formal/批次名` 复算。含替补最多 1,640 次，两家均不设费用或 token 停线，余额不够整题时在题间暂停。下文为旧批次和单套回归。 新批次用 `node bench/evidence/export.mjs formal/批次名` 和 `node bench/evidence/verify.mjs formal/批次名`。需保留 main 的解析器。命令会重算配对和整份分析，旧论点仍用无参数复核。
+
 从仓库根目录运行，使用 Node 24。复核不需要登录、模型、服务、`runs/` 或 `subjects/`。第一批论点只需本目录和仓库中的 `bench/record.mjs`、`bench/handoff/{check,score}.mjs`、`bench/fault/score.mjs`。用到“新批次的复核方法”时，另需 `bench/{handoff,silo,conflict,harness}` 的脚本，且除冲突外还需 `subjects/main`（事件解析器）。
 
 ```sh

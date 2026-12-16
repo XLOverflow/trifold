@@ -1,5 +1,7 @@
 # Q1 · 卡片交接
 
+标准档见[执行清单](../DESIGN.md#执行)。从仓库根目录用同一个 `--formal` 批次跑校准、交接与并行，离线用 `node bench/analyze.mjs runs/formal/批次名` 复算。含替补最多 1,640 次，两家均不设费用或 token 停线，余额不够整题时在题间暂停。下文为旧批次和单套回归。
+
 在仓库根目录用 Node 24 运行。脚本读取 `subjects/main.commit`，清掉继承的 `TRIFOLD_*` 后启动 `subjects/main`，使用新数据目录和回环随机端口。每批第一行打印新目录 `runs/handoff/{stub,real}-*/`。可用 `--out` 指定一个尚不存在的批次目录。
 
 ```sh
@@ -63,7 +65,7 @@ node bench/handoff/run.mjs --real --harness codex --config-dir "${BENCH_CODEX_DI
 node bench/handoff/run.mjs --real --harness codex --config-dir "${BENCH_CODEX_DIR:?}" --model "${BENCH_CODEX_MODEL:?}" --effort low --first 321 --trials 4 --max-tokens 600000
 ```
 
-正式题用 `--first 401 --trials 60`，难度和 311–320 相同，按实际预算设置上限。每次 Run 结束后按快照记账，Codex 累计输入和输出 token，Claude 累计美元。任何一家达到上限或缺少该家预算计数，就停止整批后续调用。**最后一次调用可能超限**。超限保留已完成的行和 `summary.json` 的 `halt`。有 halt 时各组可能不齐，不能直接比较。强制中断可能没有汇总文件。
+以下停线只适用于旧试跑。每次 Run 结束后按快照记账，Codex 累计输入和输出 token，Claude 累计美元。任何一家达到上限或缺少该家预算计数，就停止整批后续调用。**最后一次调用可能超限**。超限保留已完成的行和 `summary.json` 的 `halt`。有 halt 时各组可能不齐，不能直接比较。强制中断可能没有汇总文件。
 
 每次调查用临时工作区，调查完清空它。实际子进程仅继承临时 HOME、PATH 和专用 CODEX_HOME 或 CLAUDE_CONFIG_DIR。Codex 忽略个人配置和规则，关闭应用、插件、MCP、子 agent 等，使用[只读权限配置](https://developers.openai.com/codex/permissions/)限制到运行时和当前工作区，禁止命令联网，答题时还关闭 shell。Claude 需 macOS 和支持 `--restricted`、`--safe-mode` 的版本，严格限制 MCP，调查只开放 Read 并将自动许可限定到 `evidence/`，答题不给工具。调查后若快照记录到工具调用，整批停止。图内未验证真实 CLI 的登录、沙箱、会话续接与计数，也不能从假执行器结果推断真实模型表现或进程恢复。
 
@@ -83,7 +85,7 @@ node bench/handoff/run.mjs --real --harness codex --config-dir "${BENCH_CODEX_DI
 ## 题目难度和人为缺项
 
 - **1–303：** 原题，内容未变。
-- **311 起（含正式题 401–460）：** 编号和开关名更长，整行清单约 310–380 字符，接近卡片的 400 字上限。另有同名的预发布部署、持有很久但已释放的锁、定时任务开的开关、支付网关超时和退役的 canary。答案仍然唯一。
+- **旧模板 311 起：** 编号和开关名更长，整行清单约 310–380 字符，接近卡片的 400 字上限。另有同名的预发布部署、持有很久但已释放的锁、定时任务开的开关、支付网关超时和退役的 canary。答案仍然唯一。
 - **321、322：** 第一步交回后，把卡片里的一个值全部换成 `null`，原文存 `card-original.txt`。第一步的会话不动。repair 和 retry 看不到这个值，答不出是设计使然，用来和 ask 对照。
 - **323、324：** 卡片齐全，首次作答时要求把一个值写成 `null`，带要求的原文存 `contract-injected.txt`。retry 重放的提示词去掉了这句。repair 续接的会话里仍有这句要求，所以它和自然漏填不完全一样。
 

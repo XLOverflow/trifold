@@ -49,16 +49,27 @@ if (import.meta.main) {
     writeFileSync(trace + '.jsonl', '', { flag: 'wx' });
     writeFileSync(trace + '.stderr', '', { flag: 'wx' });
   }
+  const clock = {pid:process.pid,runId:process.env.TRIFOLD_RUN_ID,pointId:process.env.TRIFOLD_POINT_ID,cwd:process.cwd(),startMs:null,endMs:null};
+  const stamp = (key, code) => {
+    if (probe || !process.env.BENCH_FORMAL) return;
+    clock[key] = Number(process.hrtime.bigint())/1e6;
+    clock.code = code;
+    writeFileSync(trace+'.json',JSON.stringify(clock));
+  };
   function output(chunk) {
     if (!probe) appendFileSync(trace + '.jsonl', chunk);
     process.stdout.write(chunk);
   }
   if (mode === 'stub') {
     const { stub } = await import('./stub.mjs');
+    stamp('startMs');
     await stub(harness, args, prompt, output);
+    stamp('endMs',0);
   } else if (mode === 'real') {
     const env = { HOME, PATH, ...(harness === 'codex' ? { CODEX_HOME } : { CLAUDE_CONFIG_DIR }) };
     const child = spawn(binary, args, { env });
+    child.once('spawn',()=>stamp('startMs'));
+    child.once('exit',code=>stamp('endMs',code));
     child.stdout.on('data', output);
     child.stderr.on('data', chunk => {
       if (!probe) appendFileSync(trace + '.stderr', chunk);

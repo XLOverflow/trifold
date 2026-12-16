@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { setup, snapshot, integrate } from './workspace.mjs';
+import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { accessSync, appendFileSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync,
   readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -11,6 +12,10 @@ import { appendRecord } from '../record.mjs';
 import { score, summary, totals } from './score.mjs';
 
 const str = { type: 'string' };
+if (process.argv.slice(2).includes('--formal')) {
+  await import('../formal.mjs');
+  process.exit(process.exitCode ?? 0);
+}
 const { values: opt } = parseArgs({ options: {
   stub: { type: 'boolean' }, real: { type: 'boolean' }, order: str, repeats: str, out: str,
   model: str, effort: str, 'config-dir': str, 'max-tokens': str, 'max-calls': str,
@@ -34,6 +39,7 @@ if (config && (!statSync(config).isDirectory() ||
     ['AGENTS.md', 'hooks.json', 'agents', 'config.toml'].some(f => existsSync(join(config, f))) ||
     (existsSync(join(config, 'skills')) && readdirSync(join(config, 'skills')).some(f => f !== '.system'))))
   throw Error('Supply a dedicated Codex login directory without personal configuration');
+if (opt.real && (process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID)) throw Error('Real runs forbidden inside a Point');
 for (const key of Object.keys(process.env)) if (/^(TRIFOLD_|BENCH_)/.test(key)) delete process.env[key];
 const root = resolve(import.meta.dirname, '../..');
 const read = path => readFileSync(path, 'utf8');
@@ -55,57 +61,6 @@ save(join(out, 'plan.json'), plan);
 const temp = realpathSync(mkdtempSync(join(tmpdir(), 'settings-')));
 const gitEnv = { PATH: process.env.PATH, HOME: temp, GIT_CONFIG_NOSYSTEM: '1' };
 
-function setup(sync, arm, files) {
-  const repo = join(sync, 'repo');
-  const git = (...args) => execFileSync('git', args, { cwd: sync, env: gitEnv, stdio: 'pipe' });
-  git('init', '-q', repo);
-  const roots = arm === 'shared' ? [repo] : roles.map(role => {
-    const dir = join(sync, role);
-    git('-C', repo, 'worktree', 'add', '-q', '--orphan', '-b', role, dir);
-    return dir;
-  });
-  for (const dir of new Set([repo, ...roots])) {
-    for (const [file, text] of Object.entries(files)) writeFileSync(join(dir, file), text);
-    git('-C', dir, 'add', '--', ...Object.keys(files));
-  }
-  return roots;
-}
-
-function snapshot(dir) {
-  const files = Object.create(null);
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === '.git') continue;
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      for (const [name, content] of Object.entries(snapshot(path))) files[join(entry.name, name)] = content;
-    } else if (entry.isFile()) {
-      try { files[entry.name] = read(path); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-    } else files[entry.name] = null;
-  }
-  return files;
-}
-
-function integrate(sync, initial, final) {
-  const files = {};
-  let conflicts = 0;
-  // Merge saved text, never dereference paths left behind by workers.
-  for (const file of Object.keys(initial)) {
-    const inputs = [final[0][file], initial[file], final[1][file]];
-    const paths = inputs.map((text, i) => {
-      const path = join(sync, 'part-' + i);
-      writeFileSync(path, text ?? '');
-      return path;
-    });
-    const result = spawnSync('git', ['merge-file', '-p', '-L', 'A', '-L', 'base', '-L', 'B', ...paths],
-      { cwd: sync, env: gitEnv, encoding: 'utf8' });
-    if (result.error || result.status === null || result.status > 127)
-      throw result.error ?? new Error('git merge-file: ' + result.stderr);
-    conflicts += result.status;
-    files[file] = result.stdout;
-  }
-  return { conflicts, files };
-}
-
 const calls = [], rows = [];
 let app, halt = null, harnessVersion;
 async function runCase(trial, taskType, arm, repeat) {
@@ -116,7 +71,7 @@ async function runCase(trial, taskType, arm, repeat) {
   const files = ['paragraphs', 'serial'].includes(taskType) ? { 'pools.json': '{"A":1,\n\n"B":1}\n' }
     : taskType === 'overwrite' ? { 'pools.json': '{"A":1,"B":1}\n' }
     : { 'A.json': '{"A":1}\n', 'B.json': '{"B":1}\n' };
-  const roots = setup(sync, arm, files);
+  const roots = setup(sync, arm, files, gitEnv);
   const tasks = roots.map(cwd => {
     const goal = app.store.createGoal({ title: 'Pool settings', cwd });
     return app.store.createTask({ goalId: goal.id, title: 'Maintenance' });
@@ -154,7 +109,7 @@ async function runCase(trial, taskType, arm, repeat) {
     for (const id of ids) await launch([id]);
   } else await launch(ids);
   const endedAt = new Date().toISOString();
-  const meta = { benchmark: 'conflict', trial, arm, repeat, taskType, control: trial > 4, order: taskType === 'serial' ? 'AB' : order,
+  const meta = { benchmark: 'conflict', trial, arm, repeat, taskType, control: ['serial','shell'].includes(taskType), order: taskType === 'serial' ? 'AB' : order,
     commit, harness: stub ? 'codex-stub' : 'codex', harnessVersion, model: plan.model, effort: plan.effort,
     promptPath: dir + '/prompts.json', eventsPath: dir + '/events.json', startedAt, endedAt,
     durationMs: Date.parse(endedAt) - Date.parse(startedAt) };
@@ -182,7 +137,7 @@ async function runCase(trial, taskType, arm, repeat) {
     if (taskType !== 'serial') for (const s of steps.slice(0, 2)) assert.equal(s.content, files[s.target]);
   }
   const final = snapshots.at(-1).roots;
-  const merge = arm === 'shared' ? null : integrate(sync, files, final);
+  const merge = arm === 'shared' ? null : integrate(sync, files, final, gitEnv);
   for (const file of Object.keys(files)) {
     const text = (merge?.files ?? final[0])[file];
     if (text != null) writeFileSync(join(dest, file), text);

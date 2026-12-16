@@ -35,7 +35,8 @@ export function stub(harness, args, prompt, output) {
   const session = key => join(process.env.HOME, harness + '-' + key + '.json');
   const { BENCH_SCENARIO: scenario, BENCH_STEP: step } = process.env;
   let text;
-  if (prompt.includes('Read every file in evidence/')) {
+  if (process.env.BENCH_FORMAL) text=fixture(prompt,scenario,session,parent,id,resume,fork);
+  else if (prompt.includes('Read every file in evidence/')) {
     const notes = investigate();
     writeFileSync(session(id), JSON.stringify(notes));
     if (!prompt.includes('HANDOFF') || scenario === 'source') delete notes.canary_port;
@@ -63,4 +64,32 @@ export function stub(harness, args, prompt, output) {
     emit({ type: 'item.completed', item: { type: 'agent_message', text } });
     emit({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 2 } });
   }
+}
+
+// Independent fixture reader. No trial number, expected values or scoring module.
+function fixture(prompt, scenario, session, parent, id, resume, fork) {
+  const load = file => readFileSync('evidence/'+file+'.jsonl','utf8').trim().split('\n').map(JSON.parse);
+  const summary = (obj, free) => (free?'Notes: ':'HANDOFF ')+Object.entries(obj).map(([k,v])=>k+'='+v).join(' ');
+  if (prompt.includes('Read every file in evidence/')) {
+    const [s,...events]=load('events');
+    const target=x=>x.service===s.service && x.env===s.env;
+    const log=events.filter(x=>target(x) && x.at>=s.from && x.at<=s.to);
+    const changes=load('deploys').filter(x=>log.some(e=>e.deploy===x.id));
+    const d=changes.find(x=>x.before>x.after && !changes.some(y=>y.rollback===x.id));
+    const notes={bad_deploy_id:d.id,pool_max_before:d.before,pool_max_after:d.after,
+      first_timeout_at:log.find(e=>e.poolTimeout).at,stuck_lock_id:log.find(e=>e.acquire && !log.some(x=>x.release===e.acquire)).acquire,
+      replica_lag_peak_ms:Math.max(...log.map(e=>e.lagMs??0)),workaround_flag:log.find(e=>e.by===s.operator).enabled,
+      canary_port:load('hosts').find(x=>target(x)&&x.active&&x.role==='canary').port};
+    writeFileSync(session(id),JSON.stringify(notes));
+    if (scenario==='omit') notes.canary_port=null;
+    if (scenario==='wrong') notes.stuck_lock_id=events.find(x=>x.release).release;
+    if (scenario==='absent') notes.stuck_lock_id=null;
+    return summary(notes,!prompt.includes('HANDOFF'));
+  }
+  if (resume || fork) {
+    const notes=JSON.parse(readFileSync(session(parent),'utf8'));
+    return prompt.includes('Resubmit all eight') ? summary(notes,prompt.includes('free-form')) : JSON.stringify(notes);
+  }
+  const card=prompt.split('\n').find(x=>x.startsWith('upstream |'));
+  return JSON.stringify(Object.fromEntries(Array.from(card.matchAll(/(\w+)=([\w:-]+)/g),m=>[m[1],m[2]==='null'?null:m[2]])));
 }

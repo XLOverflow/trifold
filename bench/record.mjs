@@ -14,8 +14,14 @@ function validate(row) {
     check(row[key] === null || nonempty(row[key]), key);
   }
   const { trial, repeat, pass, status, commit, startedAt, endedAt } = row;
-  check(positive(trial) && (trial <= 299 || (trial >= 301 && trial <= 303) || (trial >= 311 && trial <= 324) || (trial >= 401 && trial <= 460)), 'trial');
+  check(positive(trial) && (trial <= 299 || (trial >= 301 && trial <= 303) || (trial >= 311 && trial <= 324) || (trial >= 401 && trial <= 466)), 'trial');
   check(positive(repeat), 'repeat');
+  if (row.phase) {
+    check(['screen','confirm','formal','conflict'].includes(row.phase),'phase');
+    check([1,2,3].includes(row.level),'level');
+    check(nonempty(row.tier) && nonempty(row.source) && nonempty(row.group),'configuration');
+    check(Array.isArray(row.runIds) && row.runIds.length && row.runIds.every(nonempty) && new Set(row.runIds).size===row.runIds.length,'runIds');
+  }
   check(typeof pass === 'boolean', 'pass');
   check(pass || nonempty(row.error), 'error');
   check(['pending', 'running', 'needs_human', 'done', 'stale', 'failed'].includes(status), 'status');
@@ -44,7 +50,7 @@ export function summarize(rows, k = 3) {
   if (!positive(k)) throw new TypeError('k must be a positive integer');
   const groups = Map.groupBy(rows, row => {
     validate(row);
-    return JSON.stringify([row.benchmark, row.arm]);
+    return JSON.stringify([row.benchmark, row.arm, row.phase, row.level, row.source, row.tier, row.group]);
   });
   return Array.from(groups.values(), group => {
     const { benchmark, arm } = group[0];
@@ -74,7 +80,7 @@ export function summarize(rows, k = 3) {
       if (series.every(Boolean)) allPassed++;
     }
     return {
-      benchmark, arm, runs: group.length, passed, passRate: passed / group.length,
+      benchmark, arm, ...(group[0].phase ? Object.fromEntries(['phase','level','source','tier','group'].map(k=>[k,group[0][k]])) : {}), runs: group.length, passed, passRate: passed / group.length,
       k, eligible, allPassed, passAllRate: eligible ? allPassed / eligible : null, usage,
     };
   });
@@ -108,6 +114,13 @@ if (import.meta.main) {
     ]) assert.throws(() => appendRecord(file, { ...row, ...patch }), TypeError);
     appendRecord(file, failed);
     assert.equal(readFileSync(file, 'utf8'), [row, failed].map(r => JSON.stringify(r) + '\n').join(''));
+  });
+
+  test('formal reserve range and shared run identity', () => {
+    const base={...row,trial:466,phase:'formal',source:'weak',tier:'strong',level:1,group:'K',runIds:['seed','answer']};
+    assert.equal(summarize([base,{...base,tier:'weak'}]).length,2);
+    assert.throws(()=>summarize([{...base,trial:467}]));
+    assert.throws(()=>summarize([{...base,runIds:['seed','seed']}]));
   });
 
   test('score independently of status, separate arms and count only complete series', () => {

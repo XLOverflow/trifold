@@ -31,6 +31,10 @@ const answer = 'Prepare remediation for the checkout outage. The evidence has ro
   'no tools or cross-reads. Reply only with one JSON object, no markdown. Use exactly these keys and verbatim string values ' +
   '(digits only for numbers, no units). If unknown use null. Never guess.\n' + fields;
 
+if (process.argv.slice(2).includes('--formal')) {
+  await import('../formal.mjs');
+  process.exit(process.exitCode ?? 0);
+}
 const { values: opt } = parseArgs({ options: {
   stub: { type: 'boolean' }, real: { type: 'boolean' }, 'config-dir': { type: 'string' },
   harness: { type: 'string', default: 'codex' }, model: { type: 'string' }, effort: { type: 'string', default: 'low' },
@@ -71,6 +75,7 @@ for (const id of [model, answerModel]) {
   if (!id || /^-|\s/.test(id) || (!stub && id === 'default')) throw Error('Supply explicit --model and, across vendors, --answer-model');
 }
 if (stub && (opt['config-dir'] !== undefined || opt['answer-config-dir'] !== undefined)) throw Error('Stub does not use login information');
+if (opt.real && first >= 401) throw Error('Use --formal for reserved questions');
 const configs = {};
 if (!stub) {
   for (const name of providers) {
@@ -107,6 +112,7 @@ const plan = { stub: Boolean(stub), first, trials, repeats, single, effort, minC
   maxTokens: providers.includes('codex') ? limit : null, maxUsd: providers.includes('claude') ? dollars : null,
   notApplicable: cross ? { fork: '不适用：跨厂商无法复制原生会话' } : {} };
 accessSync(agent, constants.X_OK);
+if (opt.real && (process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID)) throw Error('Real runs forbidden inside a Point');
 for (const key of Object.keys(process.env)) if (key.startsWith('TRIFOLD_') || key.startsWith('BENCH_')) delete process.env[key];
 const { startServer } = await import('../../subjects/main/server/src/index.ts');
 const base = join(root, 'runs/handoff');
@@ -295,6 +301,7 @@ function report() {
 try {
   app.server.listen(0, '127.0.0.1');
   await once(app.server, 'listening');
+  assert.notEqual(app.server.address().port, 4319);
   for (const name of providers) {
     process.env.BENCH_HARNESS = name;
     const version = execFileSync(agent, ['--version'], { encoding: 'utf8', cwd: home, timeout: 15000 }).trim();
