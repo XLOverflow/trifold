@@ -15,6 +15,8 @@ export function requireApproval(gate) {
 
 // 真实运行必须说明属于哪一步。没说明或不认识的一律按关卡 D 处理。
 export function requireRun(stage, subject) {
+  // 第 1 步要用修之后的版本实测规划（1.1、1.7），只排步骤不干活，属于关卡 C 批准的范围。
+  if (subject === 'after' && ['1.1', '1.7'].includes(stage)) return requireApproval('C');
   requireApproval(subject === 'main' ? { '0.2': 'A', '0.3': 'A', '0.3a': 'A', '0.3b': 'A', '0.4-pilot': 'A', '0.4-screen': 'B', '0.4-probe': 'B', '0.4': 'B', '1.1': 'C' }[stage] ?? 'D' : 'D');
 }
 

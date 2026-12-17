@@ -120,7 +120,7 @@ async function isolated({archive,q,spec,out,subject,stage,stub,configs},work) {
   }
 }
 
-const goal = (q,cwd) => ({cwd,title:'Implement the requested changes',description:brief(q),maxAutoSpawns:0});
+const goal = (q,cwd) => ({cwd,title:'Implement the requested changes',description:q.goal ?? brief(q),maxAutoSpawns:0});
 
 // The planner sees what a user would give it: the request and the list of source files.
 export function propose({q,archive,...rest}) {
@@ -130,7 +130,7 @@ export function propose({q,archive,...rest}) {
     const goalId = store.createGoal(goal(q,tree.cwd)).id;
     const files = tree.git(['ls-files','--',q.src ?? '.']).split('\n').filter(f => /\.py$/.test(f) && !/(^|\/)(tests?|docs|examples)\//.test(f));
     const {ops} = await runner.planGraph({goalId,harness:'codex',
-      instruction:'Plan this Goal. Agents carry out its Points in the same directory. Source files:\n'+files.slice(0,400).join('\n')});
+      instruction:q.goal ? 'Plan this Goal.' : 'Plan this Goal. Agents carry out its Points in the same directory. Source files:\n'+files.slice(0,400).join('\n')});
     const {createdPointIds} = applyGraphPatch(store,goalId,ops);
     const points = createdPointIds.map(id => store.getPoint(id)), edges = store.listEdges(goalId);
     const tasks = [...new Set(points.map(p => p.taskId))];
