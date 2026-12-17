@@ -2,26 +2,26 @@
   {
     "issue": "执行器验收标准没确认，新的怎么接入没写",
     "step": "0.2",
-    "evidence": "bench/evidence/executors.json，四关流程见 bench/harness/README.md",
-    "command": "node -e \"for(const [h,x] of Object.entries(require('./bench/evidence/executors.json')))console.log(h,x.grade)\""
+    "evidence": "bench/harness/README.md 写明四关和换模型流程。bench/evidence/executors.json 记录三家正式支持，DSH 仅缺逐次指定模型。第 3、4 关可从本机 runs/harness 回放。",
+    "command": "node --input-type=module -e 'import {replay} from \"./bench/harness/score.mjs\"; import data from \"./bench/evidence/executors.json\" with {type:\"json\"}; for(const [h,x] of Object.entries(data)){console.log(h,x.gate2,x.grade); for(const g of [x.gate3,x.gate4]) for(const [k,v] of Object.entries(replay(g.batch)[0].checks)) console.log(k,v.verdict,v.evidence.correct??\"\",v.evidence.silent??\"\")}'"
   },
   {
     "issue": "交接实验只正式跑过一遍",
     "step": "0.3",
-    "evidence": "bench/evidence/stage03.json，原始记录在本机 runs/formal/stage03a 和 stage03b",
+    "evidence": "bench/evidence/stage03.json 的 verdicts、cells 和 perQuestion。重跑 24 题，三条都复现。用本机 runs/formal 下的 stage03a、stage03b 和上一轮 late 重算，diff 应无输出。",
     "command": "node bench/stage03.mjs runs/formal/stage03a runs/formal/stage03b --earlier runs/formal/late | diff - bench/evidence/stage03.json"
   },
   {
     "issue": "Claude 参与太少，只占 168/1,548 次调用",
     "step": "0.3、0.4、2",
-    "evidence": "",
-    "command": ""
+    "evidence": "bench/evidence/stage03.json 中 Claude 占重跑的 313/1,038 次调用，含双向交接和并行。bench/evidence/public-before.json 中 90 次公开题均由 Claude 做，按题次另计。第 2 步未跑。",
+    "command": "node --input-type=module -e 'import {readBatch,allCalls} from \"./bench/replay.mjs\"; import p from \"./bench/evidence/public-before.json\" with {type:\"json\"}; const c=allCalls([\"stage03a\",\"stage03b\"].flatMap(d=>readBatch(\"runs/formal/\"+d).attempts)); console.log(\"Claude calls\",c.filter(x=>x.harness===\"claude\").length,c.length); for(const {arms,tasks,pairs} of [p.asyncodebench,p.cooperbench]) for(const h of Object.keys(arms)) console.log(h,Object.values(tasks??pairs).flatMap(q=>q[h]).length)'"
   },
   {
     "issue": "没有公开题库",
     "step": "0.4",
-    "evidence": "",
-    "command": ""
+    "evidence": "按 bench/PLAN.md 第 10–13 节。bench/evidence/public-before.json 逐题重算 3 倍上限和测试成绩。bench/evidence/replan.json 重拆 25 题，小题仅 5/16 一步，触发 1.7。",
+    "command": "node -e 'const p=require(\"./bench/evidence/public-before.json\"),q=Object.values(require(\"./bench/evidence/replan.json\").questions); for(const {arms,tasks,pairs} of [p.asyncodebench,p.cooperbench]) for(const h of Object.keys(arms)){let rule=0,tests=0,over=0; for(const t of Object.values(tasks??pairs)) for(const x of [t[h]].flat()){const cap=3*(tasks?t.claude:t.claude.find(y=>y.repeat===x.repeat)).tokens,bad=x.tokens>cap,n=tasks?x.missedByTests:x.testsScore; over+=bad; tests+=n; rule+=bad?(t.dependencies??0):n} console.log(tasks?\"missed\":\"passed\",h,{rule,tests,over})} const small=q.filter(x=>x.singleClaudeTokens<600000); console.log(\"total, small, one step\",q.length,small.length,small.filter(x=>x.steps.length===1).length)'"
   },
   {
     "issue": "缺内容的结果也显示完成",
