@@ -76,7 +76,7 @@ test('the planner, its scheduler and both CLIs run one frozen graph, side by sid
   const [solo,,trifold] = schedule(q,planned,stage);
   // The formal arms are all Claude. Codex goes through the same two paths.
   const as = (job,roles) => ({...job,steps:job.steps.map((s,i) => ({...s,h:roles[i%roles.length]}))});
-  for (const job of [solo,as(solo,['codex']),trifold,as(trifold,['codex','claude'])]) {
+  for (const job of [solo,as(solo,['codex']),trifold,as(trifold,['codex','claude']),{...trifold,steps:trifold.steps.slice(0,1)}]) {
     const out = dir(t), result = await execute({...base,job,out});
     assert.equal(result.reason,null);
     assert.equal(result.unmeasured,0);
@@ -87,7 +87,7 @@ test('the planner, its scheduler and both CLIs run one frozen graph, side by sid
       assert.deepEqual(call.usage,{inputTokens:10,cachedInputTokens:3,cacheWriteTokens:1,outputTokens:2});
       const prompt = read(join(out,(call.runId ?? 'solo')+'.txt'));
       assert(!prompt.includes('diff --git'));
-      if (job.steps.length === 1) { assert.equal(prompt,job.steps[0].prompt); continue; }
+      if (!job.steps[0].title) { assert.equal(prompt,job.steps[0].prompt); continue; }
       assert.equal(call.runStatus,'done');
       if (call.step === 2) assert.match(prompt,/Wrote a marker/);
     }

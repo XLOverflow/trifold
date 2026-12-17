@@ -105,7 +105,7 @@ async function job(dir,subject,stub,index) {
 const name = (item,job) => [item.id,job.arm,job.repeat].join('.');
 function outline(dir,subject) {
   const plan = load(dir);
-  const jobs = plan.cases.flatMap(item => item.jobs.map(job => ({item,job,solo:job.steps.length === 1})))
+  const jobs = plan.cases.flatMap(item => item.jobs.map(job => ({item,job,solo:job.arm === 'claude'})))
     .filter(j => subject === 'main' || j.job.arm.startsWith('trifold'));
   return {plan,jobs,sha:read(join(dir,'plan.sha256'))};
 }

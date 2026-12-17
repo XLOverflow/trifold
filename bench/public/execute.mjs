@@ -27,7 +27,7 @@ export function schedule(q, steps, stage) {
   const solo = {arm:'claude',steps:[{h:'claude',prompt:brief(q)}]};
   if (stage === '0.4-screen') return [{repeat:1,...solo}];
   assert(['0.4','0.4-probe'].includes(stage));
-  assert(steps?.length >= 2 && steps.every((s,i) => s.title && s.prompt && s.dependsOn.every(d => d < i)),'Missing frozen graph: '+q.id);
+  assert(steps?.length && steps.every((s,i) => s.title && s.prompt && s.dependsOn.every(d => d < i)),'Missing frozen graph: '+q.id);
   const arms = [{arm:'coop-claude',steps:q.parts.map(prompt => ({h:'claude',prompt,peer:true}))},
     {arm:'trifold-claude',steps:steps.map(s => ({...s,h:'claude'}))}];
   if (stage === '0.4-probe') return arms.map(a => ({repeat:1,...a}));
@@ -130,7 +130,7 @@ export function propose({q,archive,...rest}) {
     const goalId = store.createGoal(goal(q,tree.cwd)).id;
     const files = tree.git(['ls-files','--',q.src ?? '.']).split('\n').filter(f => /\.py$/.test(f) && !/(^|\/)(tests?|docs|examples)\//.test(f));
     const {ops} = await runner.planGraph({goalId,harness:'codex',
-      instruction:'Plan this Goal as at least two Points that agents carry out in the same directory. Source files:\n'+files.slice(0,400).join('\n')});
+      instruction:'Plan this Goal. Agents carry out its Points in the same directory. Source files:\n'+files.slice(0,400).join('\n')});
     const {createdPointIds} = applyGraphPatch(store,goalId,ops);
     const points = createdPointIds.map(id => store.getPoint(id)), edges = store.listEdges(goalId);
     const tasks = [...new Set(points.map(p => p.taskId))];
@@ -184,7 +184,8 @@ export function execute({job,cap,...rest}) {
     let calls = [], reason = null, patches;
     // A stopped or failed run may report no counters. Say how many, never count them as zero silently.
     const measured = () => calls.filter(c => total(c.usage) != null), spent = () => total(usage(measured().map(c => c.usage)));
-    if (job.steps.length === 1) {
+    // A planned step has a title. The single agent's prompt has none, and Trifold may plan one step.
+    if (!job.steps[0].title && !job.steps[0].peer) {
       const [step] = job.steps, {model,version} = configs[step.h];
       calls = [{...await solo(step,model,tree.cwd,out),h:step.h,model,version,effort:'high'}];
       if (calls[0].status !== 'done') reason = 'agent failed';

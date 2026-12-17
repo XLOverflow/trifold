@@ -4,7 +4,7 @@
 //   (nothing)                     one Claude specialist, async_private protocol
 //   capture | gold TASK           single protocol, no model: freeze the task's input | submit the reference
 //   claude | trifold-claude OUT [--stub]   single protocol: one agent, or Trifold with the frozen graph. OUT/input.json holds {task,subject,cap}
-//   propose TASK [--stub]         the version before the fixes plans the frozen input once
+//   propose TASK FOLDER|--stub    the version before the fixes plans the frozen input once, into the task's FOLDER
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -69,7 +69,8 @@ if (action === 'prepare') {
   } finally { discard(home); }
   finish(none);
 } else if (action === 'propose') {
-  const out = join(folder,target), trace = join(out,stub ? 'plan-stub' : 'plan');
+  const out = join(folder,target), trace = join(out,stub ? 'plan-stub' : flag);
+  assert(/^(--stub|plan[\w-]*)$/.test(flag));
   mkdirSync(trace);
   const steps = await propose({q:question(target,read(join(out,'prompt.txt'))),archive:execFileSync('cat',[join(out,'tree.tar')],{maxBuffer:2**28}),
     spec:specOf(target),out:trace,subject:'main',stage:'0.4',stub,configs:clients(stub)});
