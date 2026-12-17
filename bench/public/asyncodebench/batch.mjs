@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, openSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { requireRun } from '../../plan/check.mjs';
@@ -31,7 +31,8 @@ async function launch(args,out) {
   const child = spawn(process.execPath,args,{stdio:['ignore',log,log]}), closed = once(child,'close');
   let open = true;
   closed.finally(() => { open = false; });
-  while (open && !read(join(out,'job.log')).includes('Step 4: Run Single Agent')) await sleep(2000);
+  // Until then the folder holds only input.json and job.log. The log itself is buffered and shows the start too late.
+  while (open && readdirSync(out).length <= 2) await sleep(2000);
   next();
   return (await closed)[0];
 }
