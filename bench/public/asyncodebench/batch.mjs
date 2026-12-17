@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, openSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, readdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { requireRun } from '../../plan/check.mjs';
@@ -21,20 +21,27 @@ const row = dir => JSON.parse(read(join(dir,'row.json')));
 let failures = 0, building = Promise.resolve();
 
 // Docker can hang when several harness images build at once, so a run holds this turn until its agent starts.
+// A run that ended before any agent started cost nothing and starts again, up to three times.
 async function launch(args,out) {
-  const before = building;
+  const before = building, started = () => readdirSync(out).some(f => /^(solo\.|execution|candidate|.*\.args\.json)/.test(f));
   let next;
   building = new Promise(done => { next = done; });
   await before;
-  await room();
-  const log = openSync(join(out,'job.log'),'wx');
-  const child = spawn(process.execPath,args,{stdio:['ignore',log,log]}), closed = once(child,'close');
-  let open = true;
-  closed.finally(() => { open = false; });
-  // Until then the folder holds only input.json and job.log. The log itself is buffered and shows the start too late.
-  while (open && readdirSync(out).length <= 2) await sleep(2000);
-  next();
-  return (await closed)[0];
+  try {
+    for (let attempt = 1; ; attempt++) {
+      await room();
+      const log = openSync(join(out,'job.log'),'wx');
+      const child = spawn(process.execPath,args,{stdio:['ignore',log,log]}), closed = once(child,'close');
+      let open = true;
+      closed.finally(() => { open = false; });
+      while (open && !started()) await sleep(2000);
+      if (started()) next();
+      const [code] = await closed;
+      if (started() || attempt === 3) return code;
+      renameSync(join(out,'job.log'),join(out,`no-start-${attempt}.log`));
+      console.log(out.split('/').at(-1),'no agent started, trying again');
+    }
+  } finally { next(); }
 }
 
 async function one(task,arm) {

@@ -46,3 +46,13 @@ reproductions/async-swe-agents/.venv/bin/python scripts/check_openhands_runtime_
 - `runtime.txt` 含模拟环境里的探针时间。worker 用时看 `agent_adapter_executions.jsonl`。
 
 **答案泄漏**　上游虚拟环境 `.venv` 里装了完整的 cachetools。不要把它放进外部命令的 PATH，外部命令也应只能读当前目录。
+
+## 整题交付（计划第 12 节）
+
+用官方的 `single` 协议，整道题交给一方：一个 Claude，或修复前后的 Trifold。步骤都在 `worker.mjs` 开头的注释里：`capture` 冻结输入，`gold` 验证参考答案，`propose` 拆步骤，最后用 `batch.mjs` 跑。
+
+- 官方的单人做法不检查改动范围，这里带回除测试以外的全部改动。
+- 提示词去掉了“完成后提交”那一句，仓库路径换成“当前目录”，其余是官方原文。
+- 每次用量上限是同一题单个 Claude 的 3 倍，超过就停，按没做完算，原始判分保留。
+- 每道题的运行镜像约 3.7 GB。`disk.mjs` 只删做完的题自己的镜像，可用空间不足 12 GB 时先等。
+- `docker buildx` 偶尔在镜像存好后不退出，所以构建逐个进行，超过 7 分钟就中止并用已存好的镜像重来。

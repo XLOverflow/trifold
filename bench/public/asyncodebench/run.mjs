@@ -88,7 +88,9 @@ if (opt.check) {
       PYTHONPATH: import.meta.dirname, PYTHONDONTWRITEBYTECODE: '1', LITELLM_LOCAL_MODEL_COST_MAP: 'True',
       LLM_API_KEY: 'unused', LLM_BASE_URL: 'http://127.0.0.1:9/v1',
       // The SDK omits --platform on local builds, so an arm64 host would tag the x86 image arm64.
-      DOCKER_DEFAULT_PLATFORM: 'linux/amd64' };
+      DOCKER_DEFAULT_PLATFORM: 'linux/amd64',
+      // docker buildx can hang after it has stored the image. batch.mjs then starts again with that image.
+      ASYNCODEBENCH_AGENT_SERVER_BUILD_TIMEOUT: '420' };
     const command = opt.command === undefined ? undefined : JSON.parse(opt.command);
     const agent = command
       ? ['external_adapter:ExternalCommandAdapter', '--agent-config-json', JSON.stringify({ command })]
