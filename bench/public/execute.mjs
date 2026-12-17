@@ -23,22 +23,15 @@ const rules = 'Work only in this directory. Edit the implementation, leave tests
 export const brief = q => rules+'\n'+q.parts.join('\n\n');
 
 // steps is the graph the planner of the version before the fixes proposed. Every Trifold arm runs the same one.
-export function schedule(q, reverse, steps, stage) {
-  if (stage === '0.4-screen') return [{repeat:1,arm:'claude',steps:[{h:'claude',prompt:brief(q)}]}];
+export function schedule(q, steps, stage) {
+  const solo = {arm:'claude',steps:[{h:'claude',prompt:brief(q)}]};
+  if (stage === '0.4-screen') return [{repeat:1,...solo}];
   assert(['0.4','0.4-probe'].includes(stage));
   assert(steps?.length >= 2 && steps.every((s,i) => s.title && s.prompt && s.dependsOn.every(d => d < i)),'Missing frozen graph: '+q.id);
-  if (stage === '0.4-probe') return [
-    {repeat:1,arm:'coop-claude',steps:q.parts.map(prompt => ({h:'claude',prompt,peer:true}))},
-    {repeat:1,arm:'trifold-claude',steps:steps.map(s => ({...s,h:'claude'}))}];
-  const jobs = [];
-  for (const repeat of [1,2]) {
-    for (const h of ['codex','claude']) jobs.push({repeat,arm:h,steps:[{h,prompt:brief(q)}]});
-    for (const arm of ['trifold-codex','trifold-claude','mixed']) {
-      const roles = arm === 'mixed' ? (reverse ? ['claude','codex'] : ['codex','claude']) : Array(2).fill(arm.slice(8));
-      jobs.push({repeat,arm,steps:steps.map((s,i) => ({...s,h:roles[i%2]}))});
-    }
-  }
-  return jobs;
+  const arms = [{arm:'coop-claude',steps:q.parts.map(prompt => ({h:'claude',prompt,peer:true}))},
+    {arm:'trifold-claude',steps:steps.map(s => ({...s,h:'claude'}))}];
+  if (stage === '0.4-probe') return arms.map(a => ({repeat:1,...a}));
+  return [1,2].flatMap(repeat => [solo,...arms].map(a => ({repeat,...a})));
 }
 
 export function clients(stub) {
@@ -204,6 +197,7 @@ export function execute({job,cap,...rest}) {
       // Official rule: only the diff an agent wrote to patch.txt counts.
       patches = agents.map(({cwd}) => existsSync(join(cwd,'patch.txt')) ? read(join(cwd,'patch.txt')) : '');
       if (calls.some(c => c.status !== 'done')) reason = 'agent failed';
+      else if (cap != null && spent() > cap) reason = 'over budget';
     } else {
       const {store,runner} = await start();
       const goalId = store.createGoal(goal(q,tree.cwd)).id, tasks = new Map(), ids = [];

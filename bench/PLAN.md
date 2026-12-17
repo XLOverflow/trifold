@@ -296,7 +296,7 @@ Trifold 全用 Codex 对一个 Codex，全用 Claude 对一个 Claude，混用�
 
 44 处依赖接上 38 处，漏 6 处，落在“说不准”，共用 2,212 万 token。其中 4 处（flask 3 处、filesystem_spec 1 处）漏掉，是因为没写完的文件没有分给任何 agent；另外 2 处（marshmallow）是两个 agent 改了同一个文件，合并时丢了一份。
 
-## 12. 计划改动：公开题库怎么比（等你批准）
+## 12. 计划改动：公开题库怎么比（2026-12-17 已同意）
 
 **不再找新题库，用 AsynCodeBench 和 CooperBench 比较修复前后的 Trifold。** 前面几节关于公开题库的题量、做法和判断标准，和本节不一样的，以本节为准。
 

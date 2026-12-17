@@ -15,16 +15,15 @@ const cases = [library,{...library,repo:'fixture/tinydb'},pair,{...pair,pair:[7,
 const dir = t => { const path = temp(); t.after(() => rmSync(path,{recursive:true,force:true})); return path; };
 const archive = () => execFileSync('tar',['-cf','-','LICENSE'],{cwd:join(import.meta.dirname,'../..')});
 
-test('official IDs and pair, frozen directions, two repeats, no grader data in jobs', () => {
+test('official IDs and pair, one frozen graph, two repeats, no grader data in jobs', () => {
   const plan = design({stage,multiple:3,cases});
-  const [a,,b] = plan.cases;
+  const [,,b] = plan.cases;
   for (const item of plan.cases) {
     const q = question(item.row);
-    assert.equal(item.jobs.length,10);
+    assert.equal(item.jobs.length,6);
     for (const repeat of [1,2]) {
       const jobs = item.jobs.filter(job => job.repeat === repeat);
-      assert.deepEqual(jobs.map(j => j.arm),['codex','claude','trifold-codex','trifold-claude','mixed']);
-      assert.deepEqual(jobs.at(-1).steps.map(s => s.h),plan.cases.indexOf(item)%2 ? ['claude','codex','claude'] : ['codex','claude','codex']);
+      assert.deepEqual(jobs.map(j => j.arm),['claude','coop-claude','trifold-claude']);
       assert.deepEqual(jobs.at(-1).steps[2].dependsOn,[0,1]);
     }
     assert(!JSON.stringify(item.jobs).includes(JSON.stringify(q.tests[0]).slice(1,-1)));
@@ -33,8 +32,8 @@ test('official IDs and pair, frozen directions, two repeats, no grader data in j
   assert.equal(question(library).tests.length,140);
   assert(question(pair).parts.every(part => b.jobs[0].steps[0].prompt.includes(part)));
   assert.throws(() => question({...pair,pair:[6,99]}));
-  for (const bad of [{stage,multiple:3,cases:[cases[2],cases[2]]},{stage,multiple:3,cases:cases.slice(0,1)},{stage,cases},
-    {stage,multiple:3,cases:[library,cases[1]]},{stage:'0.4-pilot',cases}]) assert.throws(() => design(bad));
+  for (const bad of [{stage,multiple:3,cases:[cases[2],cases[2]]},{stage,cases},
+    {stage:'0.4-pilot',cases}]) assert.throws(() => design(bad));
   const screen = design({stage:'0.4-screen',cases:[library]});
   assert.deepEqual(screen.cases[0].jobs.map(j => [j.arm,j.repeat,j.steps.length]),[['claude',1,1]]);
 });
@@ -74,8 +73,10 @@ test('the planner, its scheduler and both CLIs run one frozen graph, side by sid
   const q = question(pair), base = {archive:archived,q,subject:'main',stage,stub:true,configs};
   const planned = await propose({...base,out:dir(t)});
   assert.deepEqual(planned.map(s => [s.title,s.dependsOn]),[['a',[]],['b',[]],['c',[0,1]]]);
-  const jobs = schedule(q,false,planned,stage);
-  for (const job of jobs.slice(0,5)) {
+  const [solo,,trifold] = schedule(q,planned,stage);
+  // The formal arms are all Claude. Codex goes through the same two paths.
+  const as = (job,roles) => ({...job,steps:job.steps.map((s,i) => ({...s,h:roles[i%roles.length]}))});
+  for (const job of [solo,as(solo,['codex']),trifold,as(trifold,['codex','claude'])]) {
     const out = dir(t), result = await execute({...base,job,out});
     assert.equal(result.reason,null);
     assert.equal(result.unmeasured,0);
@@ -95,7 +96,7 @@ test('the planner, its scheduler and both CLIs run one frozen graph, side by sid
       assert(a.startedAt < b.endedAt && b.startedAt < a.endedAt,'independent steps must overlap');
     }
   }
-  const [coop] = schedule(q,false,planned,'0.4-probe'), out = dir(t);
+  const [coop] = schedule(q,planned,'0.4-probe'), out = dir(t);
   const result = await execute({...base,stage:'0.4-probe',job:coop,out});
   assert.equal(result.reason,null);
   assert.deepEqual(result.patches.map(p => p.match(/^diff --git a\/(\S+)/)[1]),['stub-agent1.txt','stub-agent2.txt']);
@@ -103,7 +104,8 @@ test('the planner, its scheduler and both CLIs run one frozen graph, side by sid
     const prompt = read(join(out,name+'.txt'));
     assert(prompt.includes(q.parts[i]) && !prompt.includes(q.parts[1-i]) && !prompt.includes('/workspace/repo'));
   }
-  const limited = await execute({...base,job:jobs[4],out:dir(t),cap:11});
+  const limited = await execute({...base,job:trifold,out:dir(t),cap:11});
   assert.equal(limited.reason,'over budget');
-  assert(limited.calls.every(c => c.step !== 2));
+  // The product starts the next step at once, so it may have begun. It must not have finished.
+  assert(limited.calls.every(c => c.step !== 2 || c.runStatus === 'stopped'));
 });

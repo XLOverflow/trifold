@@ -53,7 +53,7 @@ export function question(row) {
 }
 
 // Caches, build files and tests never count as part of an answer.
-const skipped = p => /(^|\/)(__pycache__|\.pytest_cache|[^/]+\.egg-info)\/|\.pyc$/.test(p) || /(^|\/)(tests?|__tests__|spec|testdata)\/|(^|\/)(test_[^/]+|tests?\.py|[^/]+_test\.\w+|[^/]+\.(test|spec)\.\w+|[^/]+Tests?\.(java|kt|cs|scala))$/.test(p);
+export const skipped = p => /(^|\/)(__pycache__|\.pytest_cache|[^/]+\.egg-info)\/|\.pyc$/.test(p) || /(^|\/)(tests?|__tests__|spec|testdata)\/|(^|\/)(test_[^/]+|tests?\.py|[^/]+_test\.\w+|[^/]+\.(test|spec)\.\w+|[^/]+Tests?\.(java|kt|cs|scala))$/.test(p);
 
 // Keep the index and object store outside the agent tree. No history or remote is copied.
 export function workspace(dir, archive, src, setup = () => {}) {

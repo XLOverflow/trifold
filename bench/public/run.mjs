@@ -17,11 +17,9 @@ export function design({stage,cases,multiple = null}) {
   assert(formal ? Number.isFinite(multiple) && multiple > 0 : multiple === null,'Check gate B token multiple');
   const questions = cases.map(question);
   assert(questions.length && new Set(questions.map(q => q.id)).size === questions.length,'Missing or duplicate questions');
-  const groups = Map.groupBy(questions,q => q.suite);
-  if (formal) for (const group of groups.values()) assert(group.length%2 === 0,'Even formal counts required');
   return {stage,multiple,cases:questions.map((q,i) => ({
     row:cases[i],id:q.id,suite:q.suite,
-    jobs:schedule(q,groups.get(q.suite).indexOf(q)%2 === 1,cases[i].steps,stage)
+    jobs:schedule(q,cases[i].steps,stage)
   }))};
 }
 
@@ -108,7 +106,7 @@ const name = (item,job) => [item.id,job.arm,job.repeat].join('.');
 function outline(dir,subject) {
   const plan = load(dir);
   const jobs = plan.cases.flatMap(item => item.jobs.map(job => ({item,job,solo:job.steps.length === 1})))
-    .filter(j => subject === 'main' || !j.solo);
+    .filter(j => subject === 'main' || j.job.arm.startsWith('trifold'));
   return {plan,jobs,sha:read(join(dir,'plan.sha256'))};
 }
 
@@ -152,7 +150,7 @@ async function run(dir,subject,stub,lanes) {
     const raw = read(join(main,'results.jsonl'));
     assert.equal(summary.resultsSha256,digest(raw),'Baseline changed');
     baseline = raw.trim().split('\n').map(JSON.parse);
-    assert.equal(baseline.length,plan.cases.length*10);
+    assert.equal(baseline.length,plan.cases.length*6);
     for (const r of baseline) {
       assert(r.sha === sha && r.stub === stub && r.subject === 'main');
       for (const call of r.calls) {

@@ -10,8 +10,9 @@ const { values: opt } = parseArgs({ options: {
   check: { type: 'boolean' }, stub: { type: 'boolean' }, score: { type: 'string' },
   command: { type: 'string' }, // argv as JSON, see external_adapter.py
   task: { type: 'string', default: 'cachetools' },
+  protocol: { type: 'string', default: 'async_private' }, // or single: one command owns the whole task
 } });
-assert.equal(Object.keys(opt).length, 2, 'Choose --check, --stub, --command <argv JSON> or --score <native run directory>');
+assert.equal(Object.keys(opt).length, 3, 'Choose --check, --stub, --command <argv JSON> or --score <native run directory>');
 const { BENCH_CODEX_DIR, BENCH_CLAUDE_DIR } = process.env;
 for (const k of Object.keys(process.env)) if (/^(TRIFOLD_|BENCH_)/.test(k)) delete process.env[k];
 const root = resolve(import.meta.dirname, '../../..');
@@ -19,7 +20,8 @@ const ref = join(root, 'reference/public/AsynCodeBench');
 const read = file => readFileSync(file, 'utf8');
 const index = JSON.parse(read(join(ref, 'manifests/release/v0.4/task_index.json')));
 const task = index.tasks.find(t => t.task_id === 'asyncodebench:' + opt.task);
-const protocol = 'async_private';
+const { protocol } = opt;
+assert(['async_private', 'single'].includes(protocol));
 assert(task?.official_result_eligible, 'Unknown task');
 const workers = task.protocols[protocol].agent_count;
 const contract = task.artifacts.metrics;
@@ -91,7 +93,7 @@ if (opt.check) {
     const agent = command
       ? ['external_adapter:ExternalCommandAdapter', '--agent-config-json', JSON.stringify({ command })]
       : ['examples.agents.diagnostic_adapter:DiagnosticAgentAdapter'];
-    const batch = mkdtempSync(join(root, `runs/asyncodebench-${command ? 'external' : 'stub'}-${opt.task}-`));
+    const batch = mkdtempSync(join(root, `runs/asyncodebench-${command ? 'external' : 'stub'}-${protocol === 'single' ? 'single-' : ''}${opt.task}-`));
     console.log(batch);
     for (const repeat of command ? [1] : [1, 2]) {
       const dir = join(batch, String(repeat));

@@ -74,6 +74,8 @@ class ExternalCommandAdapter(AgentAdapter):
 
         if not request.writable_paths:
             raise ValueError("assignment has no writable paths")
+        # The official single protocol does not check paths, so only the command's own filter applies there.
+        scope = ["."] if request.protocol == "single" else list(request.writable_paths)
         base = f"/tmp/external-{request.agent_id}-{request.round_num}"
         with tempfile.TemporaryDirectory(prefix="asyncodebench-") as tmp:
             # Resolve: macOS temp paths are symlinks and sandboxes compare real paths.
@@ -105,9 +107,9 @@ class ExternalCommandAdapter(AgentAdapter):
             # Diff against the start commit, so local commits by the command count too.
             git("add", "-A")
             changed = git("diff", "--name-only", "--no-renames", start).decode().splitlines()
-            patch = git("diff", "--binary", "--no-renames", start, "--", *request.writable_paths)
+            patch = git("diff", "--binary", "--no-renames", start, "--", *scope)
             copied = git("diff", "--name-only", "--no-renames", start, "--",
-                         *request.writable_paths).decode().splitlines()
+                         *scope).decode().splitlines()
             if patch:
                 (tmp / "patch").write_bytes(patch)
                 transfer(request.workspace.file_upload, tmp / "patch", f"{base}.patch")
