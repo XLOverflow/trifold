@@ -144,10 +144,13 @@ export interface EventBusLike {
 }
 
 export interface UpdateSettingsInput {
+  defaultHarness?: HarnessKind;
   defaultEffort?: ReasoningEffort;
   defaultModels?: Partial<Record<HarnessKind, string | null>>;
   permissionMode?: PermissionMode;
 }
+
+export type UpdateTaskInput = Partial<Pick<Task, 'title' | 'description' | 'archived'>>;
 
 export interface StoreLike {
   readonly dataDir: string;
@@ -166,7 +169,7 @@ export interface StoreLike {
   listTasks(goalId: string): Task[];
   getTask(id: string): Task | null;
   createTask(input: CreateTaskInput): Task;
-  updateTask(id: string, input: { title?: string; description?: string }): Task | null;
+  updateTask(id: string, input: UpdateTaskInput): Task | null;
   deleteTask(id: string): boolean;
 
   listPoints(goalId: string): Point[];
@@ -221,8 +224,6 @@ export interface HarnessRunnerLike {
     inheritFromPointId?: string | null;
     inheritStrategy?: InheritStrategy;
     extraInstruction?: string;
-    /** Refuse to launch if the Point waits for a decision, instead of dropping its question. */
-    refuseNeedsHuman?: boolean;
   }): Promise<{ run: Run; point: Point }>;
   stopPointRun(pointId: string): Promise<Point | null>;
   runReadyPoints(args: {

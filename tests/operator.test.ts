@@ -11,7 +11,6 @@ import type { TestContext } from 'node:test';
 import { createRequestHandler } from '../server/src/api/router.ts';
 import { assessGoal, isCursor } from '../server/src/core/attention.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
-import { questionId } from '../server/src/core/graph.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 
@@ -120,7 +119,7 @@ test('assessGoal reports each question and failure once per cursor', t => {
   const asked = assessGoal(graph(), before.cursor);
   assert.equal(asked.reason, 'needs_human');
   assert.deepEqual(asked.needsHuman, [{
-    id: gate, title: 'Gate', questionId: questionId(store.getPoint(gate)!),
+    id: gate, title: 'Gate', questionId: graph().points.find(p => p.id === gate)!.questionId,
     question: 'Which one?', options: ['A', 'B'], previousAnswer: null, askedAgain: null, rerunsAfterAnswer: false,
   }]);
   assert.equal(assessGoal(graph(), asked.cursor).reason, null);
@@ -307,11 +306,66 @@ test('an interrupted reply to an answer says that it may have been recorded', as
   t.after(() => server.close());
   const { code, stderr } = await new Promise<{ code: unknown; stderr: string }>(resolve => {
     execFile(process.execPath, [cliPath, 'answer', gate, '--question-id', questionId, '--text', 'A'], {
-      env: { ...process.env, TRIFOLD_POINT_ID: '', TRIFOLD_API_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` },
+      env: { ...process.env, TRIFOLD_POINT_ID: '', TRIFOLD_RUN_ID: '', TRIFOLD_API_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` },
     }, (error, _stdout, stderr) => resolve({ code: error?.code ?? 0, stderr }));
   });
   assert.equal(code, 5);
   assert.match(stderr, /may have been applied/);
+});
+
+test('status and wait surface a worker question even after Task archive', async t => {
+  const { cli, goalId, store, create, createRun } = await serve(t);
+  const worker = create('Worker');
+  store.updatePoint(create('Later'), { status: 'needs_human' });
+  const run = createRun(worker);
+  store.updateRun(run.id, { status: 'done' });
+  store.updateTask(store.getPoint(worker)!.taskId, { archived: true });
+  store.updatePointRuntime(worker, { status: 'needs_human', lastRunId: run.id,
+    pendingQuestion: { question: 'Continue?', runId: run.id, options: [], askedAt: run.startedAt } });
+  for (const command of ['status', 'wait']) {
+    const result = await cli([command, '--goal', goalId, '--json']);
+    assert.equal(result.code, 0);
+    const view = JSON.parse(result.stdout);
+    assert.deepEqual([view.reason, view.needsHuman.map((p: { id: string }) => p.id)], ['needs_human', [worker]]);
+  }
+});
+
+test('status and wait surface a reopened decision in an archived Task once its input is done', async t => {
+  const { cli, goalId, store, create, graph } = await serve(t);
+  const input = create('Review');
+  const taskId = store.createTask({ goalId, title: 'Archived' }).id;
+  const gate = store.createPoint({ goalId, taskId, title: 'Decision', prompt: 'Ship?', dependsOn: [input] }).point.id;
+  create('Publish', gate);
+  const askedAt = '2026-01-01T00:00:00.000Z';
+  store.updatePointRuntime(gate, { status: 'needs_human', staleReason: 'Review changed',
+    pendingQuestion: { question: 'Ship?', options: [], askedAt, answeredAt: askedAt, answer: 'Yes' } });
+  store.updateTask(taskId, { archived: true });
+  assert.deepEqual(assessGoal(graph()).needsHuman, []);
+  store.updatePoint(input, { status: 'done' });
+  for (const command of ['status', 'wait']) {
+    const result = await cli([command, '--goal', goalId, '--json']);
+    assert.equal(result.code, 0);
+    const view = JSON.parse(result.stdout);
+    assert.equal(view.reason, 'needs_human');
+    assert.equal(view.needsHuman[0].id, gate);
+    assert.equal(view.needsHuman[0].previousAnswer, 'Yes');
+    assert.deepEqual(view.ready, []);
+  }
+});
+
+test('automatic preview excludes manual stops but not work independent of a decision', async t => {
+  const { cli, goalId, store, create, createRun, ask } = await serve(t);
+  const gate = create('Decision'), stopped = create('Stopped'), free = create('Free');
+  ask(gate, '2026-01-01T00:00:00.000Z');
+  const intermediate = create('Previous result', gate);
+  store.updatePoint(intermediate, { status: 'done' });
+  create('After decision', intermediate);
+  store.updateRun(createRun(stopped).id, { status: 'stopped' });
+  const preview = await cli(['auto', goalId, 'on', '--json']);
+  assert.equal(preview.code, 3);
+  assert.deepEqual(JSON.parse(preview.stdout).points.map((p: { id: string }) => p.id), [free]);
+  assert.match((await cli(['auto', goalId, 'on'])).stdout, /restart can start paid work.*two automatic resumes/);
+  assert.equal(store.getGoal(goalId)?.autoAdvance, false);
 });
 
 test('run commands preview without --yes and start what they showed', async t => {
@@ -454,7 +508,7 @@ test('delete shows what would be lost and settings changes the defaults', async 
 
   const { permissionMode } = store.getSettings();
   assert.deepEqual((await json('settings', '--effort', 'low', '--model', 'codex=m1', '--model', 'claude=m=2')).settings,
-    { defaultEffort: 'low', defaultModels: { codex: 'm1', claude: 'm=2' }, permissionMode });
+    { defaultHarness: 'codex', maxAutoSpawns: 20, defaultEffort: 'low', defaultModels: { codex: 'm1', claude: 'm=2' }, permissionMode });
   await json('settings', '--model', 'codex=default');
   assert.deepEqual((await json('settings')).settings.defaultModels, { claude: 'm=2' });
   for (const args of [['--effort', 'x'], ['--model', 'm1'], ['--model', 'x=m1'], ['--model', 'dsh=m1']]) {

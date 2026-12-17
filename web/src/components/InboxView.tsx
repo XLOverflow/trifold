@@ -1,5 +1,5 @@
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
-import { DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
+import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
 import { tr } from '../lib/i18n.ts';
 import { useMemo, useState } from 'react';
@@ -21,6 +21,7 @@ import {
 } from '../lib/layout.ts';
 
 interface InboxViewProps {
+  pointsById: ReadonlyMap<string, Point>;
   tasks: Task[];
   points: Point[];
   edges: Edge[];
@@ -34,6 +35,7 @@ interface InboxViewProps {
 }
 
 export function InboxView({
+  pointsById,
   tasks,
   points,
   edges,
@@ -48,11 +50,8 @@ export function InboxView({
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
 
   const needsHumanPoints = useMemo(
-    () => {
-      const pointsById = new Map(points.map((p) => [p.id, p]));
-      return points.filter((p) => isActiveHumanGate(p, pointsById, edges));
-    },
-    [points, edges],
+    () => points.filter((p) => isActiveHumanGate(p, pointsById, edges)),
+    [points, pointsById, edges],
   );
   const stalePoints = useMemo(
     () => points.filter((p) => p.status === 'stale'),
@@ -469,7 +468,7 @@ export function InboxView({
   );
 }
 
-function NeedsHumanCard({
+export function NeedsHumanCard({
   point,
   taskTitle,
   downstreamCount,
@@ -484,7 +483,7 @@ function NeedsHumanCard({
 }) {
   return (
     <DecisionForm
-      key={point.pendingQuestion?.askedAt}
+      key={decisionKey(point)}
       point={point}
       downstreamCount={downstreamCount}
       onAnswer={onAnswer}

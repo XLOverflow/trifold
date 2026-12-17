@@ -2,14 +2,14 @@ import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { isPausingHumanGate } from '../../../shared/human-gate.ts';
-import { AUTO_SPAWNS, HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
+import { archivedTaskIds, AUTO_SPAWNS, HARNESSES, parseAutoSpawnLimit, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type {
-  Edge, Goal, GoalGraphSnapshot, HarnessKind, Point, PointContextPlan, Run, Task, TrifoldSettings,
+  Edge, Goal, GoalGraphSnapshot, GoalUsageSummary, HarnessKind, Point, PointContextPlan, Run, Task, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { assessGoal, isCursor } from '../core/attention.ts';
 import type { GoalAttention } from '../core/attention.ts';
-import { getDownstreamPointIds, getReadyPoints, questionId } from '../core/graph.ts';
+import { stoppedByPerson } from '../../../shared/ready-points.ts';
+import { getDownstreamPointIds, getReadyPoints } from '../core/graph.ts';
 import { apiBase, CliError, connect, EXIT, id, request } from './client.ts';
 
 const string = { type: 'string' } as const;
@@ -49,7 +49,12 @@ async function status(argv: string[]) {
   const assess = async (goalId: string) => assessGoal(await request<GoalGraphSnapshot>(`goals/${id(goalId)}/graph`));
   if (values.goal !== undefined) {
     const view = await assess(values.goal);
-    return console.log(values.json ? JSON.stringify(view, null, 2) : formatGoal(view));
+    const { usage } = await request<GoalUsageSummary>(`goals/${id(values.goal)}/usage?summary=true`);
+    if (values.json) return printJson({ ...view, usage });
+    console.log(formatGoal(view));
+    console.log(`Tokens: ${usage.inputTokens ?? '?'} input, ${usage.cachedInputTokens ?? '?'} cached, ` +
+      `${usage.outputTokens ?? '?'} output. Reported cost (USD): ${usage.costUsd ?? '?'}`);
+    return;
   }
   const { goals } = await request<{ goals: Goal[] }>('goals');
   const open = goals.filter(goal => !goal.archived);
@@ -76,7 +81,7 @@ async function waitForAttention(goalId: string, after: string | undefined, deadl
   const check = async () => {
     const view = await assess();
     // Checking a remote workspace leaves a gap between two automatic runs. Look twice before reporting idle.
-    const blocked = view.needsHuman.length || view.failed.length;
+    const blocked = view.failed.length;
     if (view.reason !== 'idle' || !view.goal.remote || !view.goal.autoAdvance || !view.ready.length || blocked) return view;
     await sleep(10000, undefined, { signal: deadline });
     return assess();
@@ -174,7 +179,7 @@ async function findPoint(pointId: string): Promise<{ point: Point; graph: GoalGr
 async function answer(argv: string[]) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true, allowNegative: true,
-    options: { 'question-id': string, text: string, rerun: boolean, json: boolean },
+    options: { 'question-id': string, text: string, rerun: boolean, force: boolean, json: boolean },
   });
   const [pointId] = positionals;
   if (positionals.length !== 1 || !values['question-id'] || !values.text) {
@@ -185,13 +190,13 @@ async function answer(argv: string[]) {
   if (!text) throw new CliError('The answer is empty.', EXIT.usage);
   const { point, graph } = await findPoint(pointId);
   // The server checks this again. A server from before this command would ignore the question ID.
-  if (point.status !== 'needs_human' || questionId(point) !== values['question-id']) {
+  if (point.status !== 'needs_human' || point.questionId !== values['question-id']) {
     throw new CliError(point.status === 'needs_human' ? 'The question has changed. Read it again before answering.'
       : 'This Point is not waiting for a decision. It may already have been answered.', EXIT.conflict);
   }
   const rerunPoint = values.rerun ?? Boolean(graph.runsByPoint[pointId]?.length);
   const result = await request<{ point: Point; staledPointIds: string[]; run?: Run }>(
-    `points/${id(pointId)}/answer`, { answer: text, questionId: values['question-id'], rerunPoint }, undefined, LAUNCH,
+    `points/${id(pointId)}/answer`, { answer: text, questionId: values['question-id'], rerunPoint, force: values.force }, undefined, LAUNCH,
   );
   if (values.json) {
     return printJson({ point: summary(result.point), runId: result.run?.id ?? null, staledPointIds: result.staledPointIds });
@@ -259,7 +264,7 @@ const printStarted = (json: boolean | undefined, runs: Run[]) => json
 async function run(argv: string[]) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true,
-    options: { mode: string, harness: string, model: string, effort: string, extra: string, yes: boolean, json: boolean },
+    options: { mode: string, harness: string, model: string, effort: string, extra: string, force: boolean, yes: boolean, json: boolean },
   });
   const [pointId] = positionals;
   if (positionals.length !== 1) {
@@ -273,7 +278,7 @@ async function run(argv: string[]) {
   const extraInstruction = values.extra && readText(values.extra);
   const { point, graph } = await findPoint(pointId);
   if (point.status === 'needs_human') {
-    throw new CliError('This Point is waiting for a decision. Running it would drop the question. Use `trifold answer`.', EXIT.conflict);
+    throw new CliError('This Point is waiting for a decision. Use `trifold answer`.', EXIT.conflict);
   }
   if (point.activeRunId || point.status === 'running') throw new CliError('This Point is already running.', EXIT.conflict);
   const query = new URLSearchParams({ mode, ...(harness && { harness }) });
@@ -284,7 +289,7 @@ async function run(argv: string[]) {
   const plan = await launchPlan(graph.goal, [point], { harness, model, effort });
   if (values.yes) {
     const { run } = await request<{ run: Run }>(
-      `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction, refuseNeedsHuman: true }, undefined, LAUNCH,
+      `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction, force: values.force }, undefined, LAUNCH,
     );
     return printStarted(values.json, [run]);
   }
@@ -299,10 +304,12 @@ async function run(argv: string[]) {
 }
 
 /** The Points one wave would start, as in runReadyPoints. */
-function nextWave(graph: GoalGraphSnapshot, includeStale = false, max = 3): Point[] {
+function nextWave(graph: GoalGraphSnapshot, includeStale = false, max = 3, automatic = false): Point[] {
   const live = new Set(graph.liveRunIds);
   const busy = new Set(graph.points.filter(p => graph.runsByPoint[p.id]?.some(r => live.has(r.id))).map(p => p.id));
+  const archived = archivedTaskIds(graph.tasks);
   return getReadyPoints(graph.points, graph.edges, includeStale)
+    .filter(p => !archived.has(p.taskId) && !(automatic && stoppedByPerson(graph.runsByPoint[p.id]?.[0])))
     .filter(p => !graph.edges.some(e => e.toPointId === p.id && busy.has(e.fromPointId)))
     .slice(0, Math.max(0, max - busy.size));
 }
@@ -343,14 +350,15 @@ async function auto(argv: string[]) {
   if (state === 'on' && !values.yes) {
     const graph = await request<GoalGraphSnapshot>(`${path}/graph`);
     if (graph.goal.archived) throw new CliError('This Goal is archived. Restore it first.', EXIT.error);
-    const byId = new Map(graph.points.map(p => [p.id, p]));
-    const blocked = assessGoal(graph).failed.length > 0 || graph.points.some(p => isPausingHumanGate(p, byId, graph.edges));
-    const plan = await launchPlan(graph.goal, blocked ? [] : nextWave(graph));
+    const view = assessGoal(graph);
+    const blocked = view.failed.length > 0 || view.resuming.length > 0;
+    const plan = await launchPlan(graph.goal, blocked ? [] : nextWave(graph, false, 3, true));
     return showPreview(values.json, { ...plan, blocked }, [
-      blocked ? 'An open decision or a failure pauses auto-advance, so nothing starts yet.'
+      blocked ? 'A failure pauses new waves, but an eligible worker can resume automatically.'
         : plan.points.length ? 'Would start now:' : 'Nothing is ready to start now.',
       ...launchLines(plan, graph),
-      'While it is on, every Point starts by itself once its inputs are done, up to three at a time.',
+      'Ready waves fill up to three slots. Decisions block only downstream work. Archived Tasks and manually stopped Points are excluded.',
+      'A server restart can start paid work. Temporary failures or interruptions can trigger up to two automatic resumes.',
     ]);
   }
   const { goal } = await request<{ goal: Goal }>(path, { autoAdvance: state === 'on' }, undefined, { method: 'PATCH' });
@@ -371,25 +379,30 @@ const staleNote = (ids: string[]) => ids.length ? `\nNow stale: ${ids.join(', ')
 
 function spawnLimit(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
-  if (!/^\d+$/.test(value) || Number(value) > AUTO_SPAWNS.max) {
+  const limit = parseAutoSpawnLimit(value);
+  if (limit === undefined) {
     throw new CliError(`--max-auto-spawns must be a whole number from ${AUTO_SPAWNS.min} to ${AUTO_SPAWNS.max}.`, EXIT.usage);
   }
-  return Number(value);
+  return limit;
 }
 
 async function createGoal(argv: string[]) {
   const { values } = parseArgs({
-    args: argv, options: { title: string, cwd: string, description: string, 'max-auto-spawns': string, json: boolean },
+    args: argv, options: { title: string, cwd: string, ssh: string, 'remote-cwd': string, description: string, 'max-auto-spawns': string, json: boolean },
   });
   // The server would fall back to its own folder, which is rarely the intended workspace.
   if (!values.title?.trim() || !values.cwd?.trim()) {
     throw new CliError("Usage: trifold create-goal --title '...' --cwd <dir> [--description '...'] [--max-auto-spawns N]", EXIT.usage);
+  }
+  if (Boolean(values.ssh) !== Boolean(values['remote-cwd'])) {
+    throw new CliError('Pass --ssh and --remote-cwd together.', EXIT.usage);
   }
   const cwd = resolve(values.cwd);
   if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
     throw new CliError(`--cwd is not a directory: ${cwd}`, EXIT.usage);
   }
   const { goal } = await request<{ goal: Goal }>('goals', {
+    remote: values.ssh ? { sshTarget: values.ssh, remoteCwd: values['remote-cwd'] } : undefined,
     title: values.title, cwd, description: values.description && readText(values.description),
     maxAutoSpawns: spawnLimit(values['max-auto-spawns']),
   });
@@ -422,7 +435,7 @@ async function apply(argv: string[]) {
 }
 
 const EDITS = {
-  goal: ['title', 'description', 'max-auto-spawns', 'archive'],
+  goal: ['title', 'description', 'max-auto-spawns', 'archive', 'pin', 'cwd'],
   task: ['title', 'description'],
   point: ['title', 'prompt', 'harness', 'model', 'effort', 'lock', 'gate', 'question', 'options'],
 };
@@ -438,8 +451,8 @@ async function edit(argv: string[]) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true, allowNegative: true,
     options: {
-      title: string, description: string, prompt: string, 'max-auto-spawns': string, archive: boolean,
-      harness: string, model: string, effort: string, lock: boolean, gate: boolean, question: string, options: string, json: boolean,
+      title: string, description: string, prompt: string, 'max-auto-spawns': string, archive: boolean, pin: boolean, cwd: string, effort: string,
+      harness: string, model: string, lock: boolean, gate: boolean, question: string, options: string, json: boolean,
     },
   });
   if (positionals.length !== 1) throw new CliError('Usage: trifold edit <goalId | taskId | pointId> [options]', EXIT.usage);
@@ -453,16 +466,18 @@ async function edit(argv: string[]) {
       `Available: ${EDITS[kind].map(flag => '--' + flag).join(', ')}.`, EXIT.usage);
   }
   if (given.includes('title') && !values.title!.trim()) throw new CliError('--title cannot be empty.', EXIT.usage);
+  if (values.cwd !== undefined && !values.cwd.trim()) throw new CliError('--cwd cannot be empty.', EXIT.usage);
   const body: Record<string, unknown> = {
     title: values.title?.trim(),
     description: values.description && readText(values.description),
     prompt: values.prompt && readText(values.prompt),
     maxAutoSpawns: spawnLimit(values['max-auto-spawns']),
+    cwd: values.cwd === undefined ? undefined : resolve(values.cwd),
+    pinned: values.pin, effort: values.effort === 'default' ? null : oneOf('effort', values.effort, REASONING_EFFORTS),
     archived: values.archive, lockedByHuman: values.lock,
     harness: oneOf('harness', values.harness, HARNESSES),
     // `default` follows the setting for the harness.
     model: values.model === 'default' ? null : values.model,
-    effort: values.effort === 'default' ? null : oneOf('effort', values.effort, REASONING_EFFORTS),
   };
   const question = values.question && readText(values.question).trim();
   if (values.gate === false || !values.gate !== !question || (values.options && !values.gate)) {
@@ -523,7 +538,7 @@ async function move(argv: string[]) {
 async function fork(argv: string[]) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true,
-    options: { title: string, prompt: string, harness: string, model: string, json: boolean },
+    options: { title: string, prompt: string, harness: string, model: string, effort: string, json: boolean },
   });
   if (positionals.length !== 1) {
     throw new CliError("Usage: trifold fork <pointId> [--title '...'] [--prompt '...'] [--harness <kind>] [--model <id>]", EXIT.usage);
@@ -531,6 +546,7 @@ async function fork(argv: string[]) {
   const harness = oneOf('harness', values.harness, HARNESSES);
   const { point } = await request<{ point: Point }>(`points/${id(positionals[0])}/fork`, {
     title: values.title, prompt: values.prompt && readText(values.prompt), harness,
+    effort: values.effort === 'default' ? null : oneOf('effort', values.effort, REASONING_EFFORTS),
     // A model belongs to one harness, so do not carry it over to another.
     model: values.model === 'default' || (harness && !values.model) ? null : values.model,
   });
@@ -574,7 +590,10 @@ async function remove(argv: string[]) {
 }
 
 async function settings(argv: string[]) {
-  const { values } = parseArgs({ args: argv, options: { model: { type: 'string', multiple: true }, effort: string, json: boolean } });
+  const { values } = parseArgs({ args: argv, options: { model: { type: 'string', multiple: true }, effort: string,
+    'max-auto-spawns': string, 'default-harness': string, json: boolean } });
+  const maxAutoSpawns = spawnLimit(values['max-auto-spawns']);
+  const defaultHarness = oneOf('default-harness', values['default-harness'], HARNESSES);
   const defaultEffort = oneOf('effort', values.effort, REASONING_EFFORTS);
   const defaultModels = values.model && Object.fromEntries(values.model.map(pair => {
     const [, harness, model] = /^([^=]+)=(.+)$/.exec(pair) ?? [];
@@ -583,18 +602,31 @@ async function settings(argv: string[]) {
     refuseOverride(kind, model);
     return [kind, model === 'default' ? null : model];
   }));
+  const write = defaultEffort || defaultModels || defaultHarness || maxAutoSpawns !== undefined;
   const { settings } = await request<{ settings: TrifoldSettings }>('settings',
-    defaultEffort || defaultModels ? { defaultEffort, defaultModels } : undefined, undefined,
+    write ? { defaultEffort, defaultModels, defaultHarness, maxAutoSpawns } : undefined, undefined,
     // The server checks every harness again after a change.
-    defaultEffort || defaultModels ? { ...PATCH, timeoutMs: 60000 } : {});
+    write ? { ...PATCH, timeoutMs: 60000 } : {});
   if (values.json) return printJson({ settings });
   console.log([
+    `Default harness: ${settings.defaultHarness}, new Goal spawn limit: ${settings.maxAutoSpawns}`,
     `Default effort: ${settings.defaultEffort}`, `Permission: ${settings.permissionMode} (change it in the web UI)`,
     ...HARNESSES.map(harness => `Default model for ${harness}: ${settings.defaultModels[harness] ?? 'default'}`),
   ].join('\n'));
 }
 
+async function archiveTask(argv: string[], archived: boolean) {
+  const { positionals, values } = parseArgs({ args: argv, allowPositionals: true, options: { json: boolean } });
+  if (positionals.length !== 1) {
+    throw new CliError(`Usage: trifold ${archived ? 'archive' : 'restore'}-task <taskId>`, EXIT.usage);
+  }
+  const result = await request<{ task: Task }>(`tasks/${id(positionals[0])}`, { archived }, undefined, PATCH);
+  if (values.json) return printJson(result);
+  console.log(`${archived ? 'Archived' : 'Restored'} ${result.task.title} (${result.task.id}).`);
+}
+
 const commands: Record<string, (argv: string[]) => Promise<void>> = {
+  'archive-task': args => archiveTask(args, true), 'restore-task': args => archiveTask(args, false),
   status, wait, answer, run, 'run-ready': runReady, auto, stop,
   'create-goal': createGoal, apply, edit, unlink, move, fork, delete: remove, settings,
 };
@@ -603,7 +635,7 @@ const commands: Record<string, (argv: string[]) => Promise<void>> = {
 export async function runOperatorCommand(name: string, argv: string[]): Promise<boolean> {
   if (!Object.hasOwn(commands, name)) return false;
   try {
-    if (process.env.TRIFOLD_POINT_ID && name !== 'status') {
+    if ((process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID) && name !== 'status') {
       throw new CliError(`${name} is for operators. Workers use spawn-point, link, ask-human and commit.`, EXIT.usage);
     }
     await commands[name](argv);

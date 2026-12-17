@@ -1,4 +1,10 @@
-import type { Edge, Point } from './types.ts';
+import type { Edge, Point, Run } from './types.ts';
+
+// Shutdown is not a user stop. Only the latter rules out automatic dispatch.
+export const SHUT_DOWN = 'Trifold shut down before completion';
+export function stoppedByPerson(run: Run | undefined): boolean {
+  return run?.status === 'stopped' && run.error !== SHUT_DOWN;
+}
 
 /**
  * IDs of Points with unfinished work anywhere before them. Direct inputs are not enough: while earlier work is being

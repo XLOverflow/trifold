@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { isHarness, REASONING_EFFORTS } from '../../../shared/types.ts';
-import type { Edge, GraphPatchOp, HarnessKind, Point, PointConclusion, Run } from '../../../shared/types.ts';
+import { archivedTaskIds, isArchivedConclusion, isHarness, isReasoningEffort } from '../../../shared/types.ts';
+import type { Edge, Goal, GraphPatchOp, Point, PointConclusion, Run } from '../../../shared/types.ts';
 
 export { getReadyPoints } from '../../../shared/ready-points.ts';
 
@@ -54,7 +54,7 @@ function requirePoint(store: StoreLike, id: string): Point {
   return point;
 }
 
-/** Says why a human gate cannot be answered or run yet, or returns null. */
+/** Says why a planned gate cannot be answered yet, or returns null. */
 export function gateNotDueReason(store: StoreLike, point: Point): string | null {
   if (point.status !== 'needs_human') return null;
   const points = new Map(store.listPoints(point.goalId).map(p => [p.id, p]));
@@ -65,11 +65,12 @@ export function gateNotDueReason(store: StoreLike, point: Point): string | null 
   return `This decision is not due yet. Unfinished inputs: ${unfinished.join(', ')}`;
 }
 
-/** Names one question of a gate, so an answer to an older question, or for another Goal, can be refused. */
-export function questionId({ goalId, pendingQuestion: asked, version }: Point): string {
-  // Covers the text too: editing a question keeps its askedAt. A gate made by hand may carry its question in the prompt only.
-  const parts = asked ? [goalId, asked.question, asked.options, asked.askedAt, ...(asked.question ? [] : [version])] : [goalId, version];
-  return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 12);
+// Bind the decision to the brief, placement and direct inputs the operator saw.
+export function questionId(p: Point, goal: Goal, taskDescription: string, edges: Edge[], byId: ReadonlyMap<string, Point>): string {
+  const inputs = edges.filter(e => e.toPointId === p.id).map(e => [e.fromPointId, byId.get(e.fromPointId)?.version]);
+  const context = [goal.id, goal.description, goal.cwd, goal.remote, p.taskId, taskDescription, p.id, p.version,
+    p.title, p.prompt, p.pendingQuestion, inputs];
+  return 'q_' + createHash('sha256').update(JSON.stringify(context)).digest('base64url');
 }
 
 /** What a finished Point becomes when its inputs or brief change: a person's decision is asked again, other work goes stale. */
@@ -132,9 +133,11 @@ function markContextChanged(store: StoreLike, points: Point[], reason: string): 
   for (const point of points) {
     const current = store.getPoint(point.id);
     if (!current) continue;
-    if (current.status === 'running' || current.activeRunId) {
+    if (current.status === 'running' || current.activeRunId ||
+        (current.status === 'needs_human' && current.pendingQuestion?.runId)) {
       store.updatePoint(current.id, { staleReason: mergeReason(current.staleReason, reason), bumpVersion: true });
-    } else if (['stale', 'needs_human', 'failed'].includes(current.status) && current.nativeSessionId) {
+    } else if (current.nativeSessionId && (['stale', 'failed', 'needs_human'].includes(current.status) ||
+        (current.status === 'done' && reason === GOAL_DESCRIPTION_CHANGED))) {
       const merged = mergeReason(current.staleReason, reason);
       if (merged !== current.staleReason) store.updatePoint(current.id, { staleReason: merged });
     }
@@ -144,7 +147,12 @@ function markContextChanged(store: StoreLike, points: Point[], reason: string): 
 export function propagateGoalStale(store: StoreLike, goalId: string, reason: string): string[] {
   return atomic(store, () => {
     const points = store.listPoints(goalId);
-    const staled = markStale(store, points, reason);
+    // A new brief alone preserves archived conclusions. Workspace changes still invalidate them.
+    const archived = reason === GOAL_DESCRIPTION_CHANGED ? archivedTaskIds(store.listTasks(goalId)) : null;
+    const targets = archived
+      ? points.filter(p => !isArchivedConclusion(p, archived))
+      : points;
+    const staled = markStale(store, targets, reason);
     markContextChanged(store, points, reason);
     return staled;
   });
@@ -210,17 +218,20 @@ export function runConclusionPatch(
 export function forkPoint(
   store: StoreLike,
   sourcePointId: string,
-  overrides: { title?: string; prompt?: string; harness?: HarnessKind; model?: string | null } = {},
+  overrides: Partial<Pick<Point, 'title' | 'prompt' | 'harness' | 'model' | 'effort'>> = {},
 ): { point: Point; edges: Edge[] } {
   return atomic(store, () => {
     const source = requirePoint(store, sourcePointId);
     const { goalId, taskId } = source;
+    const harness = overrides.harness ?? source.harness;
     const dependsOn = store.listEdges(goalId).filter(e => e.toPointId === sourcePointId).map(e => e.fromPointId);
     return store.createPoint({
       goalId, taskId, dependsOn, lockedByHuman: source.lockedByHuman,
       title: overrides.title ?? `${source.title} (alternative)`,
-      prompt: overrides.prompt ?? source.prompt, harness: overrides.harness ?? source.harness,
-      model: overrides.model === undefined ? source.model : overrides.model, effort: source.effort,
+      prompt: overrides.prompt ?? source.prompt, harness,
+      model: overrides.model === undefined && harness === source.harness ? source.model : overrides.model,
+      effort: overrides.effort === undefined && harness === source.harness
+        ? source.effort : overrides.effort,
     });
   });
 }
@@ -243,7 +254,7 @@ export function isGraphPatchOp(value: unknown): value is GraphPatchOp {
     if (key === 'dependsOn') {
       return Array.isArray(field) && field.every(v => typeof v === 'string' && v.trim());
     }
-    if (key === 'effort') return field === null || (REASONING_EFFORTS as readonly unknown[]).includes(field);
+    if (key === 'effort') return field === null || isReasoningEffort(field);
     if (typeof field !== 'string') return false;
     if (key === 'harness') return isHarness(field);
     return Boolean(field.trim()) || key === 'description';
@@ -299,7 +310,6 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
           const changed = (prompt !== undefined && prompt !== point.prompt) ||
             (op.harness !== undefined && op.harness !== point.harness) ||
             (op.model !== undefined && op.model !== point.model);
-          // Effort only affects the next launch, so it does not make finished work outdated.
           const effortChanged = op.effort !== undefined && op.effort !== point.effort;
           if (!changed && !effortChanged && (title === undefined || title === point.title)) break;
           const invalidate = changed && point.status === 'done';

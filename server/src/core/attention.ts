@@ -1,6 +1,7 @@
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { GoalGraphSnapshot, Point } from '../../../shared/types.ts';
-import { getReadyPoints, questionId } from './graph.ts';
+import { archivedTaskIds } from '../../../shared/types.ts';
+import { getReadyPoints } from './graph.ts';
 
 export type AttentionReason = 'needs_human' | 'failed' | 'done' | 'idle' | 'changed';
 type Phase = 'active' | 'done' | 'idle';
@@ -28,16 +29,18 @@ export function assessGoal(
   const resumingIds = new Set(graph.resumingPointIds);
   const runs = (point: Point) => runsByPoint[point.id] ?? [];
 
-  const gates = points.filter(p => isActiveHumanGate(p, byId, edges));
-  const failed = points.filter(p => p.status === 'failed' && !resumingIds.has(p.id));
+  const archived = archivedTaskIds(graph.tasks);
+  const active = points.filter(p => !archived.has(p.taskId));
+  const gates = points.filter(p => isActiveHumanGate(p, byId, edges, archived));
+  const failed = active.filter(p => p.status === 'failed' && !resumingIds.has(p.id));
   // A Point can be done while its process is still exiting.
   const running = points.filter(p => p.status === 'running' || runs(p).some(r => live.has(r.id)));
   const resuming = points.filter(p => resumingIds.has(p.id));
-  const doneCount = points.filter(p => p.status === 'done').length;
+  const doneCount = active.filter(p => p.status === 'done').length;
 
   const phase: Phase = running.length || resuming.length ? 'active'
-    : points.length && doneCount === points.length ? 'done' : 'idle';
-  const gateItems = gates.map(p => `${p.id}@${questionId(p)}`);
+    : active.length && doneCount === active.length ? 'done' : 'idle';
+  const gateItems = gates.map(p => `${p.id}@${p.questionId!}`);
   // Runs are newest first. After a crash lastRunId can still name the run before the interrupted one.
   const failedItems = failed.map(p => `${p.id}@${runs(p)[0]?.id ?? ''}`);
   const items = [...gateItems, ...failedItems];
@@ -55,9 +58,9 @@ export function assessGoal(
   return {
     reason, cursor, phase,
     goal: { id: goal.id, title: goal.title, cwd: goal.cwd, remote: goal.remote, autoAdvance: goal.autoAdvance },
-    progress: { done: doneCount, total: points.length },
+    progress: { done: doneCount, total: active.length },
     needsHuman: gates.map(p => ({
-      ...brief(p), questionId: questionId(p),
+      ...brief(p), questionId: p.questionId!,
       question: p.pendingQuestion?.question || p.prompt, options: p.pendingQuestion?.options ?? [],
       // Set when earlier work changed after the person had decided.
       previousAnswer: p.pendingQuestion?.answer ?? null, askedAgain: p.pendingQuestion?.answeredAt ? p.staleReason : null,
@@ -69,8 +72,8 @@ export function assessGoal(
       ...brief(p), harness: p.harness, startedAt: runs(p).find(r => live.has(r.id))?.startedAt ?? null,
     })),
     resuming: resuming.map(brief),
-    stale: points.filter(p => p.status === 'stale').map(p => ({ ...brief(p), reason: p.staleReason })),
-    ready: getReadyPoints(points, edges).map(brief),
+    stale: active.filter(p => p.status === 'stale').map(p => ({ ...brief(p), reason: p.staleReason })),
+    ready: getReadyPoints(points, edges).filter(p => !archived.has(p.taskId)).map(brief),
     // Reported earlier and settled since, for example answered in the web UI.
     resolved: [...new Set(gone.map(item => item.split('@')[0]))].filter(id => !open.has(id)).map(id => {
       const point = byId.get(id);

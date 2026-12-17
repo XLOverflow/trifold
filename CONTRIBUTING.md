@@ -22,15 +22,16 @@ Open [the local UI](http://127.0.0.1:14319). The last command uses a disposable 
 2. Read the [engineering contract](./AGENTS.md). Keep the server, shared code, CLI and tests on the Node standard library. Frontend dependencies belong under `web/` in the source tree.
 3. Add a regression test for behavior changes. Keep test data synthetic and isolated. The regular test suite does not require paid model calls. The [live cache benchmark](./docs/agent-playbook.md#14-kv-cache-comparison) does.
 4. Add user-visible changes to `Unreleased` in the [changelog](./CHANGELOG.md). Update both READMEs when changing onboarding and the [playbook](./docs/agent-playbook.md) when changing agent contracts.
-5. Run the checks:
+5. Run focused checks on Node 24. For example, for a change to the drawer and gates:
 
 ```bash
 npm run typecheck
-npm test
+node --experimental-strip-types --test tests/core.test.ts
 npm run build:web
-npm run verify:ui
-node --check bin/trifold.mjs
+npm run verify:ui -- --scenario "human gate" --scenario "answer with unfinished upstream"
 ```
+
+For launch or packaging changes also run `npm run test:pack`. For CLI changes check `node --check bin/trifold.mjs`.
 
 Set `CHROME_PATH` if the [browser gate](./docs/agent-playbook.md#browser-gate) cannot locate Chrome. A blocked check is not a pass.
 
@@ -48,7 +49,7 @@ Link the issue, explain what changes for users and list the checks you ran. Incl
 
 Never post credentials, private model IDs, local paths, raw sessions or database dumps. Keep lockfile URLs on the public npm registry.
 
-[CI](./.github/workflows/ci.yml) has one required job, `verify`. On Linux it runs the checks above, then the tests again on the oldest supported Node version, and looks for private references. It does not cover macOS or Windows, so say in the pull request if you tested on either.
+[CI](./.github/workflows/ci.yml) has one required job, `verify`. It requires six combinations of Node 22.18.0 and 24 on Linux, macOS and Windows. All run typecheck, CLI syntax, package acceptance and the web build. Linux and macOS run all non-package tests and browser scenarios; Windows runs the portable subsets listed in the workflow. Linux also checks for private references.
 
 ## Review and merging
 

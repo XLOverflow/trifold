@@ -6,21 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-17
+
 ### Changed
-- `POST /api/points/:id/answer` now returns `409` when the Point is not waiting for a decision, or when a planned gate still has unfinished inputs. Before, an answer could be recorded twice or on a Point that never asked.
-- A human gate now opens only when all its inputs are done. Before that a worker cannot be started on it (`409`), and it stays out of the Review list and badge, and shows as not due yet on the graph. Editing it no longer opens it early. A question from a worker still opens at once, and no longer disappears when its last input finishes or changes, or when the Goal background changes. If its inputs changed or are unfinished, answering without a rerun keeps the decision but marks the step stale, so later steps stay blocked.
-- When work before a decision changes, the decision is asked again with its previous answer, which can be kept in one click. Before, it became stale, could not be answered, and "rerun all stale" handed it to an AI worker. Only decisions made after the upgrade are asked again.
-- A step starts or resumes automatically, or starts through run-ready, only when everything before it is done, not only its direct inputs. Before, a step after a decision could start on the old decision while the reviewed work was being redone.
+- **Breaking change from #32:** `POST /api/points/:id/run` always returns 409 on `needs_human`, even with `refuseNeedsHuman: false` or `force: true`. Use `answer` instead. An answer to a closed or not-yet-due gate returns 409.
+- **Auto-advance can start paid work while a human decision is pending.** A human gate now blocks only its downstream Points. To hold an entire wave, link the gate to every entry Point or turn auto-advance off. A failed Point in an active Task still pauses automatic starts across the Goal.
+- Decision IDs now include the Task description. If the brief or inputs change during editing, the UI preserves the draft for the same question and requires confirmation against the updated context.
+- Choose the default harness for new Points and AI planning in Settings. Trifold starts with Codex and no longer silently substitutes another available harness. Existing bindings are unchanged. Set a default worker-spawn limit for new Goals without changing existing quotas.
+- Run [focused checks locally](./CONTRIBUTING.md#make-a-change). CI now targets Ubuntu, macOS and Windows on Node 22.18.0 and 24, including offline package installation and three browser sizes. Windows uses portable test and browser subsets. The [tag workflow](./CONTRIBUTING.md#release) checks the version and runs CI before building a draft GitHub Release. Publishing the release submits the same tarball to npm for separate approval with 2FA.
 
 ### Added
-- Goals with auto-advance on recover by themselves: after a rate limit, an overloaded service, a dropped connection, the new 2-hour run time limit (`TRIFOLD_RUN_TIMEOUT_MS`) or a server exit, Codex, AGY and Claude Code Points resume their own session, at most twice in a row. **A server start now checks these Goals and can start billable work.** See [unattended recovery](./docs/agent-playbook.md#unattended-recovery).
-- Pushing a version tag builds a draft GitHub release. Publishing it submits the same file to npm for approval.
-- A Point can store its own reasoning effort, so automatic runs no longer always use the default. Set it in the drawer, with `trifold edit <pointId> --effort <level>` or through the API ([#29](https://github.com/liubf21/trifold/issues/29)).
-- Added `trifold delete`, which shows what would be lost first, and `trifold settings` for the default models and effort ([#29](https://github.com/liubf21/trifold/issues/29)).
-- Added `trifold create-goal`, `apply`, `edit`, `unlink`, `move` and `fork` to build and change a graph from a conversation ([#29](https://github.com/liubf21/trifold/issues/29)).
-- Added `trifold run`, `run-ready`, `auto` and `stop`. Commands that use quota show what would start, and start it only with `--yes` ([#29](https://github.com/liubf21/trifold/issues/29)).
-- Added `trifold answer`, which names the question it answers, so a late answer cannot land on a newer question ([#29](https://github.com/liubf21/trifold/issues/29)).
-- Added `trifold status` and `trifold wait`, so an agent or a script learns when a Goal needs a decision, failed, finished or stopped, without polling ([#29](https://github.com/liubf21/trifold/issues/29)).
+- **A server restart can start paid work** for Goals with auto-advance enabled. Codex, AGY and Claude Code can [resume their session](./docs/agent-playbook.md#unattended-recovery) up to twice after a temporary failure, the two-hour time limit or interruption. Archived Tasks and manually stopped Points are excluded.
+- [Operate Goals from the CLI](./docs/agent-playbook.md#1-operator-workflow): create and edit graphs, preview runs and deletions, control dispatch, inspect settings and answer the current question by ID. `wait` distinguishes idle from done and exits 124 on timeout. Workers keep the same six MCP tools.
+- Archive and restore Tasks in the UI or with `archive-task` and `restore-task`. Archived Tasks leave planning and ready waves without stopping live Runs or losing history. Unfinished inputs still block their consumers. Worker questions and reopened decisions remain visible when due in `status` and `wait` after archival.
+- Set a reasoning effort per Point for manual and automatic runs on supported harnesses. A one-run override takes precedence.
+- See live work, failures and human decisions across unarchived Goals in the global inbox. Cards, lists and the drawer show the latest activity, elapsed time and a quiet-time indicator after a minute without events.
+- Inspect [usage by Goal, Task and Point](./docs/agent-playbook.md#read-the-ledger), including reported costs, token-weighted cache hit rates and actual launch strategies. Missing measurements stay unknown rather than counting as zero.
+- Manual local starts and answer-and-rerun now warn about live work in the same directory or Git merge, rebase and index-lock markers. Confirm the conflict before retrying with `--force`.
+
+### Fixed
+- Reuse native sessions across a continuous chain of completed appends instead of starting fresh just because earlier Points retain the same session ID. Competing branches and unfinished owners still prevent inheritance.
+- Saving a worker decision after inputs changed retains the answer but marks the Point stale, blocking downstream work. An outdated question ID still returns 409. A human-only decision made after upgrade reopens for confirmation if its inputs change. Waves and automatic resumes check the whole upstream chain.
+- Reject premature or replayed decisions and prevent a direct run from bypassing a human gate. Planned gates wait for their inputs before requesting a decision.
+- Save edited Point instructions before running. A failed save keeps the draft and cancels the launch. Completed Points no longer show a stale Stop button.
+- Keep plan previews tied to their original Goal, refresh the Goal list without a page reload, and warn before running with unfinished inputs. The new Goal form requires a working directory.
+- Explain Claude Code's macOS-only workspace sandbox on Linux and Windows and detect the native Windows executable.
 
 ## [0.9.1] - 2026-12-16
 
