@@ -33,6 +33,8 @@ test('Windows detects native Claude Code rather than a POSIX shim and respects t
   process.env = { PATH: dir };
   for (const name of ['claude', 'claude.exe']) writeFileSync(join(dir, name), '', { mode: 0o755 });
   assert.equal(resolveClaudeBin(), join(dir, 'claude.exe'));
-  process.env.TRIFOLD_CLAUDE_BIN = process.execPath;
-  assert.equal(resolveClaudeBin(), process.execPath);
+  const explicit = join(dir, 'custom.exe');
+  writeFileSync(explicit, '', { mode: 0o755 });
+  process.env.TRIFOLD_CLAUDE_BIN = explicit;
+  assert.equal(resolveClaudeBin(), explicit);
 });
