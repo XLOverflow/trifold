@@ -2085,6 +2085,75 @@ function createPageChecks(fixture, width, height) {
     } finally { window.confirm = confirm; }
   });
 
+  scenarios.set('cross-task return badges', async () => {
+    const jsonPost = (url, body) => fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }).then(r => r.json());
+    const { goal } = await jsonPost('/api/goals', { title: 'Return badge check', cwd: '/workspace/return-badges' });
+    try {
+      const { tasks: [t0] } = await (await fetch(`/api/goals/${goal.id}/graph`)).json();
+      const { task: t1 } = await jsonPost(`/api/goals/${goal.id}/tasks`, { title: 'Follow-up' });
+      const mk = (taskId, title) => jsonPost(`/api/goals/${goal.id}/points`, { taskId, title, prompt: 'x' }).then(r => r.point);
+      const link = (fromPointId, toPointId) => jsonPost(`/api/goals/${goal.id}/edges`, { fromPointId, toPointId });
+      const a0 = await mk(t0.id, 'A0 root');
+      const a1 = await mk(t0.id, 'A1 row');
+      const a01 = await mk(t0.id, 'A0 step 1');
+      const a02 = await mk(t0.id, 'A0 step 2');
+      const b0 = await mk(t1.id, 'B0 root');
+      const b1 = await mk(t1.id, 'B1 step 1');
+      await link(a0.id, a01.id);
+      await link(a01.id, a02.id);
+      await link(b0.id, b1.id);
+      // Cross-Task returns: multi-input select on B0, multi-output select on A0_2, consecutive-row A0/A1 badges.
+      await link(a02.id, b0.id);
+      await link(a02.id, b1.id);
+      await link(a0.id, b0.id);
+      await link(b1.id, a1.id);
+
+      await openSidebar();
+      await click(nav + ' button', 'Return badge check');
+      await audit('return badges shown', () => cards() === 6 && all('.tf-return-badge').length >= 5);
+      await closeSidebar();
+
+      const badges = all('.tf-return-badge').map(el => ({ el, r: el.getBoundingClientRect() }));
+      const cardRects = all('.tf-node-card').map(el => el.getBoundingClientRect());
+      for (let i = 0; i < badges.length; i++) {
+        const a = badges[i].r;
+        for (let j = i + 1; j < badges.length; j++) {
+          const b = badges[j].r;
+          const overlap = a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+          check(!overlap, `return badges overlap: "${badges[i].el.textContent}" vs "${badges[j].el.textContent}"`);
+        }
+        for (const c of cardRects) {
+          const overlap = a.left < c.right - 1 && a.right > c.left + 1 && a.top < c.bottom - 1 && a.bottom > c.top + 1;
+          check(!overlap, `return badge overlaps a card: "${badges[i].el.textContent}"`);
+        }
+      }
+      check(all('.tf-canvas-viewport svg').every(s => s.style.zIndex !== '4'), 'return overlay arc should be hidden at rest');
+
+      const a1Badge = find('button.tf-return-badge', 'B1 step 1');
+      check(!!a1Badge, 'missing A1 incoming return badge button');
+      check(all('select.tf-return-badge').length === 2, 'expected multi-input and multi-output return badge selects');
+      a1Badge?.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      a1Badge?.dispatchEvent(new FocusEvent('focus', { bubbles: false }));
+      await wait(() => all('.tf-canvas-viewport svg').some(s => s.style.zIndex === '4' && s.querySelector('path[stroke-dasharray]')),
+        'hover/focus should draw return overlay arc');
+      await click('button.tf-return-badge', 'B1 step 1');
+      await audit('badge click opens upstream', () => drawerShows(b1));
+      await closeDrawer();
+    } finally {
+      await openSidebar();
+      await click(nav + ' button', 'Portfolio risk review');
+      await wait(() => cards() === fixture.count, 'restored fixture goal');
+      await fetch(`/api/goals/${encodeURIComponent(goal.id)}`, { method: 'DELETE' });
+      await wait(
+        () => !$(`.tf-sidebar button[title="Return badge check"]`) && cards() === fixture.count,
+        'removed temporary return-badge goal from sidebar',
+      );
+      await closeSidebar();
+    }
+  });
+
   scenarios.set('global inbox', async () => {
     const checkJumpedCardVisible = async (title) => {
       await wait(() => !$('.tf-canvas-viewport > div')?.getAnimations()
