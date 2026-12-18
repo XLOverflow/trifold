@@ -44,15 +44,20 @@ import {
   runningRunId,
 } from '../lib/layout.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
-import { inReach, shows, touches, zoomAt, hold, nearest, reveal, type ViewportTransform } from '../lib/viewport.ts';
+import { inReach, shows, touches, zoomAt, hold, nearest, reveal, revealWithInput, type ViewportTransform } from '../lib/viewport.ts';
 import { pointPreview } from './MarkdownView.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { StatusLabel } from './StatusIcon.tsx';
 
+export interface SavedViewport extends ViewportTransform {
+  paneLeft?: number;
+  paneTop?: number;
+}
+
 interface GraphCanvasProps {
   goalId: string;
   harnesses?: HarnessStatus[];
-  viewports: React.RefObject<Map<string, ViewportTransform>>;
+  viewports: React.RefObject<Map<string, SavedViewport>>;
   pointsById: Map<string, Point>;
   archivedInputs: Map<string, Point[]>;
   onArchiveTask: (id: string) => void;
@@ -93,6 +98,7 @@ const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.8;
 const READABLE_MIN_SCALE = 0.85;
 const OPEN_WHOLE_SCALE = 0.6;
+const splitView = matchMedia('(width >= 780px)');
 
 interface CrossTaskReturnItem {
   edgeId: string;
@@ -371,7 +377,9 @@ export function GraphCanvas({
   // Apply viewport transforms directly to the DOM so pan/zoom/resize never re-render every card.
   const applyTransform = useCallback((next: ViewportTransform) => {
     viewRef.current = next;
-    viewports.current.set(goalId, detour.current?.view === next ? detour.current.home : next);
+    const cached = detour.current?.view === next ? detour.current.home : next;
+    const rect = paneRectRef.current;
+    viewports.current.set(goalId, rect ? { ...cached, paneLeft: rect.left, paneTop: rect.top } : cached);
     const world = worldRef.current;
     if (world) {
       world.style.transform = toCss(next);
@@ -425,14 +433,22 @@ export function GraphCanvas({
       return;
     }
     const saved = viewports.current.get(goalId);
-    // The pane may have changed while another view was open.
-    if (saved && !saved.whole) updateTransform(saved);
-    else fitView(saved ? 'overview' : 'readable');
+    // The pane may have shifted (e.g. sidebar or viewbar wrapped) while another view was open.
+    if (saved && !saved.whole) {
+      const rect = containerRef.current?.getBoundingClientRect();
+      const { paneLeft, paneTop, ...view } = saved;
+      const moved = rect?.width && paneLeft !== undefined && paneTop !== undefined
+        ? hold(view, { left: paneLeft, top: paneTop }, rect)
+        : view;
+      const restored = rect?.width && moved !== view ? inReach(moved, worldSize.current, rect) : moved;
+      if (rect?.width) paneRectRef.current = rect;
+      updateTransform(restored);
+    } else fitView(saved ? 'overview' : 'readable');
   }, [goalId, empty, viewports, applyTransform, updateTransform, fitView]);
 
   const settled = useRef<{
-    pane: DOMRect; layout: typeof layout; selected: string | null; beside: boolean; wide: boolean;
-    view: ViewportTransform; pushed: number;
+    pane: DOMRect; layout: typeof layout; selected: string | null; beside: boolean;
+    view: ViewportTransform; pushed: number; covered: boolean;
   } | null>(null);
 
   // Opening a panel, resizing the window or adding a card must not move what the reader is looking at.
@@ -444,9 +460,7 @@ export function GraphCanvas({
     paneRectRef.current = pane;
     if (view === UNFITTED_VIEW) return;
     const last = settled.current;
-    // The same breakpoints as trifold.css: below 1080px the panel covers the canvas, from 1440px the sidebar is docked.
-    const beside = matchMedia('(width >= 1080px)').matches;
-    const wide = matchMedia('(width >= 1440px)').matches;
+    const beside = splitView.matches;
     // A card deleted elsewhere stays in selectedPointId, but its panel is gone.
     const node = selectedPointId ? layout.nodesById.get(selectedPointId) : undefined;
     const selectedId = node?.point.id ?? null;
@@ -462,28 +476,42 @@ export function GraphCanvas({
       last ? hold(v, last.pane, pane, anchor, anchor && layout.nodesById.get(anchor.point.id)) : v;
 
     // A sidebar that appears would cover the first column. Push the graph clear of it, and take exactly that push
-    // back when a shrinking window removes the sidebar again, unless the reader has moved the graph since.
+    // back when the sidebar leaves the layout, unless the reader has moved the graph since.
+    const selected = beside ? node : undefined;
+    const restore = detour.current?.view === view && !(selectionChanged && last?.selected && selectedId)
+      ? detour.current.home : undefined;
     let push = 0;
     let pushed = last?.view === view ? last.pushed : 0;
+    let covered = last?.view === view ? last.covered : false;
     if (last && pane.left > last.pane.left) {
-      const edge = (CANVAS_PAD + LANE_PADDING_X) * view.scale;
-      if (view.x + edge >= 0 && held(view).x + edge < 0) pushed = push = view.x - held(view).x;
-    } else if (last?.wide && !wide) {
-      if (pane.left < last.pane.left) push = -pushed;
+      // On close, protect the original first column unless it was already off screen before collapse.
+      const origin = selected ? view : restore ?? view;
+      const edge = (CANVAS_PAD + LANE_PADDING_X) * origin.scale;
+      if (!covered && origin.x + edge >= 0 && held(origin).x + edge < 0) pushed = push = origin.x - held(origin).x;
+      covered = false;
+    } else if (last && pane.left === 0 && last.pane.left > 0) {
+      const origin = restore ?? view;
+      covered = origin.x + (CANVAS_PAD + LANE_PADDING_X) * origin.scale < 0;
+      push = -pushed;
       pushed = 0;
     }
     const moved = (v: ViewportTransform) => (push ? { ...held(v), x: held(v).x + push } : held(v));
     // Closing the panel undoes the detour. Panning by hand or moving on to another card makes it permanent.
     const shown = moved(view);
-    let home = detour.current?.view === view && !(selectionChanged && last?.selected && selectedId)
-      ? moved(detour.current.home) : undefined;
-    const selected = beside ? node : undefined;
+    let home = restore && moved(restore);
     let next = shown;
     if (!selected) {
       next = home ?? shown;
       home = undefined;
     } else if (selectionChanged || wasVisible || !last?.beside) {
-      next = reveal(shown, selected, pane);
+      if (last && !last.selected && !view.whole) {
+        const inputs = layout.edges
+          .filter(({ edge }) => edge.toPointId === selectedId)
+          .map(({ edge }) => layout.nodesById.get(edge.fromPointId)!);
+        next = revealWithInput(shown, selected, pane, inputs);
+      } else {
+        next = reveal(shown, selected, pane);
+      }
       if (next !== shown) home ??= shown;
     }
     // Whoever asked for the whole graph keeps seeing it while panels open and close and Points come and go.
@@ -493,11 +521,11 @@ export function GraphCanvas({
     }
     // The first Points of an empty Goal.
     if (last && !last.layout.nodes.length && layout.nodes.length) next = fitFor('readable', pane);
-    // Whatever the reader was looking at may be gone, for example with an archived Task.
-    if (last && layout !== last.layout) next = inReach(next, layout, pane);
+    // Whatever the reader was looking at may be gone, for example with an archived Task or returning sidebar.
+    if (last && (layout !== last.layout || pane.left !== last.pane.left)) next = inReach(next, layout, pane);
     detour.current = home ? { view: next, home } : null;
-    settled.current = { pane, layout, selected: selectedId, beside, wide, view: next, pushed };
-    viewports.current.set(goalId, home ?? next);
+    settled.current = { pane, layout, selected: selectedId, beside, view: next, pushed, covered };
+    viewports.current.set(goalId, { ...(home ?? next), paneLeft: pane.left, paneTop: pane.top });
     if (next === view) return;
     cancelAnimations();
     applyTransform(next);
@@ -542,11 +570,10 @@ export function GraphCanvas({
     const observer = new ResizeObserver(settleNow);
     observer.observe(el);
     // Crossing this can leave the pane exactly as large as it was.
-    const beside = matchMedia('(width >= 1080px)');
-    beside.addEventListener('change', settleNow);
+    splitView.addEventListener('change', settleNow);
     return () => {
       observer.disconnect();
-      beside.removeEventListener('change', settleNow);
+      splitView.removeEventListener('change', settleNow);
     };
   }, [settle]);
 
