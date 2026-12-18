@@ -2,14 +2,15 @@ import { HarnessIcon } from './HarnessIcon.tsx';
 import { ArchiveTaskButton, ArchivedInputBadge } from './TaskArchive.tsx';
 import { language, tr } from '../lib/i18n.ts';
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from 'react';
-import { flushSync } from 'react-dom';
 import {
   BookOpen,
   ChevronRight,
@@ -28,9 +29,12 @@ import type {
   Task,
 } from '../../../shared/types.ts';
 import {
+  BADGE_CLEARANCE,
   CANVAS_PAD,
+  LANE_HEADER_HEIGHT,
   LANE_PADDING_X,
   computeFocusLineage,
+  type FocusLineage,
   computeGraphLayout,
   getHarnessShortName,
   pointModel,
@@ -40,15 +44,20 @@ import {
   runningRunId,
 } from '../lib/layout.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
-import { inReach, shows, touches, zoomAt, hold, nearest, reveal, type ViewportTransform } from '../lib/viewport.ts';
+import { inReach, shows, touches, zoomAt, hold, nearest, reveal, revealWithInput, type ViewportTransform } from '../lib/viewport.ts';
 import { pointPreview } from './MarkdownView.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { StatusLabel } from './StatusIcon.tsx';
 
+export interface SavedViewport extends ViewportTransform {
+  paneLeft?: number;
+  paneTop?: number;
+}
+
 interface GraphCanvasProps {
   goalId: string;
   harnesses?: HarnessStatus[];
-  viewports: React.RefObject<Map<string, ViewportTransform>>;
+  viewports: React.RefObject<Map<string, SavedViewport>>;
   pointsById: Map<string, Point>;
   archivedInputs: Map<string, Point[]>;
   onArchiveTask: (id: string) => void;
@@ -74,7 +83,9 @@ function dotStep(scale: number) {
 
 function dots({ x, y, scale }: ViewportTransform) {
   const step = dotStep(scale);
-  return { backgroundSize: `${step}px ${step}px`, backgroundPosition: `${x - step / 2}px ${y - step / 2}px` };
+  const ox = (((x - step / 2) % step) + step) % step - step;
+  const oy = (((y - step / 2) % step) + step) % step - step;
+  return { backgroundSize: `${step}px ${step}px`, transform: `translate(${ox}px, ${oy}px)` };
 }
 const DOT_STEP = 28;
 
@@ -87,6 +98,115 @@ const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.8;
 const READABLE_MIN_SCALE = 0.85;
 const OPEN_WHOLE_SCALE = 0.6;
+const splitView = matchMedia('(width >= 780px)');
+
+interface CrossTaskReturnItem {
+  edgeId: string;
+  point: Point;
+  taskTitle: string;
+  above: boolean;
+}
+
+function CrossTaskReturnBadge({
+  direction,
+  items,
+  active,
+  dimmed,
+  alignRight = false,
+  onSelect,
+  onHover,
+}: {
+  direction: 'in' | 'out';
+  items: CrossTaskReturnItem[];
+  active: boolean;
+  dimmed: boolean;
+  alignRight?: boolean;
+  onSelect: (id: string) => void;
+  onHover: (hovering: boolean) => void;
+}) {
+  const arrowFor = (above: boolean) =>
+    direction === 'in' ? (above ? '↙' : '↖') : (above ? '↗' : '↘');
+  const formatItem = (item: CrossTaskReturnItem) =>
+    direction === 'in'
+      ? tr('来自 {0} · {1}', item.taskTitle, item.point.title)
+      : tr('前往 {0} · {1}', item.taskTitle, item.point.title);
+  const style = alignRight ? { marginLeft: 'auto' } : undefined;
+
+  if (items.length === 1) {
+    const item = items[0]!;
+    const label = formatItem(item);
+    return (
+      <button
+        type="button"
+        className="tf-badge tf-return-badge"
+        data-active={active ? 'true' : 'false'}
+        data-dimmed={dimmed ? 'true' : 'false'}
+        style={style}
+        title={label}
+        aria-label={label}
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelect(item.point.id);
+        }}
+        onMouseEnter={() => onHover(true)}
+        onMouseLeave={() => onHover(false)}
+        onFocus={() => onHover(true)}
+        onBlur={() => onHover(false)}
+      >
+        <span aria-hidden="true">{arrowFor(item.above)}</span>
+        <span className="tf-clamp-1">{label}</span>
+      </button>
+    );
+  }
+
+  const allAbove = items.every((i) => i.above);
+  const summary = direction === 'in'
+    ? tr('跨任务上游 · {0}', items.length)
+    : tr('跨任务下游 · {0}', items.length);
+  return (
+    <select
+      className="tf-badge tf-return-badge"
+      data-active={active ? 'true' : 'false'}
+      data-dimmed={dimmed ? 'true' : 'false'}
+      style={style}
+      title={summary}
+      aria-label={summary}
+      value=""
+      onClick={(e) => e.stopPropagation()}
+      onChange={(e) => e.target.value && onSelect(e.target.value)}
+      onMouseEnter={() => onHover(true)}
+      onMouseLeave={() => onHover(false)}
+      onFocus={() => onHover(true)}
+      onBlur={() => onHover(false)}
+    >
+      <option value="" disabled>{`${arrowFor(allAbove)} ${summary}`}</option>
+      {items.map((item) => (
+        <option key={item.edgeId} value={item.point.id}>
+          {formatItem(item)}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+function edgeHighlightStyle(
+  edge: Edge,
+  focusLineage: FocusLineage | null,
+  isHoverFocus: boolean,
+): { stroke: string; marker: string; opacity: number } | null {
+  if (!focusLineage || !focusLineage.highlightedEdgeIds.has(edge.id)) return null;
+  if (focusLineage.readEdgeIds.has(edge.id)) {
+    return { stroke: 'var(--color-link)', marker: 'url(#tf-arrow-xread)', opacity: 0.96 };
+  }
+  const isBlastEdge =
+    (edge.fromPointId === focusLineage.activeId ||
+      focusLineage.downstreamBlastIds.has(edge.fromPointId)) &&
+    focusLineage.downstreamBlastIds.has(edge.toPointId);
+  if (isHoverFocus && isBlastEdge) {
+    return { stroke: 'var(--color-stale)', marker: 'url(#tf-arrow-blast)', opacity: 0.95 };
+  }
+  return { stroke: 'var(--color-accent)', marker: 'url(#tf-arrow-ink)', opacity: 1 };
+}
 
 export function GraphCanvas({
   goalId,
@@ -109,8 +229,12 @@ export function GraphCanvas({
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const worldRef = useRef<HTMLDivElement | null>(null);
-  const [transform, setTransform] = useState(UNFITTED_VIEW);
-  const [panning, setPanning] = useState(false);
+  const dotsRef = useRef<HTMLDivElement | null>(null);
+  const zoomRef = useRef<HTMLSpanElement | null>(null);
+  const viewRef = useRef<ViewportTransform>(UNFITTED_VIEW);
+  const paneRectRef = useRef<DOMRect | null>(null);
+  const animsRef = useRef<Animation[]>([]);
+  const [fitted, setFitted] = useState(false);
   const panStartRef = useRef<{
     pointerId: number;
     clientX: number;
@@ -122,9 +246,24 @@ export function GraphCanvas({
   // Coming back to a fitted graph is not picking a task again.
   const lastFocusedTaskRef = useRef<string | null>(viewports.current.get(goalId)?.whole ? focusedTaskId ?? null : null);
 
+  const empty = points.length === 0 && tasks.length === 0;
+
   const layout = useMemo(
     () => computeGraphLayout(tasks, points, edges, crossReads, archivedInputs),
     [tasks, points, edges, crossReads, archivedInputs, language()],
+  );
+
+  const previews = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const { point } of layout.nodes) {
+      map.set(point.id, pointPreview(point, runsByPoint[point.id]?.[0]));
+    }
+    return map;
+  }, [layout.nodes, runsByPoint]);
+
+  const harnessesByKind = useMemo(
+    () => new Map(harnesses?.map((h) => [h.kind, h])),
+    [harnesses],
   );
 
   // Map callerPointId -> count of distinct target points read
@@ -153,6 +292,39 @@ export function GraphCanvas({
       layout.unlinkedCrossReadArcs,
     );
   }, [activePointId, layout.edges, layout.unlinkedCrossReadArcs]);
+
+  const crossTaskReturns = useMemo(() => {
+    const laneTitles = new Map(layout.lanes.map((l) => [l.taskId, l.title]));
+    const inputs = new Map<string, CrossTaskReturnItem[]>();
+    const outputs = new Map<string, CrossTaskReturnItem[]>();
+    for (const le of layout.edges) {
+      if (!le.crossTaskReturn) continue;
+      const from = layout.nodesById.get(le.edge.fromPointId);
+      const to = layout.nodesById.get(le.edge.toPointId);
+      if (!from || !to) continue;
+      const fromAbove = from.y <= to.y;
+      const inItem: CrossTaskReturnItem = {
+        edgeId: le.edge.id,
+        point: from.point,
+        taskTitle: laneTitles.get(from.taskId) ?? '',
+        above: fromAbove,
+      };
+      const inList = inputs.get(to.point.id);
+      if (inList) inList.push(inItem);
+      else inputs.set(to.point.id, [inItem]);
+
+      const outItem: CrossTaskReturnItem = {
+        edgeId: le.edge.id,
+        point: to.point,
+        taskTitle: laneTitles.get(to.taskId) ?? '',
+        above: !fromAbove,
+      };
+      const outList = outputs.get(from.point.id);
+      if (outList) outList.push(outItem);
+      else outputs.set(from.point.id, [outItem]);
+    }
+    return { inputs, outputs };
+  }, [layout.edges, layout.lanes, layout.nodesById]);
 
   const fitFor = useCallback(
     (mode: 'readable' | 'overview', rect: DOMRect): ViewportTransform => {
@@ -194,12 +366,59 @@ export function GraphCanvas({
   // A trackpad keeps sending wheel events after the fingers lift. They belong to the old view.
   const lastWheel = useRef(0);
   const ignoreWheel = useRef(false);
+  // A pan made only to uncover the selected card, and where the reader was before it.
+  const detour = useRef<{ view: ViewportTransform; home: ViewportTransform } | null>(null);
+  const cancelAnimations = useCallback(() => {
+    for (const anim of animsRef.current) anim.cancel();
+    animsRef.current = [];
+  }, []);
+  useEffect(() => cancelAnimations, [cancelAnimations]);
+
+  // Apply viewport transforms directly to the DOM so pan/zoom/resize never re-render every card.
+  const applyTransform = useCallback((next: ViewportTransform) => {
+    viewRef.current = next;
+    const cached = detour.current?.view === next ? detour.current.home : next;
+    const rect = paneRectRef.current;
+    viewports.current.set(goalId, rect ? { ...cached, paneLeft: rect.left, paneTop: rect.top } : cached);
+    const world = worldRef.current;
+    if (world) {
+      world.style.transform = toCss(next);
+      const far = String(next.scale < 0.8);
+      if (world.dataset.far !== far) world.dataset.far = far;
+      const tiny = String(next.scale < 0.5);
+      if (world.dataset.tiny !== tiny) world.dataset.tiny = tiny;
+    }
+    const dotsEl = dotsRef.current;
+    if (dotsEl) {
+      const bg = dots(next);
+      if (dotsEl.style.backgroundSize !== bg.backgroundSize) dotsEl.style.backgroundSize = bg.backgroundSize;
+      dotsEl.style.transform = bg.transform;
+    }
+    const zoomEl = zoomRef.current;
+    if (zoomEl) {
+      const text = `${Math.round(next.scale * 100)}%`;
+      if (zoomEl.textContent !== text) zoomEl.textContent = text;
+    }
+  }, [goalId, viewports]);
+
+  const updateTransform = useCallback((
+    nextOrFn: ViewportTransform | ((prev: ViewportTransform) => ViewportTransform),
+  ) => {
+    const prev = viewRef.current;
+    const next = typeof nextOrFn === 'function' ? nextOrFn(prev) : nextOrFn;
+    if (next === prev) return;
+    applyTransform(next);
+    if (prev === UNFITTED_VIEW) setFitted(true);
+  }, [applyTransform]);
+
   const fitView = useCallback((mode: 'readable' | 'overview' = 'readable') => {
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect?.width || !rect.height) return;
+    paneRectRef.current = rect;
     ignoreWheel.current = true;
-    setTransform(fitFor(mode, rect));
-  }, [fitFor]);
+    cancelAnimations();
+    updateTransform(fitFor(mode, rect));
+  }, [fitFor, cancelAnimations, updateTransform]);
 
   const worldSize = useRef(layout);
   worldSize.current = layout;
@@ -208,35 +427,40 @@ export function GraphCanvas({
 
   // The canvas remounts on Goal switches. Restore before paint, fitting only on first visit.
   useLayoutEffect(() => {
-    if (transform !== UNFITTED_VIEW) {
-      viewports.current.set(goalId, detour.current?.view === transform ? detour.current.home : transform);
+    if (empty) return;
+    if (viewRef.current !== UNFITTED_VIEW) {
+      applyTransform(viewRef.current);
       return;
     }
     const saved = viewports.current.get(goalId);
-    // The pane may have changed while another view was open.
-    if (saved && !saved.whole) setTransform(saved);
-    else fitView(saved ? 'overview' : 'readable');
-  }, [goalId, viewports, transform, fitView]);
+    // The pane may have shifted (e.g. sidebar or viewbar wrapped) while another view was open.
+    if (saved && !saved.whole) {
+      const rect = containerRef.current?.getBoundingClientRect();
+      const { paneLeft, paneTop, ...view } = saved;
+      const moved = rect?.width && paneLeft !== undefined && paneTop !== undefined
+        ? hold(view, { left: paneLeft, top: paneTop }, rect)
+        : view;
+      const restored = rect?.width && moved !== view ? inReach(moved, worldSize.current, rect) : moved;
+      if (rect?.width) paneRectRef.current = rect;
+      updateTransform(restored);
+    } else fitView(saved ? 'overview' : 'readable');
+  }, [goalId, empty, viewports, applyTransform, updateTransform, fitView]);
 
-  const viewRef = useRef(transform);
-  viewRef.current = transform;
-  // A pan made only to uncover the selected card, and where the reader was before it.
-  const detour = useRef<{ view: ViewportTransform; home: ViewportTransform } | null>(null);
   const settled = useRef<{
-    pane: DOMRect; layout: typeof layout; selected: string | null; beside: boolean; wide: boolean;
-    view: ViewportTransform; pushed: number;
+    pane: DOMRect; layout: typeof layout; selected: string | null; beside: boolean;
+    view: ViewportTransform; pushed: number; covered: boolean;
   } | null>(null);
 
   // Opening a panel, resizing the window or adding a card must not move what the reader is looking at.
-  const settle = useCallback(() => {
+  const settle = useCallback((animate = true) => {
     const el = containerRef.current;
     const pane = el?.getBoundingClientRect();
     const view = viewRef.current;
-    if (!el || !pane?.width || view === UNFITTED_VIEW) return;
+    if (!el || !pane?.width) return;
+    paneRectRef.current = pane;
+    if (view === UNFITTED_VIEW) return;
     const last = settled.current;
-    // The same breakpoints as trifold.css: below 1080px the panel covers the canvas, from 1440px the sidebar is docked.
-    const beside = matchMedia('(width >= 1080px)').matches;
-    const wide = matchMedia('(width >= 1440px)').matches;
+    const beside = splitView.matches;
     // A card deleted elsewhere stays in selectedPointId, but its panel is gone.
     const node = selectedPointId ? layout.nodesById.get(selectedPointId) : undefined;
     const selectedId = node?.point.id ?? null;
@@ -252,28 +476,42 @@ export function GraphCanvas({
       last ? hold(v, last.pane, pane, anchor, anchor && layout.nodesById.get(anchor.point.id)) : v;
 
     // A sidebar that appears would cover the first column. Push the graph clear of it, and take exactly that push
-    // back when a shrinking window removes the sidebar again, unless the reader has moved the graph since.
+    // back when the sidebar leaves the layout, unless the reader has moved the graph since.
+    const selected = beside ? node : undefined;
+    const restore = detour.current?.view === view && !(selectionChanged && last?.selected && selectedId)
+      ? detour.current.home : undefined;
     let push = 0;
     let pushed = last?.view === view ? last.pushed : 0;
+    let covered = last?.view === view ? last.covered : false;
     if (last && pane.left > last.pane.left) {
-      const edge = (CANVAS_PAD + LANE_PADDING_X) * view.scale;
-      if (view.x + edge >= 0 && held(view).x + edge < 0) pushed = push = view.x - held(view).x;
-    } else if (last?.wide && !wide) {
-      if (pane.left < last.pane.left) push = -pushed;
+      // On close, protect the original first column unless it was already off screen before collapse.
+      const origin = selected ? view : restore ?? view;
+      const edge = (CANVAS_PAD + LANE_PADDING_X) * origin.scale;
+      if (!covered && origin.x + edge >= 0 && held(origin).x + edge < 0) pushed = push = origin.x - held(origin).x;
+      covered = false;
+    } else if (last && pane.left === 0 && last.pane.left > 0) {
+      const origin = restore ?? view;
+      covered = origin.x + (CANVAS_PAD + LANE_PADDING_X) * origin.scale < 0;
+      push = -pushed;
       pushed = 0;
     }
     const moved = (v: ViewportTransform) => (push ? { ...held(v), x: held(v).x + push } : held(v));
     // Closing the panel undoes the detour. Panning by hand or moving on to another card makes it permanent.
     const shown = moved(view);
-    let home = detour.current?.view === view && !(selectionChanged && last?.selected && selectedId)
-      ? moved(detour.current.home) : undefined;
-    const selected = beside ? node : undefined;
+    let home = restore && moved(restore);
     let next = shown;
     if (!selected) {
       next = home ?? shown;
       home = undefined;
     } else if (selectionChanged || wasVisible || !last?.beside) {
-      next = reveal(shown, selected, pane);
+      if (last && !last.selected && !view.whole) {
+        const inputs = layout.edges
+          .filter(({ edge }) => edge.toPointId === selectedId)
+          .map(({ edge }) => layout.nodesById.get(edge.fromPointId)!);
+        next = revealWithInput(shown, selected, pane, inputs);
+      } else {
+        next = reveal(shown, selected, pane);
+      }
       if (next !== shown) home ??= shown;
     }
     // Whoever asked for the whole graph keeps seeing it while panels open and close and Points come and go.
@@ -283,26 +521,30 @@ export function GraphCanvas({
     }
     // The first Points of an empty Goal.
     if (last && !last.layout.nodes.length && layout.nodes.length) next = fitFor('readable', pane);
-    // Whatever the reader was looking at may be gone, for example with an archived Task.
-    if (last && layout !== last.layout) next = inReach(next, layout, pane);
+    // Whatever the reader was looking at may be gone, for example with an archived Task or returning sidebar.
+    if (last && (layout !== last.layout || pane.left !== last.pane.left)) next = inReach(next, layout, pane);
     detour.current = home ? { view: next, home } : null;
-    settled.current = { pane, layout, selected: selectedId, beside, wide, view: next, pushed };
-    viewports.current.set(goalId, home ?? next);
+    settled.current = { pane, layout, selected: selectedId, beside, view: next, pushed, covered };
+    viewports.current.set(goalId, { ...(home ?? next), paneLeft: pane.left, paneTop: pane.top });
     if (next === view) return;
-    setTransform(next);
-    if ((selectionChanged || next.scale !== view.scale) && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    cancelAnimations();
+    applyTransform(next);
+    if (animate && (selectionChanged || next.scale !== view.scale) && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
       const glide = { duration: 180, easing: 'ease-out' };
-      worldRef.current?.animate([{ transform: toCss(shown) }, { transform: toCss(next) }], glide);
-      el.animate([dots(shown), dots(next)], glide);
+      const worldAnim = worldRef.current?.animate([{ transform: toCss(shown) }, { transform: toCss(next) }], glide);
+      const dotsAnim = dotsRef.current?.animate([dots(shown), dots(next)], glide);
+      if (worldAnim) animsRef.current.push(worldAnim);
+      if (dotsAnim) animsRef.current.push(dotsAnim);
     }
-  }, [goalId, viewports, layout, selectedPointId, fitFor]);
+  }, [goalId, viewports, layout, selectedPointId, fitFor, cancelAnimations, applyTransform]);
 
   // Tab makes the browser scroll this clipped box to the focused card. Keep one source of truth for the position.
   const absorbScroll = () => {
     const el = containerRef.current;
     if (!el || (!el.scrollLeft && !el.scrollTop)) return;
     const { scrollLeft, scrollTop } = el;
-    flushSync(() => setTransform(prev => ({ x: prev.x - scrollLeft, y: prev.y - scrollTop, scale: prev.scale })));
+    cancelAnimations();
+    updateTransform(prev => ({ x: prev.x - scrollLeft, y: prev.y - scrollTop, scale: prev.scale }));
     el.scrollTo(0, 0);
   };
 
@@ -313,24 +555,25 @@ export function GraphCanvas({
     if (!node) return;
     absorbScroll();
     const pane = e.currentTarget.getBoundingClientRect();
-    setTransform(prev => reveal(prev, node, pane));
+    paneRectRef.current = pane;
+    updateTransform(prev => reveal(prev, node, pane));
   };
 
-  const fitted = transform !== UNFITTED_VIEW;
-  useLayoutEffect(settle, [settle, fitted]);
+  useLayoutEffect(() => {
+    settle(true);
+  }, [settle, fitted]);
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    // Before paint, so a resized pane never shows a frame with the cards in the wrong place.
-    const settleNow = () => flushSync(settle);
+    // Before paint, without gliding on every resize pixel.
+    const settleNow = () => settle(false);
     const observer = new ResizeObserver(settleNow);
     observer.observe(el);
     // Crossing this can leave the pane exactly as large as it was.
-    const beside = matchMedia('(width >= 1080px)');
-    beside.addEventListener('change', settleNow);
+    splitView.addEventListener('change', settleNow);
     return () => {
       observer.disconnect();
-      beside.removeEventListener('change', settleNow);
+      splitView.removeEventListener('change', settleNow);
     };
   }, [settle]);
 
@@ -346,15 +589,15 @@ export function GraphCanvas({
     const el = containerRef.current;
     if (!lane || !el) return;
     const rect = el.getBoundingClientRect();
+    paneRectRef.current = rect;
+    cancelAnimations();
     // A box wider than the pane shows its start.
-    setTransform((prev) => ({
+    updateTransform((prev) => ({
       scale: prev.scale,
       x: Math.max(40, (rect.width - lane.width * prev.scale) / 2) - lane.x * prev.scale,
-      y: Math.max(24, rect.height * 0.25 - lane.y * prev.scale),
+      y: Math.min(24, rect.height * 0.25 - lane.y * prev.scale),
     }));
-  }, [focusedTaskId]);
-
-  const empty = points.length === 0 && tasks.length === 0;
+  }, [focusedTaskId, cancelAnimations, updateTransform]);
 
   // Non-passive native wheel listener so pinch/Ctrl+wheel zooms canvas without zooming the browser page
   useEffect(() => {
@@ -365,26 +608,30 @@ export function GraphCanvas({
       ignoreWheel.current &&= e.timeStamp - lastWheel.current < 120;
       lastWheel.current = e.timeStamp;
       if (ignoreWheel.current) return;
-      const rect = el.getBoundingClientRect();
+      const rect = paneRectRef.current ?? el.getBoundingClientRect();
+      paneRectRef.current = rect;
+      cancelAnimations();
       if (e.ctrlKey || e.metaKey) {
         const pointerX = e.clientX - rect.left;
         const pointerY = e.clientY - rect.top;
         const factor = e.deltaY < 0 ? 1.09 : 0.91;
-        setTransform((prev) => inReach(zoomAt(prev, clampScale(prev.scale * factor, prev.scale), pointerX, pointerY), worldSize.current, rect));
+        updateTransform((prev) => inReach(zoomAt(prev, clampScale(prev.scale * factor, prev.scale), pointerX, pointerY), worldSize.current, rect));
       } else {
-        setTransform((prev) => inReach({ x: prev.x - e.deltaX, y: prev.y - e.deltaY, scale: prev.scale }, worldSize.current, rect));
+        updateTransform((prev) => inReach({ x: prev.x - e.deltaX, y: prev.y - e.deltaY, scale: prev.scale }, worldSize.current, rect));
       }
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [empty]);
+  }, [empty, cancelAnimations, updateTransform]);
 
   // Zoom around the selected card while it is on screen, otherwise around the middle.
   const zoomBy = (factor: number) => {
     const pane = containerRef.current?.getBoundingClientRect();
     if (!pane) return;
+    paneRectRef.current = pane;
+    cancelAnimations();
     const node = selectedPointId ? layout.nodesById.get(selectedPointId) : undefined;
-    setTransform((prev) => {
+    updateTransform((prev) => {
       const scale = clampScale(prev.scale * factor, prev.scale);
       if (!node || !shows(prev, node, pane)) {
         return inReach(zoomAt(prev, scale, pane.width / 2, pane.height / 2), layout, pane);
@@ -401,14 +648,16 @@ export function GraphCanvas({
     if (target.closest('button, a, input, select, textarea')) return;
     if (e.button !== 0 && e.button !== 1) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    paneRectRef.current = e.currentTarget.getBoundingClientRect();
+    cancelAnimations();
     panStartRef.current = {
       pointerId: e.pointerId,
       clientX: e.clientX,
       clientY: e.clientY,
-      originX: transform.x,
-      originY: transform.y,
+      originX: viewRef.current.x,
+      originY: viewRef.current.y,
     };
-    setPanning(true);
+    e.currentTarget.dataset.panning = 'true';
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -416,15 +665,16 @@ export function GraphCanvas({
     if (!start || start.pointerId !== e.pointerId) return;
     const dx = e.clientX - start.clientX;
     const dy = e.clientY - start.clientY;
-    const pane = e.currentTarget.getBoundingClientRect();
-    setTransform((prev) => inReach({ x: start.originX + dx, y: start.originY + dy, scale: prev.scale }, layout, pane));
+    const pane = paneRectRef.current ?? e.currentTarget.getBoundingClientRect();
+    paneRectRef.current = pane;
+    updateTransform((prev) => inReach({ x: start.originX + dx, y: start.originY + dy, scale: prev.scale }, layout, pane));
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     const start = panStartRef.current;
     if (!start || start.pointerId !== e.pointerId) return;
     panStartRef.current = null;
-    setPanning(false);
+    e.currentTarget.dataset.panning = 'false';
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -480,12 +730,11 @@ export function GraphCanvas({
     <div
       ref={containerRef}
       className="tf-canvas-viewport"
-      style={dots(transform)}
-      data-panning={panning ? 'true' : 'false'}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
+      onLostPointerCapture={handlePointerUp}
       onScroll={absorbScroll}
       onKeyUp={revealFocused}
       aria-label={tr('探索点关系图谱画布')}
@@ -493,16 +742,15 @@ export function GraphCanvas({
       {/* Transformed World Plane */}
       <div
         ref={worldRef}
-        data-far={transform.scale < 0.8}
-        data-tiny={transform.scale < 0.5}
         style={{
           position: 'absolute',
           left: 0,
           top: 0,
+          zIndex: 1,
           width: layout.width,
           height: layout.height,
-          transform: toCss(transform),
           transformOrigin: '0 0',
+          willChange: 'transform',
         }}
       >
         {/* 0. Arrowheads */}
@@ -570,7 +818,7 @@ export function GraphCanvas({
                 height: lane.height,
               }}
             >
-              <div className="tf-lane-header">
+              <div className="tf-lane-header" style={{ height: LANE_HEADER_HEIGHT }}>
                 <FolderClosed size={18} aria-hidden="true" />
                 <span className="tf-lane-title tf-clamp-1" title={lane.title}>{lane.title}</span>
                 <span className="tf-lane-count tf-tabular">{lane.doneCount}/{lane.pointCount}</span>
@@ -597,7 +845,7 @@ export function GraphCanvas({
               {lane.pointCount === 0 && (
                 <div
                   style={{
-                    height: lane.height - 54,
+                    flex: 1,
                     display: 'flex',
                     alignItems: 'center',
                     padding: '0 24px',
@@ -623,6 +871,7 @@ export function GraphCanvas({
         <svg
           width={layout.width}
           height={layout.height}
+          shapeRendering="geometricPrecision"
           style={{
             position: 'absolute',
             inset: 0,
@@ -631,61 +880,63 @@ export function GraphCanvas({
             overflow: 'visible',
           }}
         >
-          {/* ONE crisp 1px structural cubic bezier line per linked (A, B) pair */}
-          {layout.edges
-            // Lines share trunks, so the highlighted ones go on top.
-            .toSorted((a, b) => Number(focusLineage?.highlightedEdgeIds.has(a.edge.id) ?? false) - Number(focusLineage?.highlightedEdgeIds.has(b.edge.id) ?? false))
-            .map(({ edge, path }) => {
-            const isHighlighted =
-              focusLineage?.highlightedEdgeIds.has(edge.id) ?? false;
-            const isReadEdge = focusLineage?.readEdgeIds.has(edge.id) ?? false;
-            const isBlastEdge =
-              focusLineage !== null &&
-              (edge.fromPointId === focusLineage.activeId ||
-                focusLineage.downstreamBlastIds.has(edge.fromPointId)) &&
-              focusLineage.downstreamBlastIds.has(edge.toPointId);
-            const dimmed = focusLineage !== null && !isHighlighted;
+          {/* Keep base paths in stable DOM order; draw highlighted edges on top in a separate group. */}
+          {(() => {
+            const raised: ReactNode[] = [];
+            const base = layout.edges.map(({ edge, path, crossTaskReturn }) => {
+              if (crossTaskReturn) return null;
+              const highlight = edgeHighlightStyle(edge, focusLineage, isHoverFocus);
+              const dimmed = focusLineage !== null && highlight === null;
+              // The steps of one Task are the main line. What a Task takes from another stays quieter until asked for.
+              const crossTask = layout.nodesById.get(edge.fromPointId)?.taskId !== layout.nodesById.get(edge.toPointId)?.taskId;
+              const baseOpacity = dimmed ? (isHoverFocus ? 0.16 : 0.42) : (crossTask ? 0.6 : 0.95);
 
-            let stroke = 'var(--color-edge)';
-            let marker = 'url(#tf-arrow-default)';
-            let strokeWidth = 1.6;
-            // The steps of one Task are the main line. What a Task takes from another stays quieter until asked for.
-            const crossTask = layout.nodesById.get(edge.fromPointId)?.taskId !== layout.nodesById.get(edge.toPointId)?.taskId;
-            let opacity = crossTask ? 0.6 : 0.95;
+              const haloStroke = crossTask ? 'var(--color-canvas)' : 'var(--color-lane)';
+              if (highlight !== null) {
+                raised.push(
+                  <Fragment key={edge.id}>
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke={haloStroke}
+                      strokeWidth={5}
+                      strokeLinecap="round"
+                      opacity={0.9}
+                    />
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke={highlight.stroke}
+                      strokeWidth={2.2}
+                      strokeLinecap="round"
+                      markerEnd={highlight.marker}
+                      opacity={highlight.opacity}
+                    />
+                  </Fragment>,
+                );
+              }
 
-            if (isReadEdge) {
-              // Active card actually read this upstream node's Session
-              stroke = 'var(--color-link)';
-              marker = 'url(#tf-arrow-xread)';
-              strokeWidth = 2.2;
-              opacity = 0.96;
-            } else if (isHoverFocus && isBlastEdge) {
-              stroke = 'var(--color-stale)';
-              marker = 'url(#tf-arrow-blast)';
-              strokeWidth = 2.2;
-              opacity = 0.95;
-            } else if (isHighlighted) {
-              stroke = 'var(--color-accent)';
-              marker = 'url(#tf-arrow-ink)';
-              strokeWidth = 2.2;
-              opacity = 1;
-            } else if (dimmed) {
-              opacity = isHoverFocus ? 0.16 : 0.42;
-            }
-
+              return (
+                <path
+                  key={edge.id}
+                  d={path}
+                  fill="none"
+                  stroke="var(--color-edge)"
+                  strokeWidth={1.6}
+                  strokeLinecap="round"
+                  markerEnd="url(#tf-arrow-default)"
+                  opacity={highlight !== null ? 0 : baseOpacity}
+                  style={{ transition: 'opacity 160ms ease' }}
+                />
+              );
+            });
             return (
-              <path
-                key={edge.id}
-                d={path}
-                fill="none"
-                stroke={stroke}
-                strokeWidth={strokeWidth}
-                markerEnd={marker}
-                opacity={opacity}
-                style={{ transition: 'opacity 160ms ease, stroke 160ms ease, stroke-width 160ms ease' }}
-              />
+              <>
+                {base}
+                {raised.length > 0 && <g aria-hidden="true">{raised}</g>}
+              </>
             );
-          })}
+          })()}
 
           {/* Unlinked dynamic cross-reads: rendered STRICTLY while caller B is hovered or selected */}
           {focusLineage &&
@@ -714,7 +965,7 @@ export function GraphCanvas({
           const notDue = isFutureHumanGate(point, pointsById, edges);
           const statusMeta = getStatusPresentation(point.status, live, notDue);
           const selected = selectedPointId === point.id;
-          const model = `${getHarnessShortName(point.harness)} / ${pointModel(point, harnesses?.find(h => h.kind === point.harness))}`;
+          const model = pointModel(point, harnessesByKind.get(point.harness));
           const xReadCount = crossReadsByCaller.get(point.id)?.size ?? 0;
 
           const isActive = focusLineage?.activeId === point.id;
@@ -775,15 +1026,15 @@ export function GraphCanvas({
                       <span className="tf-badge tf-badge-spawned">{tr('自动派生')}</span>
                     )}
                     {xReadCount > 0 && (
-                      <span className="tf-badge tf-badge-xread tf-tabular" title={tr('已跨读 {0} 个上游会话', xReadCount)}>
+                      <span className="tf-badge tf-badge-xread tf-tabular" title={tr('已跨读 {0} 个上游 Session', xReadCount)}>
                         <BookOpen size={11} />
                         <span>{xReadCount}</span>
                       </span>
                     )}
                     {point.lockedByHuman && (
-                      <span className="tf-node-lock" title={tr('AI 改图时保留此要求，不影响运行')}><LockKeyhole size={15} role="img" aria-label={tr('AI 改图时保留此要求，不影响运行')} /></span>
+                      <span className="tf-node-lock" title={tr('人工已锁定：AI 规划不会改写标题和意图与要求，不影响运行')}><LockKeyhole size={15} role="img" aria-label={tr('人工已锁定')} /></span>
                     )}
-                    <span className="tf-node-harness" title={model}>
+                    <span className="tf-node-harness" title={`${getHarnessShortName(point.harness)} / ${model}`}>
                       <span className="tf-node-model tf-clamp-1">{model}</span>
                       <HarnessIcon kind={point.harness} />
                     </span>
@@ -794,15 +1045,61 @@ export function GraphCanvas({
                   <ChevronRight size={16} aria-hidden="true" />
                 </span>
                 {runningId ? <RunProgress runId={runningId} /> : (
-                  <span className="tf-node-preview tf-clamp-2">{pointPreview(point, runsByPoint[point.id]?.[0])}</span>
+                  <span className="tf-node-preview tf-clamp-2">{previews.get(point.id) ?? '—'}</span>
                 )}
               </button>
 
-              {archivedInputs.has(point.id) && (
-                <div style={{ position: 'absolute', left: node.x, top: node.y - 23, zIndex: 4 }}>
-                  <ArchivedInputBadge inputs={archivedInputs.get(point.id)} onSelect={onSelectPoint} />
-                </div>
-              )}
+              {(archivedInputs.has(point.id) || crossTaskReturns.inputs.has(point.id) || crossTaskReturns.outputs.has(point.id)) && (() => {
+                const inItems = crossTaskReturns.inputs.get(point.id);
+                const outItems = crossTaskReturns.outputs.get(point.id);
+                const inActive = inItems?.some((item) => focusLineage?.highlightedEdgeIds.has(item.edgeId)) ?? false;
+                const outActive = outItems?.some((item) => focusLineage?.highlightedEdgeIds.has(item.edgeId)) ?? false;
+                const inDimmed = isHoverFocus && focusLineage !== null && !inActive && !isActive;
+                const outDimmed = isHoverFocus && focusLineage !== null && !outActive && !isActive;
+                const onHoverCard = (hovering: boolean) =>
+                  setHoveredPointId((cur) => (hovering ? point.id : cur === point.id ? null : cur));
+                return (
+                  <div
+                    className="tf-card-badge-row"
+                    style={{
+                      position: 'absolute',
+                      left: node.x,
+                      top: node.y - BADGE_CLEARANCE,
+                      width: node.width,
+                      zIndex: 5,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      pointerEvents: 'none',
+                    }}
+                  >
+                    {archivedInputs.has(point.id) && (
+                      <ArchivedInputBadge inputs={archivedInputs.get(point.id)} onSelect={onSelectPoint} />
+                    )}
+                    {inItems && (
+                      <CrossTaskReturnBadge
+                        direction="in"
+                        items={inItems}
+                        active={inActive}
+                        dimmed={inDimmed}
+                        onSelect={onSelectPoint}
+                        onHover={onHoverCard}
+                      />
+                    )}
+                    {outItems && (
+                      <CrossTaskReturnBadge
+                        direction="out"
+                        items={outItems}
+                        active={outActive}
+                        dimmed={outDimmed}
+                        alignRight
+                        onSelect={onSelectPoint}
+                        onHover={onHoverCard}
+                      />
+                    )}
+                  </div>
+                );
+              })()}
 
               <button
                 type="button"
@@ -812,8 +1109,8 @@ export function GraphCanvas({
                   left: node.x + node.width - 10,
                   top: node.y + node.height / 2 - 11,
                 }}
-                aria-label={tr('在「{0}」之后新建探索点', point.title)}
-                title={tr('在此之后新建探索点')}
+                aria-label={tr('在「{0}」后续接探索点', point.title)}
+                title={tr('在此探索点后续接新探索点')}
                 onClick={(e) => {
                   e.stopPropagation();
                   onContinuePoint(point);
@@ -832,8 +1129,59 @@ export function GraphCanvas({
             </div>
           );
         })}
+        {/* 4. Highlighted cross-Task return arcs, drawn above cards/headers on hover or selection */}
+        {focusLineage && (() => {
+          const arcs = layout.edges.filter(
+            (le) => le.crossTaskReturn && focusLineage.highlightedEdgeIds.has(le.edge.id),
+          );
+          if (!arcs.length) return null;
+          return (
+            <svg
+              width={layout.width}
+              height={layout.height}
+              aria-hidden="true"
+              shapeRendering="geometricPrecision"
+              style={{
+                position: 'absolute',
+                inset: 0,
+                zIndex: 4,
+                pointerEvents: 'none',
+                overflow: 'visible',
+              }}
+            >
+              {arcs.map(({ edge, path }) => {
+                const highlight = edgeHighlightStyle(edge, focusLineage, isHoverFocus);
+                if (!highlight) return null;
+                return (
+                  <Fragment key={edge.id}>
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke="var(--color-canvas)"
+                      strokeWidth={4.8}
+                      strokeLinecap="round"
+                      opacity={0.82}
+                    />
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke={highlight.stroke}
+                      strokeWidth={2.4}
+                      strokeDasharray="7 5"
+                      strokeLinecap="round"
+                      markerEnd={highlight.marker}
+                      opacity={Math.min(0.96, highlight.opacity)}
+                    />
+                  </Fragment>
+                );
+              })}
+            </svg>
+          );
+        })()}
       </div>
 
+      {/* Rendered after worldRef so `.tf-canvas-viewport > div` continues to select the world plane; painted beneath via z-index. */}
+      <div ref={dotsRef} className="tf-canvas-dots" aria-hidden="true" />
       </div>
 
       <div className="tf-canvas-tools" title={tr('空白处拖动平移，⌘/Ctrl + 滚轮缩放')}>
@@ -841,7 +1189,7 @@ export function GraphCanvas({
           aria-label={tr('缩小画布')} title={tr('缩小')}>
           <Minus size={15} />
         </button>
-        <span className="tf-zoom tf-tabular">{Math.round(transform.scale * 100)}%</span>
+        <span ref={zoomRef} className="tf-zoom tf-tabular">100%</span>
         <button type="button" className="tf-btn tf-btn-square" onClick={() => zoomBy(1.18)}
           aria-label={tr('放大画布')} title={tr('放大')}>
           <Plus size={15} />
@@ -850,7 +1198,7 @@ export function GraphCanvas({
           <Scan size={15} />
           <span>{tr('适配')}</span>
         </button>
-        <button type="button" className="tf-btn" onClick={() => fitView('readable')} title={tr('回到刚打开时的位置和大小')}>
+        <button type="button" className="tf-btn" onClick={() => fitView('readable')} title={tr('回到适读大小 (85%+)')}>
           {tr('重置')}
         </button>
       </div>

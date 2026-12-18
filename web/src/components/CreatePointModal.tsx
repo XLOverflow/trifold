@@ -161,7 +161,7 @@ export function CreatePointModal({
       className="tf-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label={continueFromPoint ? tr('新建下一步') : tr('新建探索点')}
+      aria-label={continueFromPoint ? tr('续接探索点') : tr('新建探索点')}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -180,7 +180,7 @@ export function CreatePointModal({
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600, flexShrink: 0 }}>
-              {continueFromPoint ? tr('新建下一步') : tr('新建探索点')}
+              {continueFromPoint ? tr('续接探索点') : tr('新建探索点')}
             </h2>
             {continueFromPoint && (
               <span
@@ -456,57 +456,31 @@ export function CreatePointModal({
           >
             {tr('取消')}
           </button>
-          {primaryAutoRun ? (
-            <>
-              <button
-                type="button"
-                className="tf-btn"
-                disabled={!canSubmit}
-                onClick={() => void submitWith(false)}
-              >
-                {submittingMode === 'create' ? <Loader2 size={14} className="animate-spin" /> : null}
-                <span>{tr('仅创建')}</span>
-              </button>
-              <button
-                type="submit"
-                className="tf-btn tf-btn-primary"
-                disabled={!canSubmit}
-                title={tr('创建并立即运行（⌘/Ctrl+Enter）')}
-              >
-                {submittingMode === 'run' ? (
-                  <Loader2 size={14} className="animate-spin" />
-                ) : (
-                  <Play size={13} />
-                )}
-                <span>{tr('创建并运行')}</span>
-              </button>
-            </>
-          ) : (
-            <>
-              {canRunNow && (
-                <button
-                  type="button"
-                  className="tf-btn"
-                  disabled={!canSubmit}
-                  onClick={() => void submitWith(true)}
-                >
-                  {submittingMode === 'run' ? (
-                    <Loader2 size={14} className="animate-spin" />
-                  ) : (
-                    <Play size={13} />
-                  )}
-                  <span>{tr('创建并运行')}</span>
-                </button>
+          {/* Keep action order fixed across entry points; only primary styling/submit switches. */}
+          <button
+            type={primaryAutoRun ? 'button' : 'submit'}
+            className={primaryAutoRun ? 'tf-btn' : 'tf-btn tf-btn-primary'}
+            disabled={!canSubmit}
+            onClick={primaryAutoRun ? () => void submitWith(false) : undefined}
+          >
+            {submittingMode === 'create' ? <Loader2 size={14} className="animate-spin" /> : null}
+            <span>{tr('仅创建')}</span>
+          </button>
+          {canRunNow && (
+            <button
+              type={primaryAutoRun ? 'submit' : 'button'}
+              className={primaryAutoRun ? 'tf-btn tf-btn-primary' : 'tf-btn'}
+              disabled={!canSubmit}
+              title={primaryAutoRun ? (continueFromPoint ? tr('创建并立即续跑（⌘/Ctrl+Enter）') : tr('创建并立即运行（⌘/Ctrl+Enter）')) : undefined}
+              onClick={primaryAutoRun ? undefined : () => void submitWith(true)}
+            >
+              {submittingMode === 'run' ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <Play size={13} />
               )}
-              <button
-                type="submit"
-                className="tf-btn tf-btn-primary"
-                disabled={!canSubmit}
-              >
-                {submittingMode === 'create' ? <Loader2 size={14} className="animate-spin" /> : null}
-                <span>{tr('创建探索点')}</span>
-              </button>
-            </>
+              <span>{tr('创建并运行')}</span>
+            </button>
           )}
         </div>
       </form>

@@ -16,7 +16,11 @@ Click **Make a choice**. Pick **Complete multiple tasks** or enter your own feat
 
 Close the panel. Your choice appears on the first card. **Run ready (2)** means two steps have the information they need, not that an AI tool is installed. You can stop here to avoid model calls.
 
-On a small screen, switch to **List** and use **Plan** to hide the planning input without losing your draft. Tap the goal title to see the full name, folder and reported usage. On desktop, collapse the sidebar for more room beside an open details panel.
+On a small screen, switch to **List** and use **Plan** to hide the planning input without losing your draft. Tap the goal title to see the full name, folder and reported usage.
+
+From 780 pixels wide, Point details open beside the current view. On narrower screens, details fill the workspace. When both panes fit, the graph tries to show the selected Point and one direct input together at your current zoom.
+
+At 1200–1439 pixels, opening details temporarily hides the sidebar. You can reopen it to browse. Selecting another Point hides it again, and closing details restores your previous sidebar choice. If you hide the sidebar while browsing, it stays hidden until you expand it outside details or reload the page.
 
 ## 2. Write the development ticket with AI
 
@@ -32,7 +36,7 @@ Check the top of the sidebar (open the top-left menu on mobile). **One configure
 
 1. Choose **New goal** in the sidebar. Enter “Write a weekly update” and pick a trusted folder. An empty folder is fine. Put this week's actual work in **Goal background**, then click **Create**.
 2. In the top box, try: **Group the notes in the goal background into progress and risks, then use both to write a 100-word weekly update. Don't invent numbers.**
-3. Click **Preview changes**. This calls AI and may use credits, but doesn't run the proposed steps. Check the order and tools, then choose **Apply changes** or **Cancel**. To plan by hand, use **New point**, enter the instructions and select **Create point**.
+3. Click **Preview changes**. This calls AI and may use credits, but doesn't run the proposed steps. Check the order and tools, then choose **Apply changes** or **Cancel**. To plan by hand, use **New point**, enter the instructions and select **Create without running**.
 4. Open the first card, check its instructions and tool, then click **Run**. Steps that need its output wait for it to finish. If you later edit a completed step's instructions, affected results show **Stale**. Unrelated work can stand.
 
 Use **Background** beside the goal title to review or edit the instructions shared across steps. Before saving a change, check how many completed steps will become **Stale** and need to run again.

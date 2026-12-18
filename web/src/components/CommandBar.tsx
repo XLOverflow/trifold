@@ -1,6 +1,6 @@
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { tr } from '../lib/i18n.ts';
-import { useState } from 'react';
+import { useState, type RefObject } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -44,13 +44,14 @@ interface CommandBarProps extends Pick<RunActionsProps, 'disabled' | 'goal' | 'h
   defaultHarness?: HarnessKind;
   /** Points of Tasks that are not archived. */
   activePoints: Point[];
-  draft: PlanDraft;
-  onDraftChange: (update: (draft: PlanDraft) => PlanDraft) => void;
+  drafts: RefObject<Map<string, PlanDraft>>;
   onOpenPoint: (pointId: string) => void;
   onOpenHarnesses: () => void;
   pointsById: Map<string, Point>;
   edges: Edge[];
   previewPlan: PlanResult | null;
+  /** The words that produced previewPlan. */
+  previewInstruction?: string;
   planning: boolean;
   applyingPreview: boolean;
   onPlan: (instruction: string, harness: HarnessKind) => Promise<void>;
@@ -87,7 +88,7 @@ export function RunActions({
         disabled={disabled || savingAutoAdvance || goal.archived || (!goal.autoAdvance && noHarness)}
         aria-pressed={goal.autoAdvance}
         onClick={() => void handleToggleAutoAdvance()}
-        title={tr('开启或重启服务均可触发计费。失败暂停推进，临时失败或中断最多自动续跑两次。待确认仅阻断下游，归档任务不自动运行。')}
+        title={tr('开启或重启服务均可触发计费。失败暂停推进，临时失败或中断最多自动续跑两次。待拍板仅阻断下游，归档任务不自动运行。')}
       >
         <span>{tr('自动推进')}</span>
         <span className="tf-switch-track" aria-hidden="true" />
@@ -116,10 +117,10 @@ export function RunActions({
           className="tf-btn"
           disabled={disabled || runningReady}
           onClick={() => void onRunReady(true)}
-          title={tr('重跑已过期的探索点和受影响的下游')}
+          title={tr('运行所有就绪的待执行点（含曾人工停止的点）和就绪的过期点，最多同时运行 3 个，可能消耗额度')}
         >
           <RotateCcw size={16} />
-          <span className="tf-tabular">{tr('重跑过期点 ({0})', staleCount)}</span>
+          <span className="tf-tabular">{tr('运行就绪点（含过期点 {0}）', staleCount)}</span>
         </button>
       )}
       {children}
@@ -139,18 +140,24 @@ export function CommandBar({
   pointsById,
   edges,
   previewPlan,
+  previewInstruction,
   planning,
   applyingPreview,
   onPlan,
   onApplyPreview,
   onDismissPreview,
   onOpenInbox,
-  draft,
-  onDraftChange,
+  drafts,
 }: CommandBarProps) {
+  const [draft, setDraft] = useState<PlanDraft>(() => drafts.current.get(goal.id) ?? { instruction: '' });
+  const updateDraft = (update: (prev: PlanDraft) => PlanDraft, targetGoalId = goal.id) => {
+    const next = update(drafts.current.get(targetGoalId) ?? { instruction: '' });
+    drafts.current.set(targetGoalId, next);
+    if (targetGoalId === goal.id) setDraft(next);
+  };
   const { instruction, harness: chosenHarness } = draft;
-  const setInstruction = (instruction: string) => onDraftChange(draft => ({ ...draft, instruction }));
-  const setHarness = (harness: HarnessKind) => onDraftChange(draft => ({ ...draft, harness }));
+  const setInstruction = (instruction: string) => updateDraft(d => ({ ...d, instruction }));
+  const setHarness = (harness: HarnessKind) => updateDraft(d => ({ ...d, harness }));
   const available = harnesses?.filter(h => h.available);
   const planners = harnesses?.filter(h => h.plannerAvailable ?? h.available);
   const harness = planners?.find(h => h.kind === (chosenHarness ?? defaultHarness))?.kind;
@@ -207,7 +214,7 @@ export function CommandBar({
               {tr('有探索点的执行器离线，点此切换')}
             </button>
           ) : instruction.trim() ? (
-            <span>{tr('AI 会先给出计划，点「应用改动」才会保存。生成预览可能消耗额度。')}</span>
+            <span>{tr('AI 会先给出计划，点「应用改动」才会保存。按 Enter 生成预览（可能消耗额度），Shift+Enter 换行。')}</span>
           ) : gettingStarted && !gates.length && readyCount > 0 ? (
             <span>{tr('点开卡片可单独运行，或点「运行就绪点」批量开始。完成后点开卡片看结果。运行可能消耗额度。')}</span>
           ) : null}
@@ -286,9 +293,11 @@ export function CommandBar({
                 className="tf-btn tf-btn-primary"
                 disabled={applyingPreview || previewPlan.ops.length === 0}
                 onClick={async () => {
-                  // Keep the words after a failure, and whatever was typed meanwhile.
+                  // Keep the words after a failure, and whatever was typed since this preview was asked for.
+                  const planned = previewInstruction;
+                  const targetGoalId = goal.id;
                   if (await onApplyPreview(previewPlan)) {
-                    onDraftChange(draft => draft.instruction === instruction ? { ...draft, instruction: '' } : draft);
+                    updateDraft(d => d.instruction.trim() === planned ? { ...d, instruction: '' } : d, targetGoalId);
                   }
                 }}
               >
@@ -463,7 +472,7 @@ function PlanOpSummary({
       const target = pointsById.get(op.pointId);
       const changes: string[] = [];
       if (op.title) changes.push(tr('标题 → {0}', op.title));
-      if (op.prompt) changes.push(tr('更新要求'));
+      if (op.prompt) changes.push(tr('更新意图与要求'));
       if (op.harness) changes.push(tr('执行器 → {0}', getHarnessShortName(op.harness)));
       if (op.model) changes.push(tr('模型 → {0}', op.model));
       return (
