@@ -75,7 +75,7 @@ import { GoalModal } from './components/GoalModal.tsx';
 import { PathField } from './components/PathField.tsx';
 import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
 import { shortPath } from './lib/path.ts';
-import { CommandBar, RunActions, createPlanDrafts } from './components/CommandBar.tsx';
+import { CommandBar, RunActions, createPlanDrafts, runLimit } from './components/CommandBar.tsx';
 import type { AnswerPoint } from './components/DecisionForm.tsx';
 import { GraphCanvas, type SavedViewport } from './components/GraphCanvas.tsx';
 import { GlobalInbox, type DecisionScope } from './components/GlobalInbox.tsx';
@@ -603,10 +603,11 @@ export function App() {
     (p.status === 'running' || p.status === 'needs_human') && p.activeRunId && liveRunIds.includes(p.activeRunId)
       ? [p.activeRunId] : []);
 
-  const readyPointIds = useMemo(
+  const [readyPointIds, readyWithStaleCount] = useMemo(
     () => {
       const active = new Set(activePoints);
-      return getReadyPoints(points, edges).filter(p => active.has(p)).map(p => p.id);
+      const ready = (includeStale: boolean) => getReadyPoints(points, edges, includeStale).filter(p => active.has(p));
+      return [ready(false).map(p => p.id), ready(true).length] as const;
     },
     [points, edges, activePoints],
   );
@@ -1010,11 +1011,17 @@ export function App() {
     try {
       const res = await runReadyPoints(selectedGoalId, { includeStale });
       await refreshGraph(selectedGoalId, { silent: true });
-      if (res.startedRuns.length === 0) {
-        pushToast(tr('当前没有可立即启动的就绪探索点'));
-      } else {
-        pushToast(tr('已并行启动 {0} 个探索点', res.startedRuns.length));
-      }
+      const started = res.startedRuns.length;
+      const full = res.maxConcurrency !== null && res.runningCount >= res.maxConcurrency;
+      // Only Points auto-advance will start by itself count as queued: it skips stale ones and waits on a failure.
+      pushToast(started
+        ? res.queuedCount
+          ? tr('已启动 {0} 个，{1} 个在排队，跑完一个会自动补上', started, res.queuedCount)
+          : tr('已启动 {0} 个就绪点', started)
+        : !full ? tr('当前没有可立即启动的就绪探索点')
+        : res.queuedCount
+          ? tr('已有 {0} 个在运行，达到上限 {1}。跑完一个会自动补上，可在目标设置中调整上限', res.runningCount, res.maxConcurrency!)
+          : tr('已有 {0} 个在运行，达到上限 {1}，可在目标设置中调整上限', res.runningCount, res.maxConcurrency!));
     } catch (err) {
       pushToast(tr('运行就绪点失败：{0}', getErrorMessage(err)), 'error');
     } finally {
@@ -1484,6 +1491,9 @@ export function App() {
                   harnesses={healthError ? [] : health?.harnesses}
                   readyPointIds={readyPointIds}
                   staleCount={staleCount}
+                  readyWithStaleCount={readyWithStaleCount}
+                  runningCount={livePointCount}
+                  paused={selectedGoal.autoAdvance && activePoints.some(p => p.status === 'failed')}
                   runningReady={runningReady}
                   onRunReady={handleRunReady}
                 >
@@ -1535,6 +1545,9 @@ export function App() {
                 <InboxView
                   pointsById={pointsById}
                   autoAdvance={selectedGoal.autoAdvance}
+                  runLimit={runLimit(selectedGoal)}
+                  runningCount={livePointCount}
+                  readyWithStaleCount={readyWithStaleCount}
                   tasks={activeTasks}
                   points={activePoints}
                   edges={edges}

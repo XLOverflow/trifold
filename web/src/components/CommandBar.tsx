@@ -38,6 +38,12 @@ interface RunActionsProps {
   harnesses?: HarnessStatus[];
   readyPointIds: string[];
   staleCount: number;
+  /** Ready Points counting stale ones: what the button that also reruns stale Points would start. */
+  readyWithStaleCount: number;
+  /** Points of this Goal with a live worker. */
+  runningCount: number;
+  /** Auto-advance is on but waits for a failed Point, so nothing left over starts by itself. */
+  paused: boolean;
   runningReady: boolean;
   onRunReady: (includeStale: boolean) => Promise<void>;
   children?: React.ReactNode;
@@ -117,13 +123,32 @@ interface CommandBarProps extends Pick<RunActionsProps, 'disabled' | 'goal' | 'h
   onOpenInbox?: () => void;
 }
 
+/** A Goal's limit only holds while it auto-advances; with that off, run-ready starts every ready Point. */
+export const runLimit = (goal: Goal): number | null => goal.autoAdvance ? goal.maxConcurrency : null;
+
+/** Hover text of a button that also reruns stale Points. Auto-advance never queues those, so it promises no refill. */
+export function runWithStaleTitle(limit: number | null, running: number, count: number): string {
+  if (limit === null) return tr('运行全部 {0} 个就绪的待执行点和过期点，可能消耗额度', count);
+  return running >= limit
+    ? tr('已有 {0} 个在运行，达到上限 {1}，可在目标设置中调整上限', running, limit)
+    : tr('运行所有就绪的待执行点和就绪的过期点，最多同时运行 {0} 个，可能消耗额度', limit);
+}
+
+/** Says why a run-ready button is disabled; a hover alone would not reach touch screens. */
+export function RunLimitFull({ limit, running }: { limit: number; running: number }) {
+  return <span className="tf-tabular" style={{ color: 'var(--color-faint)' }}>{tr('· 已满 {0}/{1}', running, limit)}</span>;
+}
+
 /** Everything that starts work on the whole Goal, next to the view switch. */
 export function RunActions({
-  disabled, goal, onToggleAutoAdvance, harnesses, readyPointIds, staleCount, runningReady, onRunReady, children,
+  disabled, goal, onToggleAutoAdvance, harnesses, readyPointIds, staleCount, readyWithStaleCount, runningCount, paused,
+  runningReady, onRunReady, children,
 }: RunActionsProps) {
   const [savingAutoAdvance, setSavingAutoAdvance] = useState(false);
   const noHarness = !harnesses?.some(h => h.available);
   const readyCount = readyPointIds.length;
+  const limit = runLimit(goal);
+  const full = limit !== null && runningCount >= limit;
 
   const handleToggleAutoAdvance = async () => {
     setSavingAutoAdvance(true);
@@ -152,13 +177,21 @@ export function RunActions({
       <button
         type="button"
         className="tf-btn"
-        disabled={disabled || runningReady || noHarness || readyCount === 0}
+        disabled={disabled || runningReady || noHarness || readyCount === 0 || full}
         data-idle={readyCount === 0 && !runningReady}
         onClick={() => void onRunReady(false)}
         title={
           readyCount === 0
             ? tr('没有就绪的探索点，请先完成上游')
-            : tr('只运行就绪的探索点，最多同时运行 3 个，可能消耗额度')
+            : full
+              ? paused
+                ? tr('已有 {0} 个在运行，达到上限 {1}，可在目标设置中调整上限', runningCount, limit)
+                : tr('已有 {0} 个在运行，达到上限 {1}。跑完一个会自动补上，可在目标设置中调整上限', runningCount, limit)
+              : limit === null
+                ? tr('启动全部 {0} 个就绪点，可能消耗额度', readyCount)
+                : paused
+                  ? tr('最多同时运行 {0} 个。自动推进已暂停，处理完失败点才会继续补上。可能消耗额度', limit)
+                  : tr('最多同时运行 {0} 个，其余排队，跑完一个自动补上。可能消耗额度', limit)
         }
       >
         {runningReady ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}
@@ -166,17 +199,19 @@ export function RunActions({
           {tr('运行就绪点')}
           {readyCount > 0 ? ` (${readyCount})` : ''}
         </span>
+        {full && readyCount > 0 && <RunLimitFull limit={limit} running={runningCount} />}
       </button>
       {staleCount > 0 && (
         <button
           type="button"
           className="tf-btn"
-          disabled={disabled || runningReady}
+          disabled={disabled || runningReady || full}
           onClick={() => void onRunReady(true)}
-          title={tr('运行所有就绪的待执行点（含曾人工停止的点）和就绪的过期点，最多同时运行 3 个，可能消耗额度')}
+          title={runWithStaleTitle(limit, runningCount, readyWithStaleCount)}
         >
           <RotateCcw size={16} />
           <span className="tf-tabular">{tr('运行就绪点（含过期点 {0}）', staleCount)}</span>
+          {full && <RunLimitFull limit={limit} running={runningCount} />}
         </button>
       )}
       {children}
