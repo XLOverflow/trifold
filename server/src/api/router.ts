@@ -11,7 +11,7 @@ import type {
 } from '../../../shared/interfaces.ts';
 import {
   AUTO_SPAWNS, isAutoSpawnLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
-  type Edge, type GraphPatchOp, type Point, type PointConclusion, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
+  type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
@@ -28,7 +28,7 @@ import {
   gateNotDueReason, questionId, runConclusionPatch, runDriftReason,
   TASK_DESCRIPTION_CHANGED,
   EdgeConflictError, outdatedPatch,
-  graphPatchProblem, InvalidPatchError, PreviewChangedError, previewGraphPatch,
+  graphPatchProblem, InvalidPatchError, PreviewChangedError, previewGraphPatch, REVIEWED_OPS,
   type TransactionalStore,
 } from '../core/graph.ts';
 import {
@@ -1000,8 +1000,22 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             return sendError(res, 400, 'previewId must be a string');
           }
           const ops = body.ops as GraphPatchOp[];
-          if (sub === 'preview-patch') return sendJson(res, 200, previewGraphPatch(store, goalId, ops));
-          const resPatch = applyGraphPatch(store, goalId, ops, body.reason || '应用图谱改动预览', body.previewId);
+          // A launch that has not reached the store yet also blocks a delete.
+          const doomed = () => {
+            const tasks = new Set(ops.flatMap(op => op.op === 'delete_task' ? [op.taskId] : []));
+            return [
+              ...ops.flatMap(op => op.op === 'delete_point' ? store.getPoint(op.pointId) ?? [] : []),
+              ...tasks.size ? store.listPoints(goalId).filter(p => tasks.has(p.taskId)) : [],
+              // A Point moved into a Task that the same patch deletes goes with it.
+              ...ops.flatMap(op => op.op === 'move_point' && tasks.has(op.taskId) ? store.getPoint(op.pointId) ?? [] : []),
+            ];
+          };
+          if (sub === 'preview-patch') {
+            // Checked on its own: inside another transaction the preview could not roll back.
+            deleteIdle(doomed, () => null);
+            return sendJson(res, 200, previewGraphPatch(store, goalId, ops));
+          }
+          const resPatch = deleteIdle(doomed, () => applyGraphPatch(store, goalId, ops, body.reason || '应用图谱改动预览', body.previewId as string | undefined));
           eventBus.publish({ type: 'graph.changed', goalId });
           const snapshot = store.getGoalGraphSnapshot(goalId, runner.getLiveRunIds()) || undefined;
           sendJson(res, 200, { ...resPatch, snapshot });
@@ -1014,16 +1028,40 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             instruction?: string;
             harness?: HarnessKind;
             apply?: boolean;
+            previous?: unknown;
           }>(req);
           if (!body.instruction?.trim()) return sendError(res, 400, 'instruction is required');
-          const plan = await runner.planGraph({
-            goalId,
-            instruction: body.instruction.trim(),
-            harness: body.harness,
-          });
+          const { previous } = body;
+          if (previous !== undefined) {
+            const p = previous as Partial<Record<keyof PreviousPlan, unknown>> | null;
+            if (!p || typeof p !== 'object' || typeof p.summary !== 'string' || !Array.isArray(p.instructions) ||
+                !p.instructions.every(i => typeof i === 'string')) {
+              return sendError(res, 400, 'previous needs instructions (strings), summary and ops');
+            }
+            const problem = graphPatchProblem(p.ops);
+            if (problem) return sendError(res, 400, `Invalid previous plan: ${problem}`);
+          }
+          // The caller cancels by dropping the request: stop the planner and leave no preview.
+          const cancel = new AbortController();
+          res.once('close', () => { if (!res.writableEnded) cancel.abort(); });
+          let plan;
+          try {
+            plan = await runner.planGraph({
+              goalId,
+              instruction: body.instruction.trim(),
+              harness: body.harness,
+              previous: previous as PreviousPlan | undefined,
+              signal: cancel.signal,
+            });
+          } catch (error) {
+            if (cancel.signal.aborted) return;
+            throw error;
+          }
+          if (cancel.signal.aborted) return;
           let staledPointIds: string[] = [];
           let createdPointIds: string[] = [];
-          const applied = Boolean(body.apply);
+          // A plan that deletes is never applied unseen: the caller reviews it and sends it to apply-patch.
+          const applied = Boolean(body.apply) && !plan.ops.some(op => REVIEWED_OPS.includes(op.op));
           if (applied && plan.ops.length > 0) {
             const resPatch = applyGraphPatch(store, goalId, plan.ops, `自然语言改图: ${body.instruction.trim().slice(0, 60)}`);
             staledPointIds = resPatch.staledPointIds;
@@ -1031,10 +1069,13 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             eventBus.publish({ type: 'graph.changed', goalId });
           }
           let previewId: string | undefined, problem: string | undefined;
+          let removal = {};
           if (!applied) {
             // The plan is paid for: return it with the reason instead of failing the request.
             try {
-              ({ staledPointIds, previewId } = previewGraphPatch(store, goalId, plan.ops));
+              let preview;
+              ({ staledPointIds, previewId, ...preview } = previewGraphPatch(store, goalId, plan.ops));
+              removal = preview;
             } catch (error) {
               problem = error instanceof Error ? error.message : String(error);
             }
@@ -1050,6 +1091,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             snapshot,
             previewId,
             problem,
+            ...removal,
           });
           return;
         }

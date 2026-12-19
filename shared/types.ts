@@ -453,15 +453,39 @@ export type GraphPatchOp =
       op: 'add_edge';
       fromPointId: string;
       toPointId: string;
-    };
+    }
+  | { op: 'remove_edge'; fromPointId: string; toPointId: string }
+  /** Removes the Point with its edges and Run history. Refused for a human-locked or running Point. */
+  | { op: 'delete_point'; pointId: string }
+  /** Moves the Point to another Task of the same Goal, keeping its edges. Refused for a running Point. */
+  | { op: 'move_point'; pointId: string; taskId: string }
+  /** A new description outdates the Task's finished Points, as a manual edit does. */
+  | { op: 'update_task'; taskId: string; title?: string; description?: string }
+  | { op: 'archive_task'; taskId: string }
+  /** Removes the Task with its Points, their edges and Run history. Refused if one of them is human-locked or running. */
+  | { op: 'delete_task'; taskId: string };
+
+/** A plan not yet applied, sent back with a follow-up instruction so the planner revises it instead of starting over. */
+export interface PreviousPlan {
+  /** Every instruction behind the plan, oldest first. */
+  instructions: string[];
+  summary: string;
+  ops: GraphPatchOp[];
+}
 
 export interface PlanResult {
   summary: string;
   ops: GraphPatchOp[];
   plannerHarness: HarnessKind;
+  /** This planning call only; fields the harness did not report are absent. Not stored. */
+  usage?: RunUsage;
   applied: boolean;
   /** Without `apply`, what applying the plan now would outdate. */
   staledPointIds: string[];
+  /** Without `apply`: Points the plan deletes, Points left with one input fewer, and Run records deleted with them. */
+  deletedPointIds?: string[];
+  inputLostPointIds?: string[];
+  deletedRunCount?: number;
   createdPointIds: string[];
   snapshot?: GoalGraphSnapshot;
   /** Send it when applying: the server refuses if the previewed change no longer has the same effect. */

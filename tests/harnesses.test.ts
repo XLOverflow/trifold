@@ -16,7 +16,7 @@ import { promisify } from 'node:util';
 import { zstdCompressSync } from 'node:zlib';
 import type {
   CommitOrganizedGoalsResult, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizeSessionItem, OrganizeSessionsPlan,
-  RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
+  PlanResult, RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
 } from '../shared/types.ts';
 import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler } from '../server/src/api/router.ts';
@@ -2337,6 +2337,28 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   await assert.rejects(runner.planGraph({ goalId, instruction: 'invalid patch' }), /Invalid graph patch/);
 });
 
+test('a follow-up sends the previous plan and earlier instructions to the same read-only planner', async t => {
+  const { goalId, bin, runner } = fixture(t);
+  // Exits unless sandboxed like any planner. Keeps the previous ops, minus the one the follow-up rejects.
+  writeFileSync(bin, `#!/usr/bin/env node
+if (!process.argv.includes('read-only') || !process.argv.includes('--ephemeral') || process.env.TRIFOLD_POINT_ID) process.exit(1);
+const input = require('node:fs').readFileSync(0, 'utf8');
+const line = name => input.split('\\n').find(l => l.startsWith(name + ': '))?.slice(name.length + 2);
+const previous = line('Previous plan');
+const ops = previous ? JSON.parse(previous).ops.filter(op => !line('Follow-up instruction').includes(op.title)) : [{op:'create_task',title:'First'}];
+const text = JSON.stringify({summary: JSON.stringify({ earlier: line('Earlier instructions'), first: line('Instruction') ?? null }), ops});
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+`, { mode: 0o755 });
+  const first = await runner.planGraph({ goalId, instruction: 'Split it' });
+  assert.deepEqual(JSON.parse(first.summary), { first: 'Split it' });
+  const ops = [{ op: 'create_task' as const, title: 'Keep' }, { op: 'create_task' as const, title: 'Drop' }];
+  const next = await runner.planGraph({
+    goalId, instruction: 'No Drop please', previous: { instructions: ['Split it', 'Add two'], summary: 'Two tasks', ops },
+  });
+  assert.deepEqual(next.ops, [ops[0]]);
+  assert.deepEqual(JSON.parse(next.summary), { earlier: '["Split it","Add two"]', first: null });
+});
+
 test('trimmed CODEX_HOME controls model discovery, native lookup, listing and SQLite metadata', async t => {
   const { store, runner } = fixture(t);
   isolateHome(t, store.dataDir);
@@ -4554,6 +4576,44 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     await cli('auto', goalId, 'off');
     await cli('stop', next);
     assert.equal(store.getPoint(next)?.status, 'pending');
+  } finally {
+    await runner.shutdown();
+  }
+});
+
+test('dropping a plan request stops the planner; a finished plan reports only the usage it has', { timeout: 15000 }, async t => {
+  const { runner, apiUrl, goalId, bin } = await httpFixture(t);
+  const gateDir = mkdtempSync(join(tmpdir(), 'trifold-plan-cancel-'));
+  t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+  const ready = join(gateDir, 'ready');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+if (fs.readFileSync(0, 'utf8').includes('Instruction: Hold')) { fs.writeFileSync(${JSON.stringify(ready)}, '1'); setInterval(() => {}, 1000); }
+else console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ summary: 'ok', ops: [] }) } }));
+`, { mode: 0o755 });
+  const waitFor = async (check: () => boolean | Promise<boolean>, label: string) => {
+    const deadline = Date.now() + 8000;
+    while (!await check()) {
+      assert.ok(Date.now() < deadline, `timed out waiting for ${label}`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  };
+  const planners = async () => ((await (await fetch(apiUrl + '/api/health')).json()) as { activePlannerCount: number }).activePlannerCount;
+  const plan = (instruction: string, signal?: AbortSignal) => fetch(`${apiUrl}/api/goals/${goalId}/plan`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ instruction, harness: 'codex' }), signal,
+  });
+  try {
+    const abort = new AbortController();
+    const pending = plan('Hold', abort.signal);
+    await waitFor(() => existsSync(ready), 'planner started');
+    assert.equal(await planners(), 1);
+    abort.abort();
+    await assert.rejects(pending, /abort/i);
+    await waitFor(async () => await planners() === 0, 'planner stopped');
+
+    const done = await (await plan('Go')).json() as PlanResult;
+    assert.equal(typeof done.usage?.durationMs, 'number');
+    assert.equal(done.usage?.inputTokens, undefined, 'a count the harness did not report stays absent');
   } finally {
     await runner.shutdown();
   }

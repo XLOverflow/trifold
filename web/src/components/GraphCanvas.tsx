@@ -28,6 +28,7 @@ import type {
   Point,
   Task,
 } from '../../../shared/types.ts';
+import type { PlanPreviewGraph } from '../lib/plan-preview.ts';
 import {
   BADGE_CLEARANCE,
   CANVAS_PAD,
@@ -70,8 +71,14 @@ interface GraphCanvasProps {
   selectedPointId: string | null;
   focusedTaskId: string | null;
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
+  /** A click on the empty canvas, as opposed to a drag that pans it. */
+  onClearSelection?: () => void;
   onOpenCreatePoint: (taskId?: string) => void;
   onContinuePoint: (point: Point) => void;
+  /** A plan drawn on the graph before it is applied. */
+  preview?: Pick<PlanPreviewGraph, 'added' | 'changed' | 'removed' | 'stale' | 'inputLost' | 'movedFrom' | 'changedTasks' | 'archivedTasks' | 'deletedTasks'> | null;
+  /** Changes with each new plan preview; the view then moves to what the plan changes. */
+  previewKey?: number;
 }
 
 /** Dots at fixed places on the canvas. Zooming out drops every other one, so they never crowd together. */
@@ -192,7 +199,6 @@ function CrossTaskReturnBadge({
 function edgeHighlightStyle(
   edge: Edge,
   focusLineage: FocusLineage | null,
-  isHoverFocus: boolean,
 ): { stroke: string; marker: string; opacity: number } | null {
   if (!focusLineage || !focusLineage.highlightedEdgeIds.has(edge.id)) return null;
   if (focusLineage.readEdgeIds.has(edge.id)) {
@@ -202,7 +208,8 @@ function edgeHighlightStyle(
     (edge.fromPointId === focusLineage.activeId ||
       focusLineage.downstreamBlastIds.has(edge.fromPointId)) &&
     focusLineage.downstreamBlastIds.has(edge.toPointId);
-  if (isHoverFocus && isBlastEdge) {
+  // Downstream keeps its own colour when the Point is selected too, so the two directions read apart.
+  if (isBlastEdge) {
     return { stroke: 'var(--color-stale)', marker: 'url(#tf-arrow-blast)', opacity: 0.95 };
   }
   return { stroke: 'var(--color-accent)', marker: 'url(#tf-arrow-ink)', opacity: 1 };
@@ -224,8 +231,11 @@ export function GraphCanvas({
   selectedPointId,
   focusedTaskId,
   onSelectPoint,
+  onClearSelection,
   onOpenCreatePoint,
   onContinuePoint,
+  preview,
+  previewKey,
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const worldRef = useRef<HTMLDivElement | null>(null);
@@ -550,6 +560,31 @@ export function GraphCanvas({
     }
   }, [goalId, viewports, layout, selectedPointId, fitFor, cancelAnimations, applyTransform, absorbScroll]);
 
+  // A new plan preview: show the whole graph when that is readable, otherwise the cards the plan touches.
+  useEffect(() => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (previewKey === undefined || !preview || !rect?.width) return;
+    const whole = fitFor('overview', rect);
+    const hit = layout.nodes.filter(({ point: p }) => preview.added.has(p.id) || preview.changed.has(p.id) || preview.removed.has(p.id)
+      || preview.movedFrom.has(p.id) || preview.stale.has(p.id) || preview.inputLost.has(p.id));
+    let next = whole;
+    if (whole.scale < OPEN_WHOLE_SCALE && hit.length) {
+      const pad = 48;
+      const left = Math.min(...hit.map(n => n.x)), top = Math.min(...hit.map(n => n.y));
+      const w = Math.max(...hit.map(n => n.x + n.width)) - left, h = Math.max(...hit.map(n => n.y + n.height)) - top;
+      const availW = Math.max(1, rect.width - 2 * pad), availH = Math.max(1, rect.height - pad - 60);
+      // No closer than the readable size, so the cards around the changes stay in the picture.
+      const fit = Math.min(READABLE_MIN_SCALE, availW / w, availH / h);
+      // Changes too far apart to read together: start at the first one, at the smallest size that still reads.
+      const scale = Math.max(OPEN_WHOLE_SCALE, fit);
+      const [bx, by, bw, bh] = fit < scale ? [hit[0].x, hit[0].y, hit[0].width, hit[0].height] : [left, top, w, h];
+      next = inReach({ x: pad + (availW - bw * scale) / 2 - bx * scale, y: pad + (availH - bh * scale) / 2 - by * scale, scale }, layout, rect);
+    }
+    cancelAnimations();
+    updateTransform(next);
+    // Only a new plan moves the view; adjusting one leaves it where the reader put it.
+  }, [previewKey]);
+
   // The browser cannot scroll back past zero, so a card left of or above the pane needs a pan of its own.
   const revealFocused = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const id = e.key === 'Tab' && (e.target as HTMLElement).closest<HTMLElement>('[data-point-id]')?.dataset.pointId;
@@ -680,6 +715,7 @@ export function GraphCanvas({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+    if (e.button === 0 && Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) < 4) onClearSelection?.();
   };
 
   if (empty) {
@@ -808,11 +844,14 @@ export function GraphCanvas({
         {/* 1. Task Swimlanes */}
         {layout.lanes.map((lane) => {
           const isFocused = focusedTaskId === lane.taskId;
+          const lanePreview = preview?.added.has(lane.taskId) ? 'new' : preview?.deletedTasks.has(lane.taskId) ? 'deleted' : preview?.archivedTasks.has(lane.taskId) ? 'archived'
+            : preview?.changedTasks.has(lane.taskId) ? 'changed' : undefined;
           return (
             <div
               key={lane.taskId}
               className="tf-lane"
               data-focused={isFocused ? 'true' : 'false'}
+              data-preview={lanePreview}
               style={{
                 left: lane.x,
                 top: lane.y,
@@ -823,6 +862,11 @@ export function GraphCanvas({
               <div className="tf-lane-header" style={{ height: LANE_HEADER_HEIGHT }}>
                 <FolderClosed size={18} aria-hidden="true" />
                 <span className="tf-lane-title tf-clamp-1" title={lane.title}>{lane.title}</span>
+                {lanePreview && (
+                  <span className="tf-lane-preview">
+                    {lanePreview === 'new' ? tr('新任务') : lanePreview === 'deleted' ? tr('将删除，不能恢复') : lanePreview === 'archived' ? tr('将归档') : tr('有改动')}
+                  </span>
+                )}
                 <span className="tf-lane-count tf-tabular">{lane.doneCount}/{lane.pointCount}</span>
                 {lane.description && <span className="tf-lane-count tf-clamp-1">· {lane.description}</span>}
                 {!lane.isVirtual && (
@@ -887,8 +931,10 @@ export function GraphCanvas({
             const raised: ReactNode[] = [];
             const base = layout.edges.map(({ edge, path, crossTaskReturn }) => {
               if (crossTaskReturn) return null;
-              const highlight = edgeHighlightStyle(edge, focusLineage, isHoverFocus);
-              const dimmed = focusLineage !== null && highlight === null;
+              // A dependency the plan removes keeps that look, even on the focused card's lineage.
+              const removed = preview?.removed.has(edge.id) ?? false;
+              const highlight = removed ? null : edgeHighlightStyle(edge, focusLineage);
+              const dimmed = !removed && focusLineage !== null && highlight === null;
               // The steps of one Task are the main line. What a Task takes from another stays quieter until asked for.
               const crossTask = layout.nodesById.get(edge.fromPointId)?.taskId !== layout.nodesById.get(edge.toPointId)?.taskId;
               const baseOpacity = dimmed ? (isHoverFocus ? 0.16 : 0.42) : (crossTask ? 0.6 : 0.95);
@@ -928,6 +974,8 @@ export function GraphCanvas({
                   strokeLinecap="round"
                   markerEnd="url(#tf-arrow-default)"
                   opacity={highlight !== null ? 0 : baseOpacity}
+                  {...(preview?.added.has(edge.id) && { strokeDasharray: '6 4', strokeWidth: 2 })}
+                  {...(removed && { strokeDasharray: '2 5', stroke: 'var(--color-danger)', markerEnd: undefined })}
                   style={{ transition: 'opacity 160ms ease' }}
                 />
               );
@@ -986,7 +1034,21 @@ export function GraphCanvas({
             !isBlast &&
             !isUnlinkedReadSource;
 
-          const continueVisible = hoveredPointId === point.id || selected;
+          const planned = preview?.added.has(point.id) ?? false;
+          // What the plan does to this card besides the sign: the strongest effect sets the outline, every one is named.
+          const effect = preview?.stale.has(point.id) ? 'stale' : preview?.inputLost.has(point.id) ? 'input-lost'
+            : preview?.movedFrom.has(point.id) || preview?.archivedTasks.has(point.taskId) || preview?.deletedTasks.has(point.taskId) ? 'note' : undefined;
+          const effectLabel = effect && [
+            preview?.stale.has(point.id) && (point.pendingQuestion ? tr('要重新拍板') : tr('将过期')),
+            preview?.inputLost.has(point.id) && tr('少一个输入'),
+            preview?.movedFrom.has(point.id) && tr('原在「{0}」', preview.movedFrom.get(point.id)!),
+            // A deleted Point does not come back with its Task.
+            preview?.deletedTasks.has(point.taskId) ? tr('随任务删除，不能恢复')
+              : preview?.archivedTasks.has(point.taskId) && (preview.removed.has(point.id) ? tr('将删除，不能恢复') : tr('随任务归档')),
+          ].filter(Boolean).join(' · ');
+          // The row of badges above a card fills the gap to the card before it, so a label there joins the row.
+          const hasBadges = archivedInputs.has(point.id) || crossTaskReturns.inputs.has(point.id) || crossTaskReturns.outputs.has(point.id);
+          const continueVisible = !planned && (hoveredPointId === point.id || selected);
 
           return (
             <div key={point.id} style={{ display: 'contents' }}>
@@ -995,6 +1057,10 @@ export function GraphCanvas({
                 className="tf-node-card"
                 data-point-id={point.id}
                 data-status={notDue ? 'pending' : point.status}
+                data-preview={planned ? 'new' : preview?.removed.has(point.id) ? 'removed' : preview?.changed.has(point.id) ? 'changed' : undefined}
+                data-preview-effect={effect}
+                data-effect-label={effectLabel || undefined}
+                data-badges={hasBadges ? 'true' : undefined}
                 data-live={live ? 'true' : 'false'}
                 data-selected={selected ? 'true' : 'false'}
                 data-dimmed={isDimmed ? 'true' : 'false'}
@@ -1051,7 +1117,7 @@ export function GraphCanvas({
                 )}
               </button>
 
-              {(archivedInputs.has(point.id) || crossTaskReturns.inputs.has(point.id) || crossTaskReturns.outputs.has(point.id)) && (() => {
+              {hasBadges && (() => {
                 const inItems = crossTaskReturns.inputs.get(point.id);
                 const outItems = crossTaskReturns.outputs.get(point.id);
                 const inActive = inItems?.some((item) => focusLineage?.highlightedEdgeIds.has(item.edgeId)) ?? false;
@@ -1099,6 +1165,7 @@ export function GraphCanvas({
                         onHover={onHoverCard}
                       />
                     )}
+                    {effectLabel && <span className="tf-preview-label" data-kind={effect}>{effectLabel}</span>}
                   </div>
                 );
               })()}
@@ -1152,7 +1219,7 @@ export function GraphCanvas({
               }}
             >
               {arcs.map(({ edge, path }) => {
-                const highlight = edgeHighlightStyle(edge, focusLineage, isHoverFocus);
+                const highlight = !preview?.removed.has(edge.id) && edgeHighlightStyle(edge, focusLineage);
                 if (!highlight) return null;
                 return (
                   <Fragment key={edge.id}>

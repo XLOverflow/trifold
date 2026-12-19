@@ -241,7 +241,9 @@ function seed({ store, eventBus }) {
     conclusion: { ...conclusion('Trials complete'), highlights: ['No limit breaches'], artifacts: ['trials.csv'] },
   });
   return {
-    target, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session,
+    target, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery,
+    // The last three Points of the first Task, for splitting it.
+    tail: store.listPoints(main.id).filter(p => p.taskId === research.id).slice(-3),
     questionId: store.getGoalGraphSnapshot(main.id, []).points.find(p => p.id === gate.id).questionId,
     priorRunId: prior.id,
     history, size, count: store.listPoints(main.id).length,
@@ -2515,6 +2517,33 @@ function createPageChecks(fixture, width, height) {
     } finally { window.fetch = fetch; }
   });
 
+  function planResponse(title, previewId) {
+    return Response.json({
+      summary: title, plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [],
+      ops: [{ op: 'create_task', title }], previewId,
+    });
+  }
+
+  scenarios.set('stop a plan being generated', async () => {
+    const { fetch } = window;
+    let signal;
+    window.fetch = (url, init) => url.endsWith('/plan')
+      ? (signal = init.signal, new Promise((_, reject) => signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))))
+      : fetch(url, init);
+    try {
+      setVal($('.tf-command-form textarea'), 'Stop me');
+      await click('.tf-command-form button', '生成改动预览');
+      await wait(() => find('.tf-command-form button', '取消生成'), 'stop button while planning');
+      await reachable(find('.tf-command-form button', '取消生成'));
+      await click('.tf-command-form button', '取消生成');
+      await wait(() => find('.tf-command-form button', '生成改动预览'), 'planning stopped');
+      check(signal?.aborted, 'stopping must abort the plan request');
+      check(!$('.tf-plan-bar') && !find('.tf-toast', '规划失败'), 'a stopped plan must leave no preview and no error');
+      check($('.tf-command-form textarea').value === 'Stop me', 'stopping a plan lost the words');
+      setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
   scenarios.set('plan preview after goal switch', async () => {
     const { fetch } = window;
     const reply = Promise.withResolvers();
@@ -2530,7 +2559,8 @@ function createPageChecks(fixture, width, height) {
       if (url.endsWith('/preview-patch')) return Promise.resolve(Response.json(recheck, { status: recheck.error ? 409 : 200 }));
       return fetch(url, init);
     };
-    const preview = '[aria-label="图谱改动预览"]';
+    // The bar holds the outcome and the buttons; the side panel lists the changes.
+    const preview = '.tf-plan-bar';
     const main = $(nav + ' button[aria-current="true"]').title;
     try {
       const input = $('.tf-command-form textarea');
@@ -2538,8 +2568,8 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-command-form button', '生成改动预览');
       await goal(fixture.target.title);
       reply.resolve(Response.json({
-        summary: 'Split', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [],
-        ops: [{ op: 'create_task', title: 'Planned task' }], previewId: 'v_1',
+        summary: 'Planned task', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [],
+        ops: [{ op: 'create_task', title: 'Planned task' }], previewId: 'v_1', usage: { durationMs: 12300, outputTokens: 240 },
       }));
       await audit('preview ready elsewhere', () => !!find('.tf-toast', '切回该目标查看'));
       check(!$(preview), 'preview leaked into another goal');
@@ -2547,6 +2577,8 @@ function createPageChecks(fixture, width, height) {
       await audit('preview restored', () => !!find(preview, 'Planned task') && cards() === fixture.count);
       await reachable($(preview + ' .tf-btn-primary'));
       await reachable(find(preview + ' button', '取消'));
+      check(!!find(preview, '用时 12.3s') && !!find(preview, '输出 240') && !find(preview, '输入 '),
+        'plan usage must show what was reported and leave out what was not');
       setVal($('.tf-command-form textarea'), 'Newer words');
       await click(preview + ' button', '应用改动');
       await audit('preview checked again', () => !!find(preview, '应用后有 1 个已完成的步骤') && !!find('.tf-toast', '图已变化'));
@@ -2564,6 +2596,424 @@ function createPageChecks(fixture, width, height) {
       setVal($('.tf-command-form textarea'), '');
       check(JSON.stringify(applied) === JSON.stringify(['v_1', 'v_2', 'v_3'].map(id => ['/api/goals/' + fixture.session.goalId + '/apply-patch', id])),
         'wrong preview destination or ID: ' + applied);
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('independent goal previews', async () => {
+    const { fetch } = window;
+    const main = $(nav + ' button[aria-current="true"]').title;
+    const input = () => $('.tf-command-form textarea');
+    const preview = '.tf-plan-bar';
+    window.fetch = (url, init) => url.endsWith('/plan')
+      ? Promise.resolve(planResponse(JSON.parse(init.body).instruction)) : fetch(url, init);
+    async function generate(title) {
+      await wait(() => input() && !input().disabled, 'composer ready');
+      setVal(input(), title);
+      await click('.tf-command-form button', '生成改动预览');
+      await wait(() => find(preview, title), title);
+    }
+    try {
+      await generate('First task');
+      await goal(fixture.target.title);
+      await generate('Second task');
+      await goal(main);
+      await audit('first goal after second preview', () => cards() === fixture.count);
+      check(find(preview, 'First task'), 'the second goal overwrote the first preview');
+      if ($(preview)) await click(preview + ' button', '取消');
+      setVal(input(), '');
+      await goal(fixture.target.title);
+      // The words moved into the plan, so the box is empty until the plan is dismissed.
+      await wait(() => input()?.value === '' && find(preview, 'Second task'), 'second goal restored');
+      if ($(preview)) await click(preview + ' button', '取消');
+      setVal(input(), '');
+      await goal(main);
+      await wait(() => cards() === fixture.count, 'back to main goal');
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('concurrent goal previews', async () => {
+    const { fetch } = window;
+    const main = $(nav + ' button[aria-current="true"]').title;
+    const input = () => $('.tf-command-form textarea');
+    const preview = '.tf-plan-bar';
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    const firstUrl = '/api/goals/' + fixture.session.goalId + '/plan';
+    const secondUrl = '/api/goals/' + fixture.target.id + '/plan';
+    const requests = [];
+    window.fetch = (url, init) => {
+      if (!url.endsWith('/plan')) return fetch(url, init);
+      requests.push(url);
+      if (url === firstUrl) return first.promise;
+      if (url === secondUrl) return second.promise;
+      throw new Error('Unexpected plan destination: ' + url);
+    };
+    async function generate(title) {
+      await wait(() => input() && !input().disabled, 'composer ready');
+      setVal(input(), title);
+      await click('.tf-command-form button', '生成改动预览');
+    }
+    try {
+      await generate('First pending plan');
+      await goal(fixture.target.title);
+      await generate('Second pending plan');
+      check(JSON.stringify(requests) === JSON.stringify([firstUrl, secondUrl]), 'wrong concurrent plan destinations');
+      second.resolve(planResponse('Second arrived first'));
+      await audit('second preview arrives first', () => !!find(preview, 'Second arrived first'));
+      first.resolve(planResponse('First arrived last'));
+      await goal(main);
+      await audit('late first preview restored', () => cards() === fixture.count && !!find(preview, 'First arrived last'));
+      await click(preview + ' button', '取消');
+      setVal(input(), '');
+      await goal(fixture.target.title);
+      await audit('second preview survives late first response', () => !!find(preview, 'Second arrived first'));
+      await click(preview + ' button', '取消');
+      setVal(input(), '');
+      await goal(main);
+      await wait(() => cards() === fixture.count, 'back to main goal');
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('goal switch while applying preview', async () => {
+    const { fetch } = window;
+    const main = $(nav + ' button[aria-current="true"]').title;
+    const input = () => $('.tf-command-form textarea');
+    const reply = Promise.withResolvers();
+    let attempts = 0;
+    window.fetch = (url, init) => {
+      if (url.endsWith('/plan')) return Promise.resolve(planResponse('Apply me'));
+      if (url.endsWith('/apply-patch')) {
+        if (++attempts === 1) return Promise.resolve(Response.json({ error: 'Test apply failure' }, { status: 500 }));
+        return reply.promise;
+      }
+      return fetch(url, init);
+    };
+    try {
+      setVal(input(), ' Apply me ');
+      await click('.tf-command-form button', '生成改动预览');
+      await click('.tf-plan-bar button', '应用改动');
+      await wait(() => find('.tf-toast', 'Test apply failure'), 'failed apply notification');
+      check(input().value === '' && find('.tf-plan-bar', 'Apply me'), 'failed apply lost the preview or refilled the box');
+      find('.tf-toast', 'Test apply failure').querySelector('button').click();
+      await click('.tf-plan-bar button', '应用改动');
+      await goal(fixture.target.title);
+      await wait(() => input() && !input().disabled, 'other composer');
+      setVal(input(), 'Other draft');
+      await goal(main);
+      await audit('applying after return', () => cards() === fixture.count && !!$('.tf-plan-bar .tf-btn-primary:disabled'));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await frame();
+      check($('.tf-plan-bar') && attempts === 2, 'Escape dismissed a pending apply or the retry ran twice');
+      reply.resolve(Response.json({ staledPointIds: [] }));
+      await wait(() => !$('.tf-plan-bar'), 'delayed apply completed');
+      check(input().value === '', 'the remounted composer kept the applied draft');
+      await goal(fixture.target.title);
+      await wait(() => input()?.value === 'Other draft', 'other draft preserved');
+      setVal(input(), '');
+      await goal(main);
+      await wait(() => cards() === fixture.count, 'back to main goal');
+    } finally { window.fetch = fetch; }
+  });
+
+  // Opens the itemised plan if the layout starts with it closed, as a keyboard user would with the bar's button.
+  async function openReview() {
+    const closed = !$('.tf-plan-review');
+    if (closed) await click('.tf-plan-bar button', '改动明细');
+    await wait(() => $('.tf-plan-review'), 'plan details');
+    if (closed) check(document.activeElement?.closest('.tf-plan-review'), 'opening the details left the keyboard focus behind them');
+    for (const el of all('.tf-plan-review button')) {
+      check(el.tabIndex >= 0, describe(el) + ' cannot be reached with Tab');
+      await reachable(el);
+    }
+  }
+  async function closeReview() {
+    if (innerWidth >= 780) return;
+    await click('.tf-plan-review button[aria-label="收起明细"]');
+    check(document.activeElement?.closest('.tf-plan-bar'), 'closing the details lost the keyboard focus');
+  }
+  function planned(body) {
+    return Response.json({ summary: 'Tidy up', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [], ...body });
+  }
+
+  scenarios.set('plan removal preview', async () => {
+    const { fetch } = window;
+    const { rich, spawned, blocked, gate, session } = fixture;
+    const applied = [];
+    const ops = [
+      { op: 'delete_point', pointId: rich.id },
+      { op: 'remove_edge', fromPointId: gate.id, toPointId: blocked.id },
+      { op: 'update_point', pointId: spawned.id, title: 'Renamed' },
+    ];
+    window.fetch = (url, init) => {
+      if (url.endsWith('/plan')) {
+        return Promise.resolve(planned({ ops, staledPointIds: [session.id], inputLostPointIds: [spawned.id, blocked.id], deletedRunCount: 1, previewId: 'v_rm' }));
+      }
+      if (url.endsWith('/apply-patch')) {
+        applied.push(JSON.parse(init.body).previewId);
+        return Promise.resolve(Response.json({ staledPointIds: [session.id], deletedPointIds: [rich.id] }));
+      }
+      return fetch(url, init);
+    };
+    const card = id => $(`.tf-node-card[data-point-id="${id}"]`);
+    try {
+      setVal($('.tf-command-form textarea'), 'Drop the review');
+      await click('.tf-command-form button', '生成改动预览');
+      await audit('removal on the graph', () => card(rich.id)?.dataset.preview === 'removed');
+      check(card(spawned.id).dataset.preview === 'changed' && card(spawned.id).dataset.previewEffect === 'input-lost',
+        'the locked point is not marked as changed and losing an input');
+      check(card(blocked.id).dataset.effectLabel === '少一个输入', 'a point losing an input is not labelled');
+      check(card(session.id).dataset.previewEffect === 'stale' && card(session.id).dataset.effectLabel === '将过期',
+        'a point that would go stale is not marked on the graph');
+      check(all('.tf-canvas-viewport [stroke-dasharray="2 5"]').length >= 3, 'removed dependencies are not drawn as removed');
+      check(cards() === fixture.count, 'a removed point left the graph before applying');
+      check(find('.tf-plan-bar', '−2') && find('.tf-plan-bar', '~1') && find('.tf-plan-bar', '应用后有 1 个'), 'bar counts or stale note missing');
+      await openReview();
+      await click('.tf-plan-rows button', 'Exposure limits');
+      await wait(() => find('.tf-plan-detail', '1 条运行记录'), 'deletion names the run records it takes');
+      await click('.tf-plan-rows button', 'Verify revised limits');
+      await audit('removal details', () => !!find('.tf-plan-detail', '已锁定，标题和要求不会被改'));
+      check(find('.tf-plan-effects', '将过期') && find('.tf-plan-effects', '少一个输入'), 'effects list missing');
+      await closeReview();
+      await reachable(find('.tf-plan-bar button', '应用改动'));
+      await click('.tf-plan-bar button', '应用改动');
+      await wait(() => !$('.tf-plan-bar'), 'removal applied');
+      check(JSON.stringify(applied) === '["v_rm"]', 'applied with the wrong preview: ' + applied);
+      setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('plan splits a task', async () => {
+    const { fetch } = window;
+    const { research, delivery, tail, gate } = fixture;
+    const applied = [];
+    const ops = [
+      { op: 'create_task', tempId: 'split', title: 'Hedge follow-up' },
+      ...tail.map(p => ({ op: 'move_point', pointId: p.id, taskId: 'split' })),
+      { op: 'update_task', taskId: research.id, title: 'Exposure review', description: 'Limits only' },
+      { op: 'archive_task', taskId: delivery.id },
+    ];
+    window.fetch = (url, init) => {
+      if (url.endsWith('/plan')) return Promise.resolve(planned({ ops, previewId: 'v_split' }));
+      if (url.endsWith('/apply-patch')) {
+        applied.push(JSON.parse(init.body).previewId);
+        return Promise.resolve(Response.json({ staledPointIds: [], deletedPointIds: [] }));
+      }
+      return fetch(url, init);
+    };
+    const card = id => $(`.tf-node-card[data-point-id="${id}"]`);
+    const lane = title => all('.tf-lane').find(el => el.querySelector('.tf-lane-title')?.textContent === title);
+    const inside = (el, box) => {
+      const a = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+      return a.left >= b.left && a.right <= b.right && a.top >= b.top && a.bottom <= b.bottom;
+    };
+    try {
+      setVal($('.tf-command-form textarea'), 'Move the last three points into their own task');
+      await click('.tf-command-form button', '生成改动预览');
+      await audit('split on the graph', () => lane('Hedge follow-up')?.dataset.preview === 'new');
+      check(cards() === fixture.count, 'moving changed the number of cards');
+      for (const p of tail) {
+        check(card(p.id).dataset.preview === 'changed' && card(p.id).dataset.effectLabel?.includes('原在「Risk analysis」'),
+          `"${p.title}" does not say where it came from`);
+        check(inside(card(p.id), lane('Hedge follow-up')), `"${p.title}" is not drawn in the new task`);
+      }
+      check(lane('Exposure review')?.dataset.preview === 'changed' && find('.tf-lane-preview', '有改动'), 'the renamed task is not marked');
+      check(lane('Release checks')?.dataset.preview === 'archived' && card(gate.id).dataset.effectLabel === '随任务归档',
+        'the archived task or its points are not marked');
+      check(find('.tf-plan-bar', '+1') && find('.tf-plan-bar', '~4') && find('.tf-plan-bar', '−1'), 'bar counts are wrong');
+      await openReview();
+      await click('.tf-plan-rows button', tail[0].title);
+      await wait(() => find('.tf-plan-detail del', 'Risk analysis') && find('.tf-plan-detail ins', 'Hedge follow-up'),
+        'the move shows the task before and after');
+      check(find('.tf-plan-detail del', 'Risk analysis') && find('.tf-plan-detail ins', 'Exposure review')
+        && find('.tf-plan-detail ins', 'Limits only'), 'the task edit does not show before and after');
+      await audit('split details', () => !!find('.tf-plan-detail', `${gate.title}`) && !!find('.tf-plan-detail', '随任务一起收起'));
+      await closeReview();
+      await reachable(find('.tf-plan-bar button', '应用改动'));
+      await click('.tf-plan-bar button', '应用改动');
+      await wait(() => !$('.tf-plan-bar'), 'split applied');
+      check(JSON.stringify(applied) === '["v_split"]', 'applied with the wrong preview: ' + applied);
+      setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('plan deletes a task', async () => {
+    const { fetch } = window;
+    const { delivery, gate } = fixture;
+    window.fetch = (url, init) => url.endsWith('/plan')
+      ? Promise.resolve(planned({ ops: [{ op: 'delete_task', taskId: delivery.id }], previewId: 'v_task', deletedPointIds: [gate.id] }))
+      : fetch(url, init);
+    const lane = title => all('.tf-lane').find(el => el.querySelector('.tf-lane-title')?.textContent === title);
+    try {
+      setVal($('.tf-command-form textarea'), 'Delete the release checks task');
+      await click('.tf-command-form button', '生成改动预览');
+      await audit('deleted task on the graph', () => lane('Release checks')?.dataset.preview === 'deleted');
+      const card = $(`.tf-node-card[data-point-id="${gate.id}"]`);
+      check(cards() === fixture.count && card.dataset.preview === 'removed' && card.dataset.effectLabel === '随任务删除，不能恢复',
+        'the points of the deleted task are not marked as deleted');
+      check(find('.tf-lane-preview', '将删除，不能恢复') && find('.tf-plan-bar', '会删除 1 个任务，不能恢复。') && find('.tf-plan-bar', '−1'),
+        'the task or the bar does not say the task is deleted for good');
+      await openReview();
+      await audit('deleted task details', () => !!find('.tf-plan-detail', gate.title) && !!find('.tf-plan-detail', '一起删除，不能恢复') &&
+        !!find('.tf-plan-detail', '条运行记录') && !find('.tf-plan-detail', '随任务一起收起'));
+      await closeReview();
+      await click('.tf-plan-bar button', '取消');
+      await wait(() => !$('.tf-plan-bar') && !lane('Release checks')?.dataset.preview, 'plan cancelled');
+      setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('adjust plan items', async () => {
+    const { fetch } = window;
+    const { rich, blocked, failed, spawned } = fixture;
+    const goalId = rich.goalId, taskId = rich.taskId;
+    const ops = [
+      { op: 'create_point', tempId: 'n1', taskId, title: 'Draft memo', prompt: 'Write the memo', dependsOn: [rich.id] },
+      { op: 'create_point', taskId, title: 'Review memo', prompt: 'Read the memo', dependsOn: ['n1'] },
+      { op: 'add_edge', fromPointId: 'n1', toPointId: blocked.id },
+      { op: 'create_point', taskId, title: 'Side note', prompt: 'Note it' },
+      { op: 'update_point', pointId: failed.id, prompt: 'Load the data again' },
+      { op: 'update_point', pointId: spawned.id, title: 'Ignored' },
+      { op: 'create_task', tempId: 't1', title: 'Follow-up' },
+      { op: 'create_point', taskId: 't1', title: 'Plan follow-up', prompt: 'List next steps' },
+    ];
+    const sent = [];
+    let plans = 0;
+    // Only the planner is stubbed. Rechecks and the apply go to the real server.
+    window.fetch = (url, init) => {
+      if (url.endsWith('/plan')) { plans++; return Promise.resolve(planned({ ops, previewId: 'v_planner' })); }
+      if (url.endsWith('/preview-patch') || url.endsWith('/apply-patch')) sent.push([url.split('/').pop(), JSON.parse(init.body)]);
+      return fetch(url, init);
+    };
+    const row = name => all('.tf-plan-rows > li').find(li => li.querySelector('.tf-plan-name')?.textContent.includes(name));
+    const settled = () => !find('.tf-plan-bar', '正在重新核对') && $('.tf-plan-bar .tf-btn-primary:enabled');
+    async function toggle(name, label) {
+      const button = [...row(name).querySelectorAll('.tf-plan-row button')].find(b => b.textContent.includes(label));
+      await reachable(button);
+      button.click();
+      await frame();
+      await wait(settled, `${name} ${label}`);
+    }
+    async function rewrite(name, field, value) {
+      if (row(name).dataset.open !== 'true') row(name).querySelector('.tf-plan-row button').click();
+      await wait(() => row(name).querySelector(`.tf-plan-edit[aria-label="${field}"]`), `${name} ${field} field`);
+      const input = row(name).querySelector(`.tf-plan-edit[aria-label="${field}"]`);
+      setVal(input, value);
+      // Leaving the field saves it. Fired directly: a headless window may not have the focus to send it.
+      input.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      await frame();
+      await wait(settled, `${name} rewritten`);
+    }
+    try {
+      setVal($('.tf-command-form textarea'), 'Write a memo');
+      await click('.tf-command-form button', '生成改动预览');
+      await wait(() => find('.tf-plan-bar', 'Tidy up'), 'plan');
+      await openReview();
+      // Without the new Point, the step after it and the edge from it go too, and the panel says why.
+      await toggle('Draft memo', '去掉');
+      await audit('item taken out', () => row('Review memo')?.dataset.removed === 'true');
+      check(row('Review memo').textContent.includes('一起去掉') && row('Review memo').textContent.includes('Draft memo'), 'no reason for the dependent removal');
+      check(row('memo') && all('.tf-plan-rows > li[data-removed="true"]').length === 3, 'wrong items removed with the new Point');
+      check(!all('.tf-node-card').some(c => c.textContent.includes('memo')), 'a removed item is still drawn');
+      await toggle('Review memo', '恢复');
+      check(!$('.tf-plan-rows > li[data-removed="true"]'), 'restoring a step did not bring back what it needs');
+      await rewrite('Draft memo', '意图与要求', 'Write a one-page memo');
+      await rewrite('Load market history', '意图与要求', 'Load the data twice');
+      await audit('items rewritten', () => row('Load market history')?.querySelector('del')?.textContent === failed.prompt);
+      row('Verify revised limits').querySelector('.tf-plan-row button').click();
+      await wait(() => find('.tf-plan-detail', '已锁定'), 'locked item details');
+      check(!row('Verify revised limits').querySelector('.tf-plan-edit'), 'a locked Point can be rewritten');
+      await toggle('Side note', '去掉');
+      await toggle('Load market history', '去掉');
+      check(plans === 1, 'adjusting the plan called the planner again');
+      const checks = sent.filter(([route]) => route === 'preview-patch');
+      check(checks.length === 6 && checks.at(-1)[1].ops.length === 6, 'each adjustment was not checked again: ' + checks.length);
+      await closeReview();
+      await click('.tf-plan-bar button', '应用改动');
+      await wait(() => !$('.tf-plan-bar'), 'adjusted plan applied');
+      const [, body] = sent.at(-1);
+      check(body.previewId && body.previewId !== 'v_planner' && body.ops.length === 6, 'applied without the new preview ID or with removed items');
+      const graph = await (await fetch(`/api/goals/${goalId}/graph`)).json();
+      const memo = graph.points.find(p => p.title === 'Draft memo');
+      check(memo?.prompt === 'Write a one-page memo' && memo.lockedByHuman === false, 'the edited brief was not written, or it was locked');
+      check(!graph.points.some(p => p.title === 'Side note') && graph.points.find(p => p.id === failed.id).prompt === failed.prompt,
+        'a removed item was applied');
+      // Put the fixture back for the scenarios after this one.
+      for (const p of graph.points.filter(p => ['Draft memo', 'Review memo'].includes(p.title))) {
+        await fetch('/api/points/' + p.id, { method: 'DELETE' });
+      }
+      const task = graph.tasks.find(t => t.title === 'Follow-up');
+      if (task) await fetch('/api/tasks/' + task.id, { method: 'DELETE' });
+      await wait(() => cards() === fixture.count, 'fixture restored');
+      setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('refused plan', async () => {
+    const { fetch } = window;
+    const { rich, spawned } = fixture;
+    let applies = 0;
+    window.fetch = (url, init) => {
+      if (url.endsWith('/plan')) {
+        return Promise.resolve(planned({
+          ops: [{ op: 'update_point', pointId: rich.id, prompt: 'Shorter' }, { op: 'delete_point', pointId: spawned.id }],
+          problem: 'Operation 2 (delete_point): "Verify revised limits" is locked by a person and cannot be deleted by a plan',
+        }));
+      }
+      if (url.endsWith('/apply-patch')) applies++;
+      return fetch(url, init);
+    };
+    try {
+      setVal($('.tf-command-form textarea'), 'Drop the locked check');
+      await click('.tf-command-form button', '生成改动预览');
+      await audit('refused plan', () => !!find('.tf-plan-bar', '这份计划不能应用') && !!find('.tf-plan-bar button', '重新检查'));
+      check(find('.tf-plan-bar', 'locked by a person'), 'the reason is not shown');
+      await openReview();
+      check(find('.tf-plan-refused', '已锁定'), 'the refused deletion is not marked in the details');
+      await closeReview();
+      await click('.tf-plan-bar button', '取消');
+      await wait(() => !$('.tf-plan-bar'), 'refused plan dismissed');
+      check(applies === 0, 'a refused plan was sent to apply');
+      setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('plan follow-up', async () => {
+    const { fetch } = window;
+    const input = () => $('.tf-command-form textarea');
+    const first = [{ op: 'create_task', title: 'Keep me' }, { op: 'create_task', title: 'Drop me' }];
+    const sent = [];
+    window.fetch = (url, init) => {
+      if (!url.endsWith('/plan')) return fetch(url, init);
+      const body = JSON.parse(init.body);
+      sent.push(body);
+      if (body.instruction === 'Fail now') return Promise.resolve(Response.json({ error: 'Planner timed out' }, { status: 500 }));
+      return Promise.resolve(Response.json(body.previous
+        ? { summary: 'Only one', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [], ops: [first[0]], previewId: 'v_b' }
+        : { summary: 'Two tasks', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [], ops: first, previewId: 'v_a' }));
+    };
+    try {
+      setVal(input(), 'Make two');
+      await click('.tf-command-form button', '生成改动预览');
+      await wait(() => find('.tf-plan-bar', 'Two tasks'), 'first plan');
+      await audit('ready to say more', () => input().value === '' && !!find('.tf-command-form button', '修改计划'));
+      check(input().placeholder.startsWith('接着说'), 'the box does not invite a follow-up');
+      setVal(input(), 'Drop the second');
+      await click('.tf-command-form button', '修改计划');
+      await wait(() => find('.tf-plan-bar', 'Only one'), 'revised plan');
+      check(JSON.stringify(sent[1].previous) === JSON.stringify({ instructions: ['Make two'], summary: 'Two tasks', ops: first.map((op, i) => ({ ...op, tempId: `~${i + 1}` })) }),
+        'the follow-up did not carry the previous plan: ' + JSON.stringify(sent[1]));
+      setVal(input(), 'Fail now');
+      await click('.tf-command-form button', '修改计划');
+      await wait(() => find('.tf-toast', 'Planner timed out'), 'failed follow-up');
+      find('.tf-toast', 'Planner timed out').querySelector('button')?.click();
+      check(find('.tf-plan-bar', 'Only one') && input().value === 'Fail now', 'a failed follow-up changed the preview or lost the words');
+      check(JSON.stringify(sent[2].previous.instructions) === '["Make two","Drop the second"]', 'earlier instructions were not kept in order');
+      setVal(input(), '');
+      // Cancelling goes back to the words the plan started from.
+      await click('.tf-plan-bar button', '取消');
+      await wait(() => !$('.tf-plan-bar') && input().value === 'Make two', 'dismissed follow-up');
+      check(find('.tf-command-form button', '生成改动预览'), 'the composer still offers to revise a dismissed plan');
+      setVal(input(), '');
     } finally { window.fetch = fetch; }
   });
 
