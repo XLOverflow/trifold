@@ -362,9 +362,24 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
     '--skip-git-repo-check', '--json', '-C', cwd, '-'];
 }
 
+function matchJoined(parts: string[], target: string): '' | '\n' | '\n\n' | null {
+  if (!parts.length) return null;
+  if (target === parts.join('').trim()) return '';
+  const nonEmpty = parts.map(part => part.trim()).filter(Boolean);
+  if (nonEmpty.length <= 1) return null;
+  if (target === nonEmpty.join('\n')) return '\n';
+  if (target === nonEmpty.join('\n\n')) return '\n\n';
+  return null;
+}
+
 function stream(args: Invocation, markFirstEvent: () => void) {
-  const pending = new Map<number, Event>();
+  const pending = new Map<number, { event: Event; messageIndex?: number }>();
   const result: Result = { message: '' };
+  const trackMessages = args.harness !== 'codex';
+  const messages: string[] = [];
+  let lastNonBlank = -1;
+  let turnStart = 0;
+  let turnEnded = false;
   let sessionId: string | undefined;
   let lastError = '';
   let seen = false;
@@ -372,17 +387,61 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   const requiresFinal = args.harness === 'dsh' || args.harness === 'cursor';
   let finalMessage: string | undefined;
 
-  function emit(e: Event) {
-    if (e.kind === 'message' && e.text.trim()) result.message = e.text;
+  function startMessage(text: string) {
+    const index = messages.push(text) - 1;
+    if (text.trim()) {
+      lastNonBlank = index;
+      if (turnEnded) turnStart = index;
+      turnEnded = false;
+    }
+    return index;
+  }
+
+  function emit(e: Event, messageIndex?: number) {
+    if (e.kind === 'message') {
+      if (trackMessages) {
+        const index = messageIndex ?? startMessage(e.text);
+        if (messageIndex !== undefined) messages[index] = e.text;
+        if (index === lastNonBlank) result.message = e.text;
+      } else if (e.text.trim()) result.message = e.text;
+    } else if (trackMessages && (e.kind === 'tool_call' || e.kind === 'tool_result')) {
+      turnEnded = true;
+    }
     if (e.kind === 'error') lastError = e.text;
     args.onEvent?.(e);
   }
 
+  function dedupeFinal(text: string): boolean {
+    if (!messages.length) return false;
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    if (text === result.message || trimmed === result.message.trim()) return true;
+    const turn = messages.slice(turnStart);
+    if (matchJoined(turn, trimmed) !== null) {
+      result.message = text;
+      return true;
+    }
+    const allJoin = matchJoined(messages, trimmed);
+    if (allJoin !== null) {
+      if (args.planning) {
+        result.message = text;
+      } else if (turn.length) {
+        const joined = allJoin === ''
+          ? turn.join('')
+          : turn.map(part => part.trim()).filter(Boolean).join(allJoin);
+        if (joined.trim()) result.message = joined;
+      }
+      return true;
+    }
+    return false;
+  }
+
   function flush(index: number) {
-    const e = pending.get(index);
-    if (e) {
+    const entry = pending.get(index);
+    if (entry) {
       pending.delete(index);
-      emit({ ...e, status: e.status === 'error' ? 'error' : 'ok' });
+      const { event: e, messageIndex } = entry;
+      emit({ ...e, status: e.status === 'error' ? 'error' : 'ok' }, messageIndex);
     }
   }
 
@@ -427,24 +486,36 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     if (frame.step) {
       const { index, done } = frame.step;
       const e = frame.events[0];
-      const previous = pending.get(index);
-      if (e && previous) previous.text += e.text;
-      else if (e) pending.set(index, e);
+      let entry = pending.get(index);
+      if (e && entry) entry.event.text += e.text;
+      else if (e) {
+        entry = { event: e };
+        pending.set(index, entry);
+      }
+      // AGY steps can finish out of order. Reserve the position and turn on the
+      // first non-blank delta, then fill in the complete text when the step ends.
+      if (trackMessages && entry?.event.kind === 'message' && entry.messageIndex === undefined && e?.text.trim()) {
+        entry.messageIndex = startMessage(entry.event.text);
+      }
       if (done) flush(index);
       return;
     }
     if (frame.finalMessage !== undefined || frame.failure) pending.forEach((_, index) => flush(index));
+    const isFinal = frame.finalMessage !== undefined;
     for (const e of frame.events) {
-      if (args.harness !== 'codex' && e.kind === 'message' && e.text === result.message) continue;
+      if (trackMessages && e.kind === 'message') {
+        if (isFinal ? dedupeFinal(e.text) : e.text === result.message) continue;
+      }
       emit(e);
     }
+    if (isFinal && trackMessages) turnEnded = true;
   }
 
   return { line, finish() {
     pending.forEach((_, index) => flush(index));
     const missingFinal = requiresFinal && finalMessage === undefined && seen;
     if (requiresFinal) {
-      result.message = finalMessage ?? '';
+      if (!finalMessage?.trim()) result.message = '';
       if (args.harness === 'dsh' && result.usage && Object.keys(result.usage).length) {
         emit({ kind: 'usage', title: 'DSH', timestamp: now(), text: JSON.stringify(result.usage) });
       }
