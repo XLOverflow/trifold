@@ -149,10 +149,23 @@ function seed({ store, eventBus }) {
 
   let runNumber = 0;
   const run = (p, nativeSessionId, mode = 'fresh') => store.createRun({
-    goalId: main.id, pointId: p.id, harness: p.harness, mode, model: 'default',
+    goalId: p.goalId, pointId: p.id, harness: p.harness, mode, model: 'default',
     sessionStrategy: mode === 'resume' ? 'resume_self' : null,
     nativeSessionId, compiledPrompt: p.prompt, eventsPath: join(store.runsDir, p.id, `${++runNumber}.jsonl`),
   });
+  if (requested.has('streamed reply after answer')) {
+    const goal = store.createGoal({ title: 'Streaming', cwd: store.dataDir });
+    const step = store.createPoint({
+      goalId: goal.id, taskId: task(goal, 'Review').id, title: 'Budget check', prompt: 'Check limits', harness: 'agy',
+    }).point;
+    const prior = run(step, null);
+    store.updateRun(prior.id, { status: 'done', endedAt: now });
+    store.updatePointRuntime(step.id, { lastRunId: prior.id });
+    store.updatePoint(step.id, {
+      status: 'needs_human',
+      pendingQuestion: { question: 'Proceed?', options: ['Approve'], askedAt: now, runId: prior.id },
+    });
+  }
   // A worker's question can be answered even while an input is unfinished.
   const askingRun = run(asking, null);
   store.updateRun(askingRun.id, { status: 'done', endedAt: now });
@@ -1786,11 +1799,82 @@ function createPageChecks(fixture, width, height) {
     await closeDrawer();
   });
 
+  scenarios.set('session after answer', async () => {
+    const { fetch } = window;
+    const { id } = fixture.gate;
+    const url = '/api/points/' + id;
+    let answer;
+    let replying = false;
+    window.fetch = async (path, init) => {
+      if (path === url + '/answer') {
+        answer = JSON.parse(init.body).answer;
+        return Response.json({ point: { status: 'running' }, staledPointIds: [] });
+      }
+      if (answer && path.endsWith('/graph')) {
+        const graph = await (await fetch(path, init)).json();
+        const runs = graph.runsByPoint[id];
+        runs.unshift({ ...runs[0], id: 'continued', status: 'running', mode: 'resume', sessionStrategy: 'resume_self' });
+        graph.liveRunIds.push('continued');
+        Object.assign(graph.points.find(p => p.id === id), {
+          status: 'running', activeRunId: 'continued', pendingQuestion: null,
+        });
+        return Response.json(graph);
+      }
+      if (path.startsWith(url + '/session?')) {
+        const runId = new URL(path, location.href).searchParams.get('runId');
+        if (replying) await frame(); // Let the scroll event during loading fire before the replies arrive.
+        const length = runId === 'continued' && !replying ? 1 : 12;
+        const events = Array.from({ length }, (_, index) => ({
+          index, timestamp: new Date().toISOString(), title: '', kind: index ? 'message' : 'user',
+          text: index ? 'Reviewing risk limit ' + index : runId === 'continued' ? answer : 'Check the budget',
+        }));
+        return Response.json({ runId, events, totalEvents: events.length });
+      }
+      return fetch(path, init);
+    };
+    try {
+      await drawer(fixture.gate);
+      await click('.tf-drawer [role="tab"]', '轨迹');
+      await click('.tf-timeline-tools button', '只看回复');
+      await wait(() => !!find('.tf-reply-card', 'Check the budget'), 'initial conversation');
+      const panel = $('.tf-session');
+      panel.scrollTop = panel.scrollHeight;
+      await click('.tf-drawer form button', 'Approve');
+      check(panel.scrollTop > 0, 'expected a scrolled conversation before answering');
+      await click('.tf-drawer form button[type="submit"]');
+      await audit('answer received', () => !!find('.tf-reply-card', 'Approve'));
+      replying = true;
+      await click('.tf-timeline-tools button[aria-label="刷新轨迹"]');
+      await audit('continued conversation', () => !!find('.tf-reply-card', 'Reviewing risk limit 1'));
+      const [user, reply] = all('.tf-reply-card .tf-reply-body');
+      check(panel.scrollTop > 0 && user.getBoundingClientRect().top >= $('.tf-timeline-tools').getBoundingClientRect().bottom &&
+        reply.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom,
+        'keep the answer and start of the reply in view, scrollTop=' + panel.scrollTop);
+      await click('.tf-timeline-tools button', '跟随最新');
+      await wait(() => panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 1, 'follow latest after answer');
+
+      // Manual navigation keeps the run selector visible, even when returning to a live run.
+      panel.scrollTop = 32;
+      await click('.tf-resume-anchor button', '查看前序轨迹');
+      await audit('previous run via history', () => !!find('.tf-reply-card', 'Check the budget'));
+      check(panel.scrollTop === 0, 'previous run should open at the top, scrollTop=' + panel.scrollTop);
+      checkTarget($('.tf-run-select'));
+      panel.scrollTop = 32;
+      await frame();
+      choose('.tf-run-select', '');
+      await audit('latest run via selector', () => !!find('.tf-reply-card', 'Approve'));
+      check(panel.scrollTop === 0, 'selected run should open at the top, scrollTop=' + panel.scrollTop);
+      checkTarget($('.tf-run-select'));
+      await closeDrawer();
+    } finally { window.fetch = fetch; }
+  });
+
   scenarios.set('session continuation', async () => {
     await drawer(fixture.session);
     await click('.tf-drawer [role="tab"]', '轨迹');
     const anchor = '.tf-resume-anchor';
     await audit('resume anchor', () => visible($(anchor)) && !!find('.tf-timeline', '200 / 204'));
+    check($('.tf-session').scrollTop === 0, 'a different Point should open at the top');
     const bar = $(anchor);
     const rect = bar.getBoundingClientRect();
     const panel = $('.tf-session').getBoundingClientRect();
@@ -3529,6 +3613,32 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-import-footer button', '完成');
     await audit('single imports done', () => !$(modal) && cards() === 3);
   });
+  scenarios.set('streamed reply after answer', async () => {
+    await goal('Streaming');
+    await drawer({ title: 'Budget check' });
+    await click('.tf-drawer [role="tab"]', '轨迹');
+    await click('.tf-timeline-tools button', '只看回复');
+    await click('.tf-drawer form button', 'Approve');
+    await click('.tf-drawer form button[type="submit"]');
+    await audit('long live reply', () => !!find('.tf-live-text', 'Stress case'));
+    const panel = $('.tf-session');
+    const answer = find('.tf-reply-card[data-role="user"]', 'Approve');
+    const top = answer.getBoundingClientRect().top;
+    check(top >= $('.tf-timeline-tools').getBoundingClientRect().bottom - 1 &&
+      panel.scrollHeight - panel.scrollTop - panel.clientHeight > 100, 'expected answer above a long stream');
+    const observer = new MutationObserver(() => {
+      check(panel.textContent.includes('Stress case') && !$('.tf-reply-empty'), 'lost reply during save');
+    });
+    observer.observe(panel, { childList: true, subtree: true });
+    try {
+      await audit('saved reply', () => !!find('.tf-reply-card[data-role="assistant"]', 'Stress case') && !$('.tf-live-text'));
+      const shift = answer.getBoundingClientRect().top - top;
+      check(Math.abs(shift) <= 1, 'answer shifted by ' + shift + 'px on save');
+      await wait(() => !$('.tf-drawer .tf-dot-running-live'), 'worker exit');
+      check(!!find('.tf-reply-card[data-role="assistant"]', 'Base case'), 'missing first chunk after worker exit');
+    } finally { observer.disconnect(); }
+    await closeDrawer();
+  });
   async function run(names) {
     await audit('initial graph', () => cards() === fixture.count && !!find(...fitAll));
     check(innerWidth === width && innerHeight === height, `unexpected viewport ${innerWidth}x${innerHeight}`);
@@ -4239,6 +4349,7 @@ fi
     console.log(`${width}x${height}: audited ${states.length} states`);
     await navigate('about:blank');
   } finally {
+    await runner.shutdown();
     server.close();
     server.closeAllConnections();
     store.close();
@@ -4267,6 +4378,19 @@ async function main() {
     const stub = join(home, 'unexpected-planner');
     writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
     for (const kind of HARNESSES) process.env['TRIFOLD_' + kind.toUpperCase() + '_BIN'] = stub;
+    if (requested.has('streamed reply after answer')) {
+      process.env.TRIFOLD_AGY_BIN = join(home, 'streaming-agy');
+      writeFileSync(process.env.TRIFOLD_AGY_BIN, `#!/usr/bin/env node
+if (!process.env.TRIFOLD_RUN_ID || !process.argv.at(-1).includes('Approve')) process.exit(1);
+const step = (step_index, step_type, state, text_delta) =>
+  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index, step_type, state, text_delta } }));
+step(0, 'user_input', 'DONE', 'Approve');
+step(1, 'agent_response', 'ACTIVE', 'Base case\\n\\n');
+setTimeout(() => step(1, 'agent_response', 'ACTIVE', 'Stress case\\n\\n'.repeat(60)), 200);
+setTimeout(() => step(1, 'agent_response', 'DONE', ''), 900);
+setTimeout(() => process.exit(0), 1600);
+`, { mode: 0o755 });
+    }
     browser = spawn(chrome, [
       '--headless=new',
       '--disable-gpu',

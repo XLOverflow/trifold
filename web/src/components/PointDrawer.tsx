@@ -76,7 +76,7 @@ import {
 
 export interface LiveStream {
   subscribe: (listener: () => void) => () => void;
-  getSnapshot: () => { runId: string; text: string } | null;
+  getSnapshot: () => { runId: string; text: string; pending?: Pick<SessionEvent, 'index' | 'text'> } | null;
 }
 
 interface PointDrawerProps {
@@ -144,6 +144,7 @@ interface PointDrawerProps {
 }
 
 const SESSION_PAGE_LIMIT = 200;
+const FOLLOW_DISTANCE = 48;
 const REPLY_PREVIEW_CHARS = 4000;
 const REPLY_KINDS: SessionEventKind[] = ['user', 'message'];
 type TimelineScope = 'replies' | 'index' | 'slice';
@@ -1432,10 +1433,19 @@ function SessionPanel({
   const [refresh, setRefresh] = useState(0);
   const [follow, setFollow] = useState(true);
   const viewport = useRef<HTMLDivElement>(null);
+  const lastScrollTop = useRef(0);
+  const positionedRun = useRef(run?.id);
   const live = run?.id === runningId;
   const timeline = useSessionTimeline(
     point.id, run?.id, scope, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0), deleting,
   );
+
+  function selectRun(id: string) {
+    positionedRun.current = id || runs[0]?.id;
+    setFollow(false);
+    if (viewport.current) viewport.current.scrollTop = 0;
+    setSelectedRunId(id);
+  }
 
   useEffect(() => {
     const timer = window.setTimeout(() => setQuery(searchQuery.trim()), 250);
@@ -1443,17 +1453,38 @@ function SessionPanel({
   }, [searchQuery]);
 
   useEffect(() => {
-    setFollow(true);
     setCopiedCmd(false);
-    if (viewport.current) viewport.current.scrollTop = 0;
   }, [run?.id]);
 
   const stream = useSyncExternalStore(liveStream.subscribe, liveStream.getSnapshot);
-  const liveText = stream && stream.runId === point.activeRunId ? stream.text : '';
-  const showLiveText = live && run.id === runs[0].id && !query && !!liveText;
-  useEffect(() => {
-    if (showLiveText && follow && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
-  }, [liveText, showLiveText, follow]);
+  const current = stream?.runId === run?.id && run === runs[0] ? stream : null;
+  const pending = current?.pending;
+  const savedText = pending && (live || timeline.view) &&
+    pending.index > (timeline.view?.events.at(-1)?.index ?? -1) ? pending.text : '';
+  const liveText = savedText + (live && current ? current.text : '');
+  const showLiveText = !query && !!liveText;
+  const count = timeline.view?.events.length ?? 0;
+  useLayoutEffect(() => {
+    const panel = viewport.current;
+    if (!panel) return;
+    // SessionPanel remounts per Point. Align the next Run's first turn below the sticky tools once it loads.
+    if (positionedRun.current !== run?.id) {
+      if (!count && !showLiveText) return;
+      const list = panel.querySelector('.tf-timeline');
+      const tools = panel.querySelector('.tf-timeline-tools');
+      if (!list || !tools) return;
+      const top = panel.scrollTop + list.getBoundingClientRect().top
+        - panel.getBoundingClientRect().top - tools.clientHeight;
+      // A short first page can still be at the bottom until the reply arrives.
+      if (!live || panel.scrollHeight - top - panel.clientHeight >= FOLLOW_DISTANCE) {
+        positionedRun.current = run?.id;
+        setFollow(false);
+      }
+      panel.scrollTop = top;
+    } else if (live && follow && !query) {
+      panel.scrollTop = panel.scrollHeight;
+    }
+  }, [run?.id, count, live, follow, query, showLiveText, liveText]);
 
   // Separate outgoing reads (this point read another) and incoming reads (another read this point)
   const { outgoingCrossReads, incomingCrossReads } = useMemo(() => {
@@ -1496,7 +1527,14 @@ function SessionPanel({
     <div
       className="tf-session"
       ref={viewport}
-      onScroll={({ currentTarget: el }) => setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 48)}
+      onScroll={({ currentTarget: el }) => {
+        const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_DISTANCE;
+        if (!nearBottom) positionedRun.current = run?.id;
+        // A shorter page can clamp scrollTop upward to the bottom without the reader scrolling down.
+        if (!nearBottom || el.scrollTop <= 0) setFollow(false);
+        else if (el.scrollTop > lastScrollTop.current) setFollow(true);
+        lastScrollTop.current = el.scrollTop;
+      }}
     >
       <details className="tf-session-card">
         <summary>
@@ -1523,7 +1561,7 @@ function SessionPanel({
           <select
             className="tf-select tf-run-select"
             value={selectedRunId}
-            onChange={(e) => setSelectedRunId(e.target.value)}
+            onChange={(e) => selectRun(e.target.value)}
             aria-label={tr('选择运行记录')}
           >
             <option value="">{tr('最新运行 ({0} 次记录)', runs.length)}</option>
@@ -1541,7 +1579,7 @@ function SessionPanel({
         {priorRun && (
           <div className="tf-resume-anchor">
             <span className="tf-clamp-1" title={resumeLabel}>{resumeLabel}</span>
-            <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" onClick={() => setSelectedRunId(priorRun.id)}>
+            <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" onClick={() => selectRun(priorRun.id)}>
               <History size={16} aria-hidden="true" />
               {tr('查看前序轨迹')}
             </button>
@@ -1681,9 +1719,8 @@ function SessionPanel({
         scope={scope}
         query={query}
         live={live}
+        streaming={showLiveText}
         runStatus={run?.status}
-        viewport={viewport}
-        follow={live && follow && !query}
         pointsById={pointsById}
         onSwitchToIndex={() => onScopeChange('index')}
         onNavigatePoint={onNavigatePoint}
@@ -1763,16 +1800,15 @@ async function fetchFullSessionEvent(
 }
 
 function SessionTimeline({
-  timeline, pointId, scope, query, live, runStatus, viewport, follow, pointsById, onSwitchToIndex, onNavigatePoint,
+  timeline, pointId, scope, query, live, streaming, runStatus, pointsById, onSwitchToIndex, onNavigatePoint,
 }: {
   timeline: ReturnType<typeof useSessionTimeline>;
   pointId: string;
   scope: TimelineScope;
   query: string;
   live: boolean;
+  streaming: boolean;
   runStatus?: Run['status'];
-  viewport: React.RefObject<HTMLDivElement | null>;
-  follow: boolean;
   pointsById: Map<string, Point>;
   onSwitchToIndex: () => void;
   onNavigatePoint: PointDrawerProps['onNavigatePoint'];
@@ -1782,15 +1818,12 @@ function SessionTimeline({
   const remaining = (view?.totalEvents ?? 0) - count;
   const repliesMode = scope === 'replies';
   const hasUser = repliesMode && (view?.events.some(e => e.kind === 'user') ?? false);
-  useEffect(() => {
-    if (follow && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
-  }, [count, follow, viewport]);
 
   return (
     <div className="tf-timeline" aria-busy={loading}>
       {error && <div role="alert">{tr('读取时间线失败：')}{error}</div>}
       {!view && loading && <span role="status">{tr('正在加载时间线…')}</span>}
-      {view && !count && !error && (
+      {view && !count && !error && !streaming && (
         repliesMode ? (
           <div className="tf-reply-empty">
             <span>
