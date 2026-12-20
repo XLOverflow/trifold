@@ -2426,6 +2426,29 @@ test('later work reads the latest answer to every question, once, and a plan mad
   }
 });
 
+test('later work reads decisions from their records, whatever the result says and whoever wrote it last', async t => {
+  const { store, point, request } = apiFixture(t);
+  const card = async (p: Point) => (await request('GET', `points/${p.id}/context?mode=fresh`)).compiledPrompt.split('Upstream L0').at(-1);
+
+  // An old version wrote the first answer into the result. The new answer is a prefix of it.
+  const old = point('Old gate'), afterOld = point('After old', old);
+  const line = 'Limit? → 拍板决定：100';
+  store.updatePoint(old.id, {
+    status: 'needs_human', conclusion: { ...conclusion, summary: line, highlights: [line], source: 'human_edit' },
+    pendingQuestion: { question: 'Limit?', options: [], askedAt: '2026-01-01T00:00:00.000Z', answeredAt: '2026-01-02T00:00:00.000Z', answer: '100' },
+  });
+  await request('POST', `points/${old.id}/answer`, { answer: '10' });
+  assert.match(await card(afterOld), /\[1\] Limit\? → 拍板决定：10(?!0)/, 'the new answer is passed on although the old text contains it');
+
+  // A person answers, then the worker writes its result.
+  const gate = point('Gate'), afterGate = point('After gate', gate);
+  await request('PATCH', `points/${gate.id}`, { status: 'needs_human', pendingQuestion: { question: 'Where?', options: [] } });
+  await request('POST', `points/${gate.id}/answer`, { answer: 'Europe only' });
+  store.updatePointRuntime(gate.id, { status: 'done', conclusion: { ...conclusion, summary: 'Delivery complete', source: 'stream_extract' } });
+  const text = await card(afterGate);
+  assert.ok(text.includes('Delivery complete') && text.includes('[1] Where? → 拍板决定：Europe only'), 'a worker result does not hide the decision');
+});
+
 for (const harness of HARNESSES) {
   test(`${harness} inherits the tip of an append chain and isolates a subsequent split`, async t => {
     const { store, point, request } = apiFixture(t);

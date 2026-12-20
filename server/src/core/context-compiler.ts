@@ -254,10 +254,9 @@ function formatCardSummary(item: UpstreamContextItem, point: Point): string {
       ? body
       : `${slicePrefix(body, HUMAN_CARD_HEAD_CHARS).trimEnd()} … ${sliceSuffix(body, tailSize).trimStart()}`;
   }
-  // Later Points read the latest answer to every question, whole. A Point without decision records has it in its last highlight.
-  const decided = standingDecisions(point.decisions).map((d) => decisionHighlight(d.question, d.answer).replace(/\s+/g, ' ').trim());
-  for (const line of decided.length ? decided : [latestHighlight]) {
-    if (line && !body.includes(line)) body = body ? `${body} | latest decision: ${line}` : line;
+  // A Point decided before decisions were records has its decision only in its last highlight. Records go on the card by themselves.
+  if (point.decisions.length === 0 && latestHighlight && !body.includes(latestHighlight)) {
+    body = body ? `${body} | latest decision: ${latestHighlight}` : latestHighlight;
   }
   return body;
 }
@@ -271,6 +270,10 @@ function formatUpstreamCard(item: UpstreamContextItem, point: Point): string {
     point.id,
     point.title,
     summary,
+    // Every card carries the decisions from their records, whole and apart from the result, whoever wrote the result last.
+    point.decisions.length > 0 && 'decisions a person made (the latest answer to each question; each overrides the result above): '
+      + standingDecisions(point.decisions)
+        .map((d, i) => `[${i + 1}] ${decisionHighlight(d.question, d.answer).replace(/\s+/g, ' ').trim()}`).join(' '),
     artifacts.length && 'artifacts: ' + artifacts.join(', '),
   ]
     .filter(Boolean)
