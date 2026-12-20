@@ -282,7 +282,7 @@ export function forkPoint(
     const harness = overrides.harness ?? source.harness;
     const dependsOn = store.listEdges(goalId).filter(e => e.toPointId === sourcePointId).map(e => e.fromPointId);
     return store.createPoint({
-      goalId, taskId, dependsOn, lockedByHuman: source.lockedByHuman,
+      goalId, taskId, dependsOn, lockedByHuman: source.lockedByHuman, decisions: source.decisions,
       title: overrides.title ?? `${source.title} (alternative)`,
       prompt: overrides.prompt ?? source.prompt, harness,
       model: overrides.model === undefined && harness === source.harness ? source.model : overrides.model,

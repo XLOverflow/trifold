@@ -17,7 +17,7 @@ import {
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
-import { planPointContext } from '../core/context-compiler.ts';
+import { decisionHighlight, planPointContext } from '../core/context-compiler.ts';
 import {
   applyGraphPatch,
   forkPoint,
@@ -1645,34 +1645,40 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               throw new WorkerConflictError('Answer may start automatic work; check the Goal settings');
             }
             const now = new Date().toISOString();
-            const question = existing.pendingQuestion?.question;
-            const askedBy = existing.pendingQuestion?.runId;
+            const asked = existing.pendingQuestion;
+            const question = asked?.question;
+            const askedBy = asked?.runId;
             // A decision about old inputs is kept but must not release later work.
             const drift = body.rerunPoint ? null : runDriftReason(store, existing, askedBy ? store.getRun(askedBy) : null);
-            const decisionText = (text: string) => `${question ? question + ' → ' : ''}拍板决定：${text}`;
-            const decision = decisionText(answer);
-            const { answeredAt, answer: previous } = existing.pendingQuestion ?? {};
+            const { answeredAt, answer: previous } = asked ?? {};
             // A new decision replaces the one it corrects, so later steps never read both. Highlights keep the record.
-            const replaced = answeredAt && previous ? decisionText(previous) : null;
-            const decide = (text = '') => [replaced && text.endsWith(replaced) ? text.slice(0, -replaced.length).trimEnd() : text, decision]
-              .filter(Boolean).join('\n\n');
+            const last = existing.decisions.at(-1);
+            const corrects = answeredAt && previous && last?.question === (question ?? '') && last.answer === previous;
+            // Before decisions were records, the corrected one sat at the end of the brief and the result.
+            const replaced = answeredAt && previous ? decisionHighlight(question, previous) : null;
+            const current = (text = '') => replaced && text.endsWith(replaced) ? text.slice(0, -replaced.length).trimEnd() : text;
             // Only a person decides a Point that no worker ran, so keep its question to ask again if its inputs change.
             const kept = !body.rerunPoint && !askedBy && !existing.activeRunId && !existing.lastRunId;
             const updated = store.updatePoint(pointId, {
-              prompt: decide(existing.prompt),
+              // The answer is a record of its own. The brief and the result stay as they were written.
+              prompt: current(existing.prompt),
+              decisions: [...(corrects ? existing.decisions.slice(0, -1) : existing.decisions), {
+                question: question ?? '', options: asked?.options ?? [], answer,
+                runId: askedBy ?? null, askedAt: asked?.askedAt ?? now, answeredAt: now,
+              }],
               lockedByHuman: true,
               pendingQuestion: kept ? {
-                question: question ?? '', options: existing.pendingQuestion?.options ?? [],
-                askedAt: existing.pendingQuestion?.askedAt ?? now, answeredAt: now, answer,
+                question: question ?? '', options: asked?.options ?? [],
+                askedAt: asked?.askedAt ?? now, answeredAt: now, answer,
               } : null,
               status: body.rerunPoint ? 'pending' : drift ? 'stale' : 'done',
               // A rerun still has to tell the resumed session what changed while it waited.
               staleReason: body.rerunPoint ? existing.staleReason : drift,
               staleCodes: body.rerunPoint || drift ? existing.staleCodes : [],
               conclusion: {
-                summary: decide(existing.conclusion?.summary),
+                summary: current(existing.conclusion?.summary),
                 artifacts: existing.conclusion?.artifacts ?? [],
-                highlights: [...(existing.conclusion?.highlights ?? []), decision],
+                highlights: [...(existing.conclusion?.highlights ?? []), decisionHighlight(question, answer)],
                 updatedAt: now,
                 source: 'human_edit',
               },

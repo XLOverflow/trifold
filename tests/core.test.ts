@@ -15,7 +15,7 @@ import { Worker } from 'node:worker_threads';
 import { isActiveHumanGate } from '../shared/human-gate.ts';
 import { HARNESSES } from '../shared/types.ts';
 import type {
-  GoalRemoteConfig, NativeSessionSummary, Point, PointConclusion, Run, SessionEvent, SshTestResult,
+  GoalRemoteConfig, NativeSessionSummary, Point, PointConclusion, PointDecision, Run, SessionEvent, SshTestResult,
 } from '../shared/types.ts';
 import { createRequestHandler, PickerUnavailableError, type PickDirectoryResult } from '../server/src/api/router.ts';
 import { ensureStarterGoal } from '../server/src/api/seed.ts';
@@ -2305,6 +2305,77 @@ test('same-task inheritance and resume send the human decision without replaying
   assert.doesNotMatch(fresh.compiledPrompt, /\[SYNC DELTA/);
 });
 
+test('an answer is kept as a decision record and reaches workers once, in full', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const gate = point('Gate'), next = point('Next', gate);
+  const path = 'points/' + gate.id;
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  // Longer than any card or preview limit, so a cut would show.
+  const question = 'The sample is ready.\n' + 'More context. '.repeat(300) + '\nShip it?';
+  const answer = 'Yes, with changes:\n' + '1. Slow down the second half. '.repeat(120) + '\nKeep the theme.';
+  store.updatePoint(next.id, { status: 'done', conclusion });
+  await request('PATCH', path, { status: 'needs_human', pendingQuestion: { question, options: ['Yes', 'No'] } });
+  const before = store.getPoint(gate.id)!;
+
+  const first = await request('POST', path + '/answer', { answer: 'No' });
+  assert.deepEqual(first.staledPointIds, [next.id], 'later work is outdated as before');
+  assert.deepEqual([first.point.prompt, first.point.conclusion.summary, first.point.version, first.point.status],
+    [before.prompt, '', before.version + 1, 'done']);
+  assert.deepEqual(first.point.decisions.map((d: PointDecision) => d.answer), ['No']);
+
+  await request('PATCH', path, { prompt: 'Study Gate again' });
+  assert.equal(store.getPoint(gate.id)?.status, 'needs_human', 'a Point nobody ran asks its question again');
+  const { point: decided } = await request('POST', path + '/answer', { answer });
+  assert.equal(decided.prompt, 'Study Gate again');
+  assert.equal(decided.decisions.length, 1, 'answering the same question again replaces the record');
+  const [record] = decided.decisions;
+  assert.deepEqual([record.question, record.options, record.answer, record.runId], [question, ['Yes', 'No'], answer, null]);
+  assert.ok(record.askedAt <= record.answeredAt);
+  const graph = await request('GET', `goals/${goalId}/graph`);
+  assert.deepEqual(graph.points.find((p: Point) => p.id === gate.id).decisions, decided.decisions);
+
+  const fresh = (await request('GET', path + '/context?mode=fresh')).compiledPrompt;
+  assert.deepEqual([count(fresh, question), count(fresh, answer), count(fresh, '拍板决定：No')], [1, 1, 0]);
+  assert.ok(fresh.indexOf('Study Gate again') < fresh.indexOf(question), 'decisions follow the brief');
+
+  // Only the decision exists: no worker ever wrote a result for this Point.
+  const downstream = (await request('GET', `points/${next.id}/context?mode=fresh`)).compiledPrompt;
+  assert.ok(downstream.includes(answer.replace(/\s+/g, ' ')), 'later work still reads the whole decision');
+
+  store.updatePointRuntime(gate.id, { nativeSessionId: 'thread', sessionVersion: before.version });
+  const resume = await request('GET', path + '/context?mode=resume');
+  assert.equal(resume.sessionStrategy, 'resume_self');
+  assert.match(resume.compiledPrompt, /\[SYNC DELTA/);
+  assert.deepEqual([count(resume.compiledPrompt, question), count(resume.compiledPrompt, answer)], [1, 1]);
+  assert.doesNotMatch(resume.compiledPrompt, /拍板决定：No/, 'the replaced decision does not come back as a highlight');
+  assert.equal(store.getPoint(gate.id)!.conclusion!.highlights.length, 2, 'stored highlights are untouched');
+
+  const fork = await request('POST', path + '/fork', {}, 201);
+  assert.deepEqual(fork.point.decisions, decided.decisions);
+  assert.deepEqual(store.getPoint(next.id)?.decisions, [], 'other Points have none');
+});
+
+test('a Point decided before decisions were records keeps working', async t => {
+  const { store, point, request } = apiFixture(t);
+  const old = point('Old gate');
+  const path = 'points/' + old.id;
+  const line = 'Ship? → 拍板决定：Yes';
+  store.updatePoint(old.id, {
+    prompt: 'Study Old gate\n\n' + line, status: 'needs_human',
+    conclusion: { ...conclusion, summary: line, highlights: [line], source: 'human_edit' },
+    pendingQuestion: { question: 'Ship?', options: [], askedAt: '2026-01-01T00:00:00.000Z', answeredAt: '2026-01-02T00:00:00.000Z', answer: 'Yes' },
+  });
+  assert.deepEqual(store.getPoint(old.id)?.decisions, []);
+  const fresh = (await request('GET', path + '/context?mode=fresh')).compiledPrompt;
+  assert.ok(fresh.includes(line) && !fresh.includes('Decisions a person made'));
+
+  const { point: decided } = await request('POST', path + '/answer', { answer: 'No' });
+  assert.deepEqual([decided.prompt, decided.conclusion.summary], ['Study Old gate', ''], 'the corrected decision leaves the brief');
+  assert.deepEqual(decided.decisions.map((d: PointDecision) => d.answer), ['No']);
+  const next = (await request('GET', path + '/context?mode=fresh')).compiledPrompt;
+  assert.ok(next.includes('拍板决定：No') && !next.includes('拍板决定：Yes'), 'a worker never reads both');
+});
+
 for (const harness of HARNESSES) {
   test(`${harness} inherits the tip of an append chain and isolates a subsequent split`, async t => {
     const { store, point, request } = apiFixture(t);
@@ -2477,8 +2548,9 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   assert.deepEqual(store.getPoint(a.id), gate);
   const { point: answered } = await request('POST', path + '/answer', { answer: 'UTC', questionId: store.getGoalGraphSnapshot(gate.goalId, [])!.points.find(p => p.id === gate.id)!.questionId });
   assert.equal(answered.lockedByHuman, true);
-  assert.match(answered.prompt, /^Revised[\s\S]*Which zone\?[\s\S]*UTC/);
-  assert.match(answered.conclusion.summary, /Validated the data[\s\S]*UTC/);
+  assert.deepEqual([answered.prompt, answered.conclusion.summary], ['Revised', conclusion.summary],
+    'an answer leaves the brief and the result as written');
+  assert.deepEqual(answered.decisions.map((d: PointDecision) => [d.question, d.answer, d.runId]), [['Which zone?', 'UTC', askRun.id]]);
   assert.deepEqual(answered.conclusion.artifacts, conclusion.artifacts);
   assert.equal(answered.pendingQuestion, null);
   const ops = [{ op: 'update_point', pointId: a.id, title: 'AI', prompt: 'AI' }];
@@ -2495,8 +2567,8 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   store.updatePoint(a.id, { status: 'needs_human' });
   const rerun = await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true });
   assert.equal(rerun.point.lockedByHuman, true);
-  assert.match(rerun.point.prompt, /UTC[\s\S]*No weekends/);
-  assert.match(rerun.point.conclusion.summary, /UTC[\s\S]*No weekends/);
+  assert.deepEqual([rerun.point.prompt, rerun.point.conclusion.summary], ['Revised', conclusion.summary]);
+  assert.deepEqual(rerun.point.decisions.map((d: PointDecision) => d.answer), ['UTC', 'No weekends']);
   assert.equal(startMock.mock.calls.length, 1);
   assert.equal(startMock.mock.calls[0]?.arguments[0]?.extraInstruction, undefined);
   store.updatePoint(a.id, { status: 'needs_human' });
@@ -2582,10 +2654,9 @@ test('a decision is asked again after earlier work changes, and is never left to
 
   const { point: decided } = await request('POST', path + '/answer', { answer: 'No', questionId: latest });
   assert.deepEqual([decided.status, decided.staleReason, ready()], ['done', null, [publish.id]]);
-  for (const text of [decided.prompt, decided.conclusion.summary]) {
-    assert.match(text, /Ship\? → .*No$/);
-    assert.doesNotMatch(text, /Yes/, 'later steps must not read two opposite decisions');
-  }
+  assert.deepEqual(decided.decisions.map((d: PointDecision) => [d.question, d.answer]), [['Ship?', 'No']],
+    'later steps must not read two opposite decisions');
+  assert.deepEqual([decided.prompt, decided.conclusion.summary], ['Study Gate', '']);
   assert.equal(decided.conclusion.highlights.length, 2, 'the earlier decision stays in the record');
 
   await request('PATCH', path, { prompt: 'Check the licence too' });
@@ -2692,7 +2763,7 @@ test('an answer cannot release later work after the inputs of the question chang
   const outdated = await answer(latest);
   assert.equal(outdated.status, 'stale');
   assert.match(outdated.staleReason, /「A」版本已变更/);
-  assert.match(outdated.conclusion.summary, /Ship\? → .*Yes/, 'the decision is kept');
+  assert.equal(outdated.decisions.at(-1).answer, 'Yes', 'the decision is kept');
   assert.deepEqual(ready(), []);
 
   assert.equal((await answer(await ask())).status, 'done', 'a question about the current inputs completes the step');
