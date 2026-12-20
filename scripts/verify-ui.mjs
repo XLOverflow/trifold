@@ -3238,7 +3238,11 @@ function createPageChecks(fixture, width, height) {
     check(!$('.tf-saved-decision'), 'returning to the Point must not restore the confirmation');
     // Edit the brief and restore it, so this human gate is open again for subsequent scenarios.
     for (const brief of [prompt + ' Check the dates.', prompt]) {
-      setVal($('#drawer-prompt'), brief);
+      // The drawer takes up a saved brief a moment after showing it, which would drop an edit made in between.
+      await wait(() => {
+        if ($('#drawer-prompt').value !== brief) setVal($('#drawer-prompt'), brief);
+        return !!find('.tf-drawer section button', '保存');
+      }, 'brief edited');
       await click('.tf-drawer section button', '保存');
       await wait(() => !find('.tf-drawer button', '撤销'), 'brief saved');
     }
