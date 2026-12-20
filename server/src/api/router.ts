@@ -1650,18 +1650,12 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const askedBy = asked?.runId;
             // A decision about old inputs is kept but must not release later work.
             const drift = body.rerunPoint ? null : runDriftReason(store, existing, askedBy ? store.getRun(askedBy) : null);
-            const { answeredAt, answer: previous } = asked ?? {};
-            // A new decision replaces the one it corrects, so later steps never read both. Highlights keep the record.
-            const last = existing.decisions.at(-1);
-            const corrects = answeredAt && previous && last?.question === (question ?? '') && last.answer === previous;
-            // Before decisions were records, the corrected one sat at the end of the brief and the result.
-            const replaced = answeredAt && previous ? decisionHighlight(question, previous) : null;
-            const current = (text = '') => replaced && text.endsWith(replaced) ? text.slice(0, -replaced.length).trimEnd() : text;
+            // Answering a kept question again replaces its record, so later steps never read both. Highlights keep the history.
+            // The brief and the result are a person's text and stay whole, even where an old version added a decision to them.
+            const corrects = asked?.answeredAt && existing.decisions.at(-1)?.question === (question ?? '');
             // Only a person decides a Point that no worker ran, so keep its question to ask again if its inputs change.
             const kept = !body.rerunPoint && !askedBy && !existing.activeRunId && !existing.lastRunId;
             const updated = store.updatePoint(pointId, {
-              // The answer is a record of its own. The brief and the result stay as they were written.
-              prompt: current(existing.prompt),
               decisions: [...(corrects ? existing.decisions.slice(0, -1) : existing.decisions), {
                 question: question ?? '', options: asked?.options ?? [], answer,
                 runId: askedBy ?? null, askedAt: asked?.askedAt ?? now, answeredAt: now,
@@ -1676,7 +1670,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               staleReason: body.rerunPoint ? existing.staleReason : drift,
               staleCodes: body.rerunPoint || drift ? existing.staleCodes : [],
               conclusion: {
-                summary: current(existing.conclusion?.summary),
+                summary: existing.conclusion?.summary ?? '',
                 artifacts: existing.conclusion?.artifacts ?? [],
                 highlights: [...(existing.conclusion?.highlights ?? []), decisionHighlight(question, answer)],
                 updatedAt: now,

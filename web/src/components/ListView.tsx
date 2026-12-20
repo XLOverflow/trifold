@@ -118,7 +118,7 @@ export function ListView({
         p.title.toLowerCase().includes(q) ||
         p.prompt.toLowerCase().includes(q) ||
         (p.conclusion?.summary ?? '').toLowerCase().includes(q) ||
-        p.decisions.some(d => d.answer.toLowerCase().includes(q))
+        p.decisions.some(d => d.question.toLowerCase().includes(q) || d.answer.toLowerCase().includes(q))
       );
     });
   }, [points, focusedTaskId, statusFilter, search, filterStatus]);

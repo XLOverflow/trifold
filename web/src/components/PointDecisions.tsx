@@ -101,26 +101,34 @@ function Earlier({ decision }: { decision: PointDecision }) {
   );
 }
 
-/** What a person decided on a Point: the latest in full, earlier ones a line each behind a count. */
-export function PointDecisions({ decisions }: { decisions: PointDecision[] }) {
+/** Decisions, oldest first: the latest in full, earlier ones a line each behind a count. */
+export function DecisionList({ decisions }: { decisions: PointDecision[] }) {
   const [earlier, setEarlier] = useState(false);
   const latest = decisions.at(-1);
   if (!latest) return null;
   const count = decisions.length - 1;
   return (
+    <div className="tf-decisions">
+      <Latest key={latest.answeredAt} decision={latest} />
+      {count > 0 && (
+        <button type="button" className="tf-decisions-earlier" aria-expanded={earlier} onClick={() => setEarlier(!earlier)}>
+          {tr('更早的 {0} 条', count)}
+        </button>
+      )}
+      {earlier && decisions.slice(0, -1).reverse().map(d => <Earlier key={d.answeredAt} decision={d} />)}
+    </div>
+  );
+}
+
+/** What a person decided on a Point. */
+export function PointDecisions({ decisions }: { decisions: PointDecision[] }) {
+  if (!decisions.length) return null;
+  return (
     <section className="tf-section">
       <span className="tf-section-title">
         {tr('你的决定')}<span className="tf-meta tf-decisions-count">{decisions.length}</span>
       </span>
-      <div className="tf-decisions">
-        <Latest key={latest.answeredAt} decision={latest} />
-        {count > 0 && (
-          <button type="button" className="tf-decisions-earlier" aria-expanded={earlier} onClick={() => setEarlier(!earlier)}>
-            {tr('更早的 {0} 条', count)}
-          </button>
-        )}
-        {earlier && decisions.slice(0, -1).reverse().map(d => <Earlier key={d.answeredAt} decision={d} />)}
-      </div>
+      <DecisionList decisions={decisions} />
     </section>
   );
 }

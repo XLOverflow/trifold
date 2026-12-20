@@ -3226,9 +3226,11 @@ function createPageChecks(fixture, width, height) {
     setVal($('.tf-drawer form textarea'), 'Wait until Monday');
     await click('.tf-drawer form button[type="submit"]');
     await audit('revised decision', () => !!find('.tf-saved-decision', 'Wait until Monday'));
-    check(find('.tf-drawer-body .tf-decisions', 'Wait until Monday') && !find('.tf-drawer-body', 'Publish today') &&
-      !find('.tf-drawer-body .tf-md', 'Wait until Monday') && !all('.tf-drawer-body li').some(li => li.textContent === 'Notes'),
-      'show only the new decision, under Your decisions, without the highlights');
+    // This Point was decided before decisions were records, so its result still ends with the old one. It is left as saved.
+    check(find('.tf-drawer-body .tf-decisions', 'Wait until Monday') && !find('.tf-drawer-body .tf-decisions', 'Publish today') &&
+      !find('.tf-drawer-body .tf-md', 'Wait until Monday') && !!find('.tf-drawer-body .tf-md', 'Publish today') &&
+      !all('.tf-drawer-body li').some(li => li.textContent === 'Notes'),
+      'show only the new decision under Your decisions, leave the result as saved, without the highlights');
     check($('#drawer-prompt').value === prompt, 'a decision leaves the brief as it was');
     await drawer(fixture.session);
     check(!$('.tf-saved-decision'), 'do not carry a decision to another Point');
@@ -3248,16 +3250,16 @@ function createPageChecks(fixture, width, height) {
     const notes = { title: 'Sign off notes' };
     const stored = async () => (await (await fetch(`/api/goals/${fixture.gate.goalId}/graph`)).json())
       .points.find(p => p.title === notes.title);
-    const { id } = await stored();
-    const ask = async question => {
-      const res = await fetch('/api/points/' + id, {
+    const { id, goalId, taskId } = await stored();
+    const ask = async (question, pointId = id) => {
+      const res = await fetch('/api/points/' + pointId, {
         method: 'PATCH', body: JSON.stringify({ status: 'needs_human', pendingQuestion: { question, options: [] } }),
       });
       if (!res.ok) throw new Error('ask: ' + await res.text());
     };
-    const decide = async (question, answer) => {
-      await ask(question);
-      const res = await fetch(`/api/points/${id}/answer`, { method: 'POST', body: JSON.stringify({ answer, rerunPoint: false }) });
+    const decide = async (question, answer, pointId = id) => {
+      await ask(question, pointId);
+      const res = await fetch(`/api/points/${pointId}/answer`, { method: 'POST', body: JSON.stringify({ answer, rerunPoint: false }) });
       if (!res.ok) throw new Error('answer: ' + await res.text());
     };
     const box = '.tf-drawer-body .tf-decisions';
@@ -3323,10 +3325,50 @@ function createPageChecks(fixture, width, height) {
       'an opened earlier decision shows its answer once, then its question');
     const page = $('.tf-drawer-body');
     check(page.scrollWidth <= page.clientWidth + 1, 'decisions must not widen the details');
+    if (width <= 640) {
+      // Where a tap lands on a button, which reaches past the line it draws.
+      const small = all(box + ' button').filter(button => {
+        button.scrollIntoView({ block: 'center' });
+        const { left, top, height } = button.getBoundingClientRect();
+        return [-19, 19].some(dy => document.elementFromPoint(left + 6, top + height / 2 + dy)?.closest('button') !== button);
+      });
+      check(all(box + ' button').length >= 5 && !small.length,
+        'on a phone a finger gets 40px of every button in the block: ' + small.map(b => b.textContent.slice(0, 24)));
+    }
 
     await ask('Publish the notes?');
     await wait(() => !!find('.tf-drawer form', 'Publish the notes?'), 'gate open again');
     await closeDrawer();
+
+    // A Point that was only ever decided has no written result. A gate after it still reviews the decision, and the list finds it.
+    const create = async (title, dependsOn) => (await (await fetch(`/api/goals/${goalId}/points`, {
+      method: 'POST', body: JSON.stringify({ taskId, title, prompt: title, dependsOn }),
+    })).json()).point.id;
+    const picked = await create('Pick a date', []);
+    const confirmed = await create('Confirm the date', [picked]);
+    try {
+      await decide('Which day suits everyone?', 'Thursday, after the review.', picked);
+      await ask('Is the date final?', confirmed);
+      await wait(() => !!find('.tf-node-card', 'Confirm the date'), 'gate after a decided Point');
+      await drawer({ title: 'Confirm the date' }, 'review a decided input');
+      const input = find('.tf-drawer-body .tf-section', '待审阅');
+      check(input?.textContent.includes('Pick a date') && !input.textContent.includes('暂无已提交的结论') &&
+        !!find('.tf-drawer-body .tf-section .tf-decisions', 'Thursday, after the review.') &&
+        !!find('.tf-drawer-body .tf-section .tf-decisions button', 'Which day suits everyone?'),
+        'a gate shows the decision of an input that has no written result');
+      await closeDrawer();
+      await view('列表');
+      const rows = '.tf-workspace-body tbody tr';
+      setVal($('input[aria-label="筛选探索点"]'), 'which day suits');
+      await audit('list filtered by a question', () => all(rows).length === 1 && !!find(rows, 'Pick a date'));
+      setVal($('input[aria-label="筛选探索点"]'), 'after the review');
+      await wait(() => all(rows).length === 1 && !!find(rows, 'Pick a date'), 'list filtered by an answer');
+      setVal($('input[aria-label="筛选探索点"]'), '');
+      await view('图谱');
+    } finally {
+      for (const pointId of [confirmed, picked]) await fetch('/api/points/' + pointId, { method: 'DELETE' });
+    }
+    await wait(() => cards() === fixture.count, 'graph restored after the decision checks');
   });
 
   scenarios.set('planner draft and keys', async () => {

@@ -15,6 +15,7 @@ import type {
   Task,
   UpstreamContextItem,
 } from '../../../shared/types.ts';
+import { standingDecisions } from '../../../shared/human-gate.ts';
 import { formatSshExample } from '../harnesses/ssh.ts';
 import { dshSessionCompacted } from '../harnesses/native-sessions.ts';
 import { nativeSessionCompacted } from './events.ts';
@@ -142,11 +143,11 @@ export function decisionHighlight(question: string | undefined, answer: string):
   return `${question ? question + ' → ' : ''}拍板决定：${answer}`;
 }
 
-/** Every decision a person made on a Point, in full. A worker reads them once, here, and never as part of the brief. */
+/** The decisions of a Point that stand, in full. A worker reads them once, here, and never as part of the brief. */
 function formatDecisions(point: Point): string | false {
   return point.decisions.length > 0 && [
-    'Decisions a person made on this point (oldest first; a later one overrides an earlier one):',
-    ...point.decisions.map((d, i) =>
+    'Decisions a person made on this point (oldest first). Each is the latest answer to its question and overrides an earlier answer, also one written in the brief or the result:',
+    ...standingDecisions(point.decisions).map((d, i) =>
       [`[${i + 1}]`, d.question && `Question: ${d.question}`, `拍板决定：${d.answer}`].filter(Boolean).join('\n')),
   ].join('\n');
 }
@@ -253,8 +254,10 @@ function formatCardSummary(item: UpstreamContextItem, point: Point): string {
       ? body
       : `${slicePrefix(body, HUMAN_CARD_HEAD_CHARS).trimEnd()} … ${sliceSuffix(body, tailSize).trimStart()}`;
   }
-  if (latestHighlight && !body.includes(latestHighlight)) {
-    body = body ? `${body} | latest decision: ${latestHighlight}` : latestHighlight;
+  // Later Points read the latest answer to every question, whole. A Point without decision records has it in its last highlight.
+  const decided = standingDecisions(point.decisions).map((d) => decisionHighlight(d.question, d.answer).replace(/\s+/g, ' ').trim());
+  for (const line of decided.length ? decided : [latestHighlight]) {
+    if (line && !body.includes(line)) body = body ? `${body} | latest decision: ${line}` : line;
   }
   return body;
 }

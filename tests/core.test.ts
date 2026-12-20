@@ -2370,10 +2370,60 @@ test('a Point decided before decisions were records keeps working', async t => {
   assert.ok(fresh.includes(line) && !fresh.includes('Decisions a person made'));
 
   const { point: decided } = await request('POST', path + '/answer', { answer: 'No' });
-  assert.deepEqual([decided.prompt, decided.conclusion.summary], ['Study Old gate', ''], 'the corrected decision leaves the brief');
+  assert.deepEqual([decided.prompt, decided.conclusion.summary], ['Study Old gate\n\n' + line, line], 'old text stays as it was saved');
   assert.deepEqual(decided.decisions.map((d: PointDecision) => d.answer), ['No']);
   const next = (await request('GET', path + '/context?mode=fresh')).compiledPrompt;
-  assert.ok(next.includes('拍板决定：No') && !next.includes('拍板决定：Yes'), 'a worker never reads both');
+  assert.ok(next.indexOf(line) < next.indexOf('overrides an earlier answer') && next.indexOf('overrides') < next.indexOf('拍板决定：No'),
+    'the record after the brief says which answer stands');
+});
+
+test('answering again never edits what a person wrote in the brief or the result', async t => {
+  const { point, request } = apiFixture(t);
+  const gate = point('Gate');
+  const path = 'points/' + gate.id;
+  // The text ends like a decision an old version would have added, but a person wrote it.
+  const prompt = 'Example: OK? → 拍板决定：Yes';
+  const summary = 'As agreed. OK? → 拍板决定：Yes';
+  await request('PATCH', path, { prompt, conclusion: { ...conclusion, summary } });
+  await request('PATCH', path, { status: 'needs_human', pendingQuestion: { question: 'OK?', options: [] } });
+  await request('POST', path + '/answer', { answer: 'Yes' });
+  await request('PATCH', path, { status: 'needs_human' });
+  const { point: decided } = await request('POST', path + '/answer', { answer: 'No' });
+  assert.deepEqual([decided.prompt, decided.conclusion.summary], [prompt, summary]);
+  assert.deepEqual(decided.decisions.map((d: PointDecision) => d.answer), ['No'], 'only the record is replaced');
+});
+
+test('later work reads the latest answer to every question, once, and a plan made before a new answer is refused', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const gate = point('Gate'), next = point('Next', gate);
+  const path = 'points/' + gate.id;
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  const ask = (question: string) => request('PATCH', path, { status: 'needs_human', pendingQuestion: { question, options: [] } });
+  const answer = (text: string) => request('POST', path + '/answer', { answer: text });
+  const card = async () => (await request('GET', `points/${next.id}/context?mode=fresh`)).compiledPrompt.split('Upstream L0').at(-1);
+  const own = async () => (await request('GET', path + '/context?mode=fresh')).compiledPrompt;
+  await ask('Where?'); await answer('Europe only');
+  await ask('When?'); await answer('Monday');
+  assert.deepEqual([count(await card(), 'Where? → 拍板决定：Europe only'), count(await card(), 'When? → 拍板决定：Monday')], [1, 1],
+    'an earlier answer to another question is not lost');
+
+  // A plan that builds on the decision is previewed, then the decision changes while the brief does not.
+  const ops = [{ op: 'create_point', taskId: task.id, title: 'Publish', prompt: 'Publish it', dependsOn: [gate.id] }];
+  const { previewId } = await request('POST', `goals/${goalId}/preview-patch`, { ops });
+  // The result is edited, so the question no longer holds its last answer, and the Point asks again.
+  await request('PATCH', path, { conclusion: { ...store.getPoint(gate.id)!.conclusion, summary: 'A summary' } });
+  await request('PATCH', path, { status: 'needs_human' });
+  const { point: decided } = await answer('Tuesday');
+  assert.deepEqual(decided.decisions.map((d: PointDecision) => d.answer), ['Europe only', 'Tuesday'],
+    'one question keeps one answer after the result was edited');
+  assert.match((await request('POST', `goals/${goalId}/apply-patch`, { ops, previewId }, 409)).error, /changed after this preview/);
+  assert.equal(store.listPoints(goalId).length, 2);
+
+  // Asked a third time by another route: both records stay as history, only the latest is read.
+  store.updatePoint(gate.id, { decisions: [...decided.decisions, { ...decided.decisions[1], answer: 'Friday' }] });
+  for (const text of [await card(), await own()]) {
+    assert.deepEqual([count(text, 'Europe only'), count(text, 'Friday'), count(text, 'Tuesday'), count(text, 'Monday')], [1, 1, 0, 0]);
+  }
 });
 
 for (const harness of HARNESSES) {
