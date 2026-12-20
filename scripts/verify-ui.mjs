@@ -1949,7 +1949,7 @@ function createPageChecks(fixture, width, height) {
       const graph = await (await fetch(goalUrl + '/graph')).json();
       reviewed = {
         ...graph.points.find(p => p.id === fixture.gate.id), status: 'done', pendingQuestion: null,
-        prompt: savedPrompt + '\n\n' + line,
+        prompt: savedPrompt + '\n\n' + line, updatedAt: new Date().toISOString(),
         conclusion: { summary: line, highlights: [line], artifacts: [], source: 'human_edit', updatedAt: new Date().toISOString() },
       };
       $(decision).requestSubmit();
@@ -2051,6 +2051,12 @@ function createPageChecks(fixture, width, height) {
       rerun: false,
       // Milliseconds an earlier Run's replies take to come back.
       pastDelay: 0,
+      // Milliseconds the graph takes to come back after the answer.
+      graphDelay: 0,
+      // Awaited while the answer is on its way. Returning false rejects the answer.
+      beforeAnswer: () => true,
+      // Set once the graph shows the resumed run finished, as a later refresh would.
+      finished: false,
       // Answers as another window would: this page only learns that the graph changed.
       elsewhere: text => { answer = state.answer = text; state.emit('graph.changed'); },
       // The page reloads the real graph, so the gate asks again.
@@ -2060,21 +2066,31 @@ function createPageChecks(fixture, width, height) {
         data: JSON.stringify({ type, goalId, pointId: id, runId: 'continued', payload }),
       })),
     };
+    const resumed = asked => ({ ...asked, id: 'continued', status: 'running', mode: 'resume',
+      sessionStrategy: 'resume_self', answer: { text: answer, runId: asked.id }, compiledPrompt: prompt });
     window.fetch = async (path, init) => {
       if (path === url + '/answer') {
         answer = state.answer = JSON.parse(init.body).answer;
-        return Response.json({ point: { status: 'running', activeRunId: 'continued', prompt: fixture.gate.prompt }, staledPointIds: [] });
+        // As the server does, the response carries the run it started.
+        const graph = await (await fetch('/api/goals/' + goalId + '/graph')).json();
+        const point = { ...graph.points.find(p => p.id === id), status: 'running', activeRunId: 'continued',
+          pendingQuestion: null, updatedAt: new Date().toISOString() };
+        if (await state.beforeAnswer() === false) {
+          answer = state.answer = undefined;
+          return Response.json({ error: 'Decision rejected' }, { status: 409 });
+        }
+        return Response.json({ point, staledPointIds: [], run: resumed(graph.runsByPoint[id][0]) });
       }
       if (answer && path.endsWith('/graph')) {
+        if (state.graphDelay) await new Promise(resolve => setTimeout(resolve, state.graphDelay));
         const graph = await (await fetch(path, init)).json();
         const runs = graph.runsByPoint[id];
-        runs.unshift({ ...runs[0], id: 'continued', status: 'running', mode: 'resume',
-          sessionStrategy: 'resume_self', answer: { text: answer, runId: runs[0].id }, compiledPrompt: prompt });
+        runs.unshift(resumed(runs[0]));
         if (state.rerun) runs.unshift({ ...runs[0], id: 'rerun', answer: undefined });
         graph.liveRunIds.push(runs[0].id);
         Object.assign(graph.points.find(p => p.id === id), {
           status: 'running', activeRunId: runs[0].id, pendingQuestion: null,
-        });
+        }, state.finished && { status: 'done', activeRunId: null, updatedAt: new Date(Date.now() + 60000).toISOString() });
         return Response.json(graph);
       }
       if (path.startsWith(url + '/session?')) {
@@ -2111,8 +2127,6 @@ function createPageChecks(fixture, width, height) {
     $('.tf-decision-bar').click();
     await click('.tf-drawer-body form button', option);
     await click('.tf-drawer-body form button[type="submit"]');
-    // Reopening the timeline before the graph refresh can read the previous run as current.
-    await wait(() => !!$('.tf-drawer .tf-saved-decision'), 'decision saved');
     await click('.tf-drawer [role="tab"]', '轨迹');
   }
   scenarios.set('session after answer', async () => {
@@ -2206,6 +2220,8 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('replies after answering elsewhere', async () => {
     const session = continueAfterAnswer();
+    // The timeline is reopened before the graph comes back, so the answer alone has to name the new run.
+    session.graphDelay = 300;
     try {
       await drawer(fixture.gate);
       await click('.tf-drawer [role="tab"]', '轨迹');
@@ -2248,6 +2264,67 @@ function createPageChecks(fixture, width, height) {
       const reopened = $('.tf-session');
       check(answerInView(reopened) && reopened.scrollTop + reopened.clientHeight < reopened.scrollHeight - 48,
         'reopened replies must show the answer, scrollTop=' + reopened.scrollTop);
+      await closeDrawer();
+    } finally { session.restore(); }
+  });
+
+  scenarios.set('timeline while the answer is sent', async () => {
+    const session = continueAfterAnswer();
+    const slow = ok => () => new Promise(resolve => setTimeout(resolve, 300, ok));
+    try {
+      await drawer(fixture.gate);
+      await click('.tf-drawer [role="tab"]', '轨迹');
+      // Key steps read the latest run without unfolding anything.
+      await click('.tf-timeline-tools button', '关键步骤');
+      await wait(() => !!$('.tf-decision-bar') && session.reads > 0, 'the asking run');
+      // The timeline is reopened while the answer is still on its way. A rejected answer brings the asking run back.
+      // The answer is held, so the check cannot race its return. Reads are counted from the moment it is on its way.
+      let reads, reject;
+      session.beforeAnswer = () => new Promise(resolve => { reads = session.reads; reject = () => resolve(false); });
+      await answerFromSession('Approve');
+      await wait(() => !!reject, 'the answer on its way');
+      await frame();
+      await frame();
+      check(session.reads === reads, 'nothing is read while the answer is sent, reads=' + (session.reads - reads));
+      session.reads = 0;
+      reject();
+      await wait(() => !!find('.tf-toast', 'Decision rejected') && session.reads > 0, 'the asking run after a rejected answer');
+      check(!!$('.tf-decision-bar') && !find('.tf-resume-anchor button', '查看前序轨迹'), 'a rejected answer must leave the asking run current');
+      find('.tf-toast', 'Decision rejected').querySelector('button').click();
+      // An accepted answer goes straight to the run it started.
+      session.beforeAnswer = slow(true);
+      await answerFromSession('Approve');
+      await audit('answered slowly', () => !!find('.tf-resume-anchor button', '查看前序轨迹'));
+      await click('.tf-timeline-tools button', '只看回复');
+      await audit('replies after a slow answer', () => !!find('[data-latest] .tf-reply-user-text', 'Approve'));
+      check(session.pastReads === 0 && !$('.tf-turn:not([data-latest]) .tf-timeline'),
+        'the run that asked must not be read as the current one, pastReads=' + session.pastReads);
+      await closeDrawer();
+    } finally { session.restore(); }
+  });
+
+  scenarios.set('answer returns after a newer state', async () => {
+    const session = continueAfterAnswer();
+    let release;
+    session.beforeAnswer = () => new Promise(resolve => { release = resolve; });
+    const status = () => $('.tf-drawer .tf-point-status')?.textContent;
+    try {
+      await drawer(fixture.gate);
+      await wait(() => !!$('.tf-drawer-body form') && !find('.tf-toast', '已确认决定'), 'the gate asks again');
+      const asking = status();
+      await click('.tf-drawer-body form button', 'Approve');
+      await click('.tf-drawer-body form button[type="submit"]');
+      // Before the answer comes back, the graph already shows the resumed run finished.
+      session.finished = true;
+      session.emit('graph.changed');
+      await wait(() => status() !== asking && !$('.tf-drawer-body form'), 'finished Point');
+      const finished = status();
+      // Hold the refresh that follows the answer, so only the answer could change the Point.
+      session.graphDelay = 1000;
+      release();
+      await wait(() => !!find('.tf-toast', '已确认决定'), 'late answer');
+      await frame();
+      check(status() === finished, 'a late answer must not replace the newer Point: ' + status());
       await closeDrawer();
     } finally { session.restore(); }
   });
@@ -3084,8 +3161,9 @@ function createPageChecks(fixture, width, height) {
       answers.push(JSON.parse(init.body));
       return Promise.resolve(Response.json({ point: { status: answers.length === 2 ? 'stale' : 'done' }, staledPointIds: [] }));
     };
+    const field = form => $(form + ' textarea, ' + form + ' input:not([type="radio"])');
     const submit = async (form, button) => {
-      const input = $(form + ' textarea, ' + form + ' input:not([type="radio"])');
+      const input = field(form);
       Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, 'Yes');
       input.dispatchEvent(new Event('input', { bubbles: true }));
       await click(form + ' button', button);
@@ -3102,8 +3180,9 @@ function createPageChecks(fixture, width, height) {
       await drawer({ title: 'Sign off notes' });
       check($(form + ' button[type="submit"].tf-btn-primary')?.textContent === '确认决定' &&
         $(form).textContent.includes('没有下游探索点'), 'planned leaf should explain the end of this branch');
-      const input = await submit(form, '确认决定');
-      await wait(() => input.value === '', 'saved answer cleared');
+      await submit(form, '确认决定');
+      // These answers change nothing on the server, so each question comes back. It must come back empty.
+      await wait(() => field(form)?.value === '', 'saved answer cleared');
       check(!!find('.tf-toast', '本分支已结束'), 'saved leaf should not promise future work');
       check(asked === 1 && answers.length === 1 && answers[0].rerunPoint === false,
         `saving only should not warn: asked=${asked}, answers=${JSON.stringify(answers)}`);
@@ -3120,7 +3199,7 @@ function createPageChecks(fixture, width, height) {
       setVal(planned.querySelector('textarea'), 'Yes');
       await frame();
       planned.requestSubmit();
-      await wait(() => !planned.querySelector('textarea').value, 'planned inbox decision');
+      await wait(() => find('form', 'Publish the notes?')?.querySelector('textarea').value === '', 'planned inbox decision');
       check(!!find('.tf-toast', '上游内容已变更'), 'an answer to changed inputs must say that later steps stay blocked');
       const worker = find('form', 'Approve the revised risk budget?');
       check(worker.querySelector('button[type="submit"].tf-btn-primary')?.textContent === '确认并继续执行',
@@ -3128,7 +3207,7 @@ function createPageChecks(fixture, width, height) {
       setVal(worker.querySelector('textarea'), 'Proceed');
       await frame();
       worker.requestSubmit();
-      await wait(() => !worker.querySelector('textarea').value, 'worker inbox decision');
+      await wait(() => find('form', 'Approve the revised risk budget?')?.querySelector('textarea').value === '', 'worker inbox decision');
       check(asked === 2 && runs === 0 && answers.length === 3 && answers.every(a => a.questionId) &&
         answers[1].rerunPoint === false && answers[2].rerunPoint === true,
         'unexpected inbox decision requests: ' + JSON.stringify(answers));
